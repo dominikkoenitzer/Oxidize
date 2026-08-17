@@ -224,3 +224,9 @@ deeper "Advanced" scan mode that walks more registry surface.
 <div align="center">
 <sub>Built in Rust 🦀 · <code>oxidize-cli</code> + <code>oxidize-gui</code></sub>
 </div>
+
+## Author
+
+**dominikkoenitzer** — software engineer in Zürich, Switzerland.
+
+[portfolio-izanagi.vercel.app](https://portfolio-izanagi.vercel.app) · [@dominikkoenitzer](https://github.com/dominikkoenitzer) · [dominikkoenitzer@users.noreply.github.com](mailto:dominikkoenitzer@users.noreply.github.com)
