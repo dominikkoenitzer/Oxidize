@@ -16,7 +16,7 @@ under [Other ways to install](docs/install.md).
 
 To update, download the file again and replace the old one. Every release uses
 the same file names, so the links here always get the latest version.
-The latest version is 0.2.22; [CHANGELOG.md](CHANGELOG.md) lists what each
+The latest version is 0.2.23; [CHANGELOG.md](CHANGELOG.md) lists what each
 release changed.
 
 ## What it does

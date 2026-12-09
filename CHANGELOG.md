@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.23, 2026-12-09
 
 - A process with no window that runs from the program's own install folder
   no longer stops `oxidize uninstall`. The plan names it before the
@@ -9,6 +9,30 @@
   in `closed` as `ended`. Any other process that stays still stops the
   removal before anything runs, and the window and the MCP server stop on
   every one as before.
+- A scan of a second build of a program, such as its beta, now keeps the
+  main build's items when the second build is a Store app, and also for a
+  folder that sits directly in a scanned root. The main build counts even
+  when it was registered under the vendor's name with no publisher.
+- Install folders and protected folders are compared the way Windows reads
+  a path: trailing dots and spaces, the `\\?\` prefixes, short 8.3 names and
+  a local folder named through an admin share all lead to the same folder.
+- The program's own uninstaller runs when its recorded install folder would
+  otherwise stay, and a missing uninstaller is found before the program is
+  closed.
+- A vendor folder that holds another product, and a folder whose name has
+  words beyond the program's name, are listed at Medium. A folder another
+  program records as its install folder is left alone, and a hidden
+  component matches only by its exact id or name.
+- Firewall rules that share a name stay apart by their rule id, and their
+  profiles are shown.
+- Restoring a backup a second time asks first, a restored backup is shown as
+  it is after the restore, and a restored Path entry goes back to its place.
+- Errors read as one plain sentence, failed items carry the words Windows
+  gave, and JSON errors keep the sentence and the cause apart.
+- The window shows a message when it cannot start, names each checkbox for
+  screen readers, and shows a declined elevation in the status line.
+- Flags that only act together with another flag are refused without it,
+  and a scan by name refuses a name with no word to search by.
 
 ## 0.2.22, 2026-11-13
 
