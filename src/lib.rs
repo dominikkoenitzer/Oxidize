@@ -45,4 +45,21 @@ mod tests {
         }
         assert!(found > 0, "README.md has no line saying \"{phrase}\"");
     }
+
+    #[test]
+    fn download_page_names_this_version_as_the_latest() {
+        let version = env!("CARGO_PKG_VERSION");
+        let after = |text: &'static str, start: &str, end: char| -> &'static str {
+            let rest = &text[text.find(start).unwrap_or_else(|| panic!("no {start}"))..];
+            let rest = &rest[start.len()..];
+            &rest[..rest.find(end).unwrap_or(rest.len())]
+        };
+        let page = include_str!("../site/page.json");
+        let new = after(page, "\"new\": {", '}');
+        let named = after(new, "\"version\": \"", '"');
+        assert_eq!(named, version, "site/page.json shows {named} under \"new\"");
+        let html = include_str!("../site/index.html");
+        let named = after(html, "<div class=\"num\">Version ", '<');
+        assert_eq!(named, version, "site/index.html says \"Version {named}\"");
+    }
 }

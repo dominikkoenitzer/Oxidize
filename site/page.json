@@ -198,10 +198,10 @@
     }
   },
   "new": {
-    "version": "0.2.22",
+    "version": "0.2.23",
     "items": [
-      "A folder named like the program inside another program's folder stays theirs while it is there, with its files and the registry values that point at them.",
-      "A scan of a beta or other second build leaves the main build's folder and key in the vendor's folder alone while the main build is installed."
+      "A process with no window that runs from the program's own install folder no longer stops <code>oxidize uninstall</code>; once the removal is confirmed, it is ended by its id.",
+      "A scan of a beta or other second build now keeps the main build's items when the second build is a Store app, and for a folder that sits directly in a scanned root."
     ]
   },
   "requirements": [
