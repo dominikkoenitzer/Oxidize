@@ -7,6 +7,13 @@
   program has the name of the one that goes. Only the subkeys that go with
   the program are listed, each on its own proof. Before, `--medium` took the
   key with the other program's settings in it.
+- A folder whose name another installed program holds, as "Lumen" beside
+  "Lumen Viewer", now waits for the user, whoever made that program.
+- A power cut while the protected list is saved can no longer lose an entry
+  in silence: a removal stops until the list can be read again.
+- A dry run now also names a listed entry that cannot be read.
+- A list where Windows keeps the local app data counts beside the usual one,
+  and one of another account on a network path stops a removal.
 
 ## 0.2.23, 2026-12-09
 
