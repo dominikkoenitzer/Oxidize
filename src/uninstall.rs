@@ -313,7 +313,7 @@ pub fn protected_stop(folders: &[std::path::PathBuf]) -> Option<ProtectedStop> {
     None
 }
 
-/// Why the uninstaller of `plan` is not started because of the protected list, read now: what the run stops with, and what a dry run names. The folders it may delete are looked for now, also where no scan went before.
+/// Why the uninstaller of `plan` is not started because of the protected list, read now: what the run stops with, and what a dry run names. The folders it may delete are looked for now, also where no scan went before, and so is every listed entry, as the run notes them before it starts.
 pub fn stop_for(plan: &UninstallPlan) -> Option<ProtectedStop> {
     let mut folders = plan.folders.clone();
     folders.extend(command_folders(plan));
@@ -321,7 +321,7 @@ pub fn stop_for(plan: &UninstallPlan) -> Option<ProtectedStop> {
         folders.extend(uninstaller_folders(program));
     }
     protected_stop(&folders).or_else(|| {
-        crate::clean::protect::load_for_removal()
+        crate::clean::protect::existing_entries()
             .err()
             .map(|e| ProtectedStop(format!("The uninstaller was not started: {e:#}")))
     })
@@ -1173,6 +1173,22 @@ mod tests {
         named_too.argv.push(format!("_?={}", install.display()));
         assert!(stop_for(&named_too).is_some());
         assert!(stop_for(&named).is_none());
+    }
+
+    #[test]
+    fn a_dry_run_names_the_stop_of_a_listed_entry_that_cannot_be_read() {
+        let root = crate::backup::TestDir::new("oxidize_protect_unreadable_entry_test");
+        // A name longer than Windows allows: a look at it fails with another error than "not found".
+        let unreadable = root.join("x".repeat(300));
+        list_with(&root, &unreadable);
+        let marker = root.join("ran.txt");
+        // No known folder: only the note of the entries before the start can stop it.
+        let plan = cmd_plan(&format!("echo ran> \"{}\"", marker.display()), Vec::new());
+        let stop = stop_for(&plan).expect("the dry run names the stop");
+        assert!(stop.0.contains("cannot be read"), "{}", stop.0);
+        let err = run(&plan).unwrap_err();
+        assert_eq!(err.downcast_ref::<ProtectedStop>(), Some(&stop));
+        assert!(!marker.exists(), "the uninstaller started");
     }
 
     #[test]

@@ -51,6 +51,54 @@ pub(crate) fn bad_line(expanded: &str) -> Option<&'static str> {
     None
 }
 
+/// A line of the list as a removal reads it, once `expand` has expanded its `%VAR%`s: None for a comment or a blank line, else the entry as written without its quotes, or why it names no folder.
+pub(crate) fn read_line(
+    line: &str,
+    expand: impl Fn(&str) -> String,
+) -> Option<Result<&str, &'static str>> {
+    let entry = line.trim().trim_start_matches('\u{feff}').trim();
+    let bare = entry.trim_matches('"').trim();
+    if entry.starts_with('#') || bare.is_empty() {
+        return None;
+    }
+    Some(match bad_line(&expand(bare)) {
+        Some(why) => Err(why),
+        None => Ok(bare),
+    })
+}
+
+/// One step of a save of the list into its own file, through the handle open on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SaveStep {
+    /// Write these bytes from this offset on.
+    Write(u64, Vec<u8>),
+    /// Cut or grow the file to this length.
+    SetLen(u64),
+    /// Wait until all written so far is on the disk (`sync_all`).
+    Sync,
+}
+
+/// The steps that save `new` over the list's file, so that a power cut at any moment leaves the old list, the new one, or a first line that names no folder, which stops every removal: `?` over the first byte, then the new text from its second byte on and its length, then its first byte, each followed by a sync. An empty text is a cut to nothing.
+pub(crate) fn save_steps(new: &[u8]) -> Vec<SaveStep> {
+    match new.split_first() {
+        None => vec![SaveStep::SetLen(0), SaveStep::Sync],
+        Some((first, rest)) => vec![
+            SaveStep::Write(0, vec![b'?']),
+            SaveStep::Sync,
+            SaveStep::Write(1, rest.to_vec()),
+            SaveStep::SetLen(new.len() as u64),
+            SaveStep::Sync,
+            SaveStep::Write(0, vec![*first]),
+            SaveStep::Sync,
+        ],
+    }
+}
+
+/// Does a failure after `done` steps of `save_steps` leave the file marked, its first line naming no folder? From the write of `?` on, until the last sync is done.
+pub(crate) fn marked_after(steps: &[SaveStep], done: usize) -> bool {
+    matches!(steps.first(), Some(SaveStep::Write(0, mark)) if mark == b"?") && done >= 1
+}
+
 /// Does `path` hold a character Windows never allows in a path: `< > " | ? *`, a control character, or a `:` other than the drive letter's? The `\\?\` and `\\.\` prefixes are allowed.
 fn never_in_a_path(path: &str) -> bool {
     let rest = [r"\\?\", r"\\.\", "//?/", "//./"]
@@ -249,6 +297,28 @@ fn plain_path(s: &str) -> String {
     s.trim_end_matches('\\').to_lowercase()
 }
 
+/// Is `path` on another machine, so that opening it signs in there: `\\server\share`, `\\?\UNC\`, a drive letter that `remote` says is mapped to a share, as far as Windows says so, or a device path that names no local drive or volume. `C:\`, `\\?\C:\` and `\\?\Volume{...}\` are local.
+pub(crate) fn on_network(path: &str, remote: impl Fn(char) -> bool) -> bool {
+    let path = path.replace('/', "\\");
+    let rest = match path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix(r"\\.\"))
+    {
+        Some(rest) => rest,
+        None if path.starts_with(r"\\") => return true,
+        None => path.as_str(),
+    };
+    let starts = |s: &str, with: &str| {
+        s.get(..with.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(with))
+    };
+    let b = rest.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return remote(char::from(b[0].to_ascii_uppercase()));
+    }
+    starts(rest, r"UNC\") || !starts(rest, "Volume{")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +330,190 @@ mod tests {
         Option<Found>,
         Result<(bool, bool), Refused>,
     );
+
+    /// The entries a removal reads from the bytes of the list's file, by the program's rule; None when it stops every removal.
+    fn read_as_removal(bytes: &[u8]) -> Option<Vec<String>> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            match read_line(line, str::to_string) {
+                None => {}
+                Some(Ok(entry)) => entries.push(entry.to_string()),
+                Some(Err(_)) => return None,
+            }
+        }
+        Some(entries)
+    }
+
+    /// Every content the file can hold after a power cut in any step of `steps` over `old`: each byte written since the last sync there or not (one never written past the end reads as zero), and the length the one at the last sync or one set or written since.
+    fn states_after_cut(old: &[u8], steps: &[SaveStep]) -> Vec<Vec<u8>> {
+        let mut durable = old.to_vec();
+        let mut states = vec![durable.clone()];
+        for segment in steps.split(|s| *s == SaveStep::Sync) {
+            let mut choices: Vec<Vec<u8>> = durable.iter().map(|b| vec![*b]).collect();
+            let mut lengths = vec![durable.len()];
+            let mut applied = durable.clone();
+            for step in segment {
+                match step {
+                    SaveStep::Write(at, bytes) => {
+                        let at = *at as usize;
+                        if applied.len() < at + bytes.len() {
+                            applied.resize(at + bytes.len(), 0);
+                        }
+                        for (i, b) in bytes.iter().enumerate() {
+                            if choices.len() <= at + i {
+                                choices.resize(at + i + 1, vec![0]);
+                            }
+                            choices[at + i].push(*b);
+                            applied[at + i] = *b;
+                        }
+                    }
+                    SaveStep::SetLen(len) => applied.resize(*len as usize, 0),
+                    SaveStep::Sync => unreachable!(),
+                }
+                lengths.push(applied.len());
+            }
+            lengths.sort_unstable();
+            lengths.dedup();
+            for len in lengths {
+                if choices.len() < len {
+                    choices.resize(len, vec![0]);
+                }
+                let mut options: Vec<Vec<u8>> = choices[..len].to_vec();
+                for o in &mut options {
+                    o.sort_unstable();
+                    o.dedup();
+                }
+                let count: usize = options.iter().map(Vec::len).product();
+                assert!(count <= 1 << 20, "too many states: {count}");
+                for n in 0..count {
+                    let mut rest = n;
+                    let state: Vec<u8> = options
+                        .iter()
+                        .map(|o| {
+                            let b = o[rest % o.len()];
+                            rest /= o.len();
+                            b
+                        })
+                        .collect();
+                    states.push(state);
+                }
+            }
+            durable = applied;
+        }
+        states.push(durable);
+        states
+    }
+
+    /// The states of `states_after_cut` that a removal reads as a list holding less than both lists have, or a folder neither has.
+    fn lost_on_cut(old: &str, new: &str, steps: &[SaveStep]) -> Vec<String> {
+        let read_old = read_as_removal(old.as_bytes()).expect("the old list reads");
+        let read_new = read_as_removal(new.as_bytes()).expect("the new list reads");
+        states_after_cut(old.as_bytes(), steps)
+            .into_iter()
+            .filter(|state| {
+                read_as_removal(state).is_some_and(|entries| {
+                    let lost = read_old
+                        .iter()
+                        .any(|e| read_new.contains(e) && !entries.contains(e));
+                    let other = entries
+                        .iter()
+                        .any(|e| !read_old.contains(e) && !read_new.contains(e));
+                    lost || other
+                })
+            })
+            .map(|state| String::from_utf8_lossy(&state).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_power_cut_during_a_save_leaves_the_old_list_the_new_one_or_a_stop() {
+        // (row, old text, new text)
+        let rows = [
+            (
+                "an entry taken off before another",
+                "C:\\Keep\nD:\\Games\\Saves\n",
+                "D:\\Games\\Saves\n",
+            ),
+            ("one added", "C:\\Keep\n", "C:\\Keep\nD:\\Saves\n"),
+            ("all taken off", "C:\\Keep\nD:\\Saves\n", ""),
+            (
+                "all taken off, a comment left",
+                "C:\\Keep\nD:\\Saves\n",
+                "#\n",
+            ),
+            ("a first list", "", "C:\\Keep\nD:\\Saves\n"),
+            (
+                "an old file that begins with a comment",
+                "# mine\nC:\\Keep\nD:\\Saves\n",
+                "# mine\nD:\\Saves\n",
+            ),
+            (
+                "an old file that begins with an empty line",
+                "\nC:\\Keep\nD:\\Saves\n",
+                "\nD:\\Saves\n",
+            ),
+            (
+                "an old file that begins with the byte order mark",
+                "\u{feff}C:\\Keep\nD:\\Saves\n",
+                "D:\\Saves\n",
+            ),
+            (
+                "names with letters of more than one byte",
+                "C:\\Ä\nD:\\Öl\n",
+                "D:\\Öl\n",
+            ),
+            (
+                "a name with letters of more than one byte added",
+                "C:\\Ä\n",
+                "C:\\Ä\nD:\\Öl\n",
+            ),
+        ];
+        let mut lost = Vec::new();
+        for (row, old, new) in rows {
+            for state in lost_on_cut(old, new, &save_steps(new.as_bytes())) {
+                lost.push(format!("{row}: {state:?}"));
+            }
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+        // A failure from the write of `?` on leaves the file marked; a cut to nothing never marks it.
+        let steps = save_steps(b"C:\\Keep\n");
+        assert!(!marked_after(&steps, 0));
+        assert!((1..steps.len()).all(|done| marked_after(&steps, done)));
+        assert!(!marked_after(&save_steps(b""), 1));
+    }
+
+    #[test]
+    fn a_network_path_is_told_from_a_local_one() {
+        // Windows says Z: is mapped to a share; C: and D: are drives of this PC.
+        let remote = |letter: char| letter == 'Z';
+        for path in [
+            r"\\server\share\bob\AppData\Local\Oxidize\protected.txt",
+            r"//server/share/bob",
+            r"\\?\UNC\server\share\bob",
+            r"\\?\unc\server\share",
+            r"\\.\UNC\server\share",
+            r"Z:\bob\AppData\Local",
+            r"z:\bob",
+            r"\\?\Z:\bob",
+            r"\\localhost\c$\Users\bob",
+            r"\\?\GLOBALROOT\Device\Mup\server\share",
+        ] {
+            assert!(on_network(path, remote), "{path}");
+        }
+        for path in [
+            r"C:\Users\bob\AppData\Local\Oxidize\protected.txt",
+            r"d:/Users/bob",
+            r"\\?\C:\Users\bob",
+            r"\\.\C:\Users\bob",
+            r"\\?\Volume{0b1c2d3e-0000-0000-0000-100000000000}\Users\bob",
+        ] {
+            assert!(!on_network(path, remote), "{path}");
+        }
+        // A mapped letter only as far as Windows says so.
+        assert!(!on_network(r"Z:\bob", |_| false));
+    }
 
     #[test]
     fn the_note_holds_the_list_files_beside_the_entries() {

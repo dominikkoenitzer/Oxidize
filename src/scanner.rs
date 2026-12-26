@@ -407,12 +407,6 @@ fn build_target_from(
     target.name_in_use = !target.namesakes.is_empty();
     target.kin_namesakes = kin_namesakes(&target, snap.programs());
     target.foldless_kin = foldless_kin(&target, snap.programs());
-    target.twin_installed = rules::twin_installed(
-        &target.display_name,
-        &target.namesakes,
-        &target.kin_namesakes,
-        &target.publisher_tokens,
-    );
 
     let roots = install_roots();
     target.brand = derive_brand(program, target.install_location.as_deref(), &roots);
@@ -854,10 +848,10 @@ fn name_in_use(target: &ScanTarget, programs: &[Program]) -> bool {
     !namesakes(target, programs).is_empty()
 }
 
-/// The names of the other registered programs that carry the product's name.
+/// The names of the other registered programs that carry the product's name
+/// (`rules::carries_name`), the accents taken off both sides.
 /// A hidden entry is a part of an install, a bundle's own package.
 fn namesakes(target: &ScanTarget, programs: &[Program]) -> Vec<String> {
-    let joined: String = target.name_tokens.concat();
     programs
         .iter()
         .filter(|p| !p.is_system_component)
@@ -868,16 +862,12 @@ fn namesakes(target: &ScanTarget, programs: &[Program]) -> Vec<String> {
                 .is_none_or(|(key, source)| !(p.registry_key == *key && p.source == *source))
         })
         .filter(|p| {
-            let mut tokens = significant_tokens(&p.display_name);
-            tokens.extend(
-                p.publisher
-                    .as_deref()
-                    .map(significant_tokens)
-                    .unwrap_or_default(),
-            );
-            (!target.name_tokens.is_empty()
-                && target.name_tokens.iter().all(|t| tokens.contains(t)))
-                || (joined.len() >= 4 && normalize(&p.display_name).contains(&joined))
+            rules::carries_name(
+                &target.name_tokens,
+                &target.display_name,
+                &p.display_name,
+                p.publisher.as_deref(),
+            )
         })
         .map(|p| p.display_name.clone())
         .collect()
@@ -1196,12 +1186,6 @@ fn name_only_target_from(name: &str, publisher: Option<&str>, snap: &Snapshot) -
         target.name_in_use = !target.namesakes.is_empty();
         target.kin_namesakes = kin_namesakes(&target, snap.programs());
         target.foldless_kin = foldless_kin(&target, snap.programs());
-        target.twin_installed = rules::twin_installed(
-            &target.display_name,
-            &target.namesakes,
-            &target.kin_namesakes,
-            &target.publisher_tokens,
-        );
         return target;
     }
     let tokens = significant_tokens(name);
@@ -1221,12 +1205,6 @@ fn name_only_target_from(name: &str, publisher: Option<&str>, snap: &Snapshot) -
     target.name_in_use = !target.namesakes.is_empty();
     target.kin_namesakes = kin_namesakes(&target, snap.programs());
     target.foldless_kin = foldless_kin(&target, snap.programs());
-    target.twin_installed = rules::twin_installed(
-        &target.display_name,
-        &target.namesakes,
-        &target.kin_namesakes,
-        &target.publisher_tokens,
-    );
     target
 }
 
@@ -1269,7 +1247,6 @@ pub fn name_target(name: &str, publisher: Option<&str>) -> ScanTarget {
         name_in_use: false,
         namesakes: Vec::new(),
         kin_namesakes: Vec::new(),
-        twin_installed: false,
         foldless_kin: false,
         other_installs: Vec::new(),
         publisher_guessed: false,
@@ -1437,7 +1414,6 @@ fn is_exact_with_version(name: &str, target: &ScanTarget) -> bool {
         name,
         &target.display_name,
         target.name_in_use,
-        target.twin_installed,
         &target.namesakes,
         &target.kin_namesakes,
         &target.publisher_tokens,
@@ -7121,7 +7097,6 @@ mod tests {
         let mut machine = listed("Lumen", "lumen", Some("Brightway"));
         machine.source = RegistrySource::new(Hive::LocalMachine, RegistryView::Native64);
         let t = name_only_target_with("Lumen", Some("Brightway"), &installed(vec![machine]));
-        assert!(t.twin_installed);
         assert!(!is_exact_with_version("Lumen", &t));
         let mut out = Vec::new();
         scan_software_root(Hive::CurrentUser, &keys.0, &t, false, &mut out);
@@ -7147,7 +7122,6 @@ mod tests {
                 name,
                 &t.display_name,
                 t.name_in_use,
-                t.twin_installed,
                 &t.namesakes,
                 &t.kin_namesakes,
                 &t.publisher_tokens,
@@ -7181,10 +7155,108 @@ mod tests {
                 "{removed} beside {stays}"
             );
         }
-        // `Lumen` beside Lumen.NET stays the program's own.
+        for (removed, stays) in rules::HELD_NAME_ROWS {
+            let t = target(removed, stays);
+            assert!(
+                !is_exact_with_version(removed, &t),
+                "{removed} beside {stays}"
+            );
+            assert_eq!(
+                under_publisher(removed, &t, Confidence::Medium),
+                Confidence::Medium,
+                "{removed} beside {stays}"
+            );
+        }
+        // Lumen.NET holds `Lumen`, a full stop cutting the words.
         let t = target("Lumen", "Lumen.NET");
-        assert!(!t.twin_installed);
-        assert!(is_exact_with_version("Lumen", &t));
+        assert!(!is_exact_with_version("Lumen", &t));
+    }
+
+    #[test]
+    fn a_namesake_written_with_accents_or_in_short_words_is_asked_about() {
+        // Each removed program beside a made-up one that stays, both by Brightway.
+        let target = |removed: &str, stays: &str| {
+            let other = listed(stays, "stays", Some("Brightway"));
+            name_only_target_with(removed, Some("Brightway"), &installed(vec![other]))
+        };
+        for (removed, stays) in [
+            ("Lumen", "Lumén Studio"),
+            ("Lumén", "Lumen Viewer"),
+            ("Team", "Team Viewer"),
+            ("Go", "Go Studio"),
+            ("Go", "Go"),
+            ("VR", "VR Studio"),
+            ("VR", "Brightway VR"),
+        ] {
+            let t = target(removed, stays);
+            assert_eq!(t.namesakes, [stays.to_string()], "{removed} beside {stays}");
+            assert!(t.name_in_use, "{removed} beside {stays}");
+            assert!(
+                !is_exact_with_version(removed, &t),
+                "{removed} beside {stays}"
+            );
+            assert_eq!(
+                under_publisher(removed, &t, Confidence::Medium),
+                Confidence::Medium,
+                "{removed} beside {stays}"
+            );
+            // A brand proves nothing while another program has the name.
+            let mut branded = t.clone();
+            branded.brand = Some("brightway".to_string());
+            branded.brand_alone = true;
+            assert!(
+                proving_brand(&branded).is_none(),
+                "{removed} beside {stays}"
+            );
+        }
+        // The install folder of `scan_filesystem` is not taken whole while the name is in use.
+        let stays = [listed("Go Studio", "stays", Some("Brightway"))];
+        assert!(name_in_use(&name_target("Go", Some("Brightway")), &stays));
+        // Alone, or beside a program whose name holds the short name only inside a word, nobody is asked.
+        assert!(
+            name_only_target_with("Go", Some("Brightway"), &installed(Vec::new()))
+                .namesakes
+                .is_empty()
+        );
+        assert!(target("Go", "Google Chrome").namesakes.is_empty());
+        assert!(target("VR", "Overdrive").namesakes.is_empty());
+    }
+
+    #[test]
+    fn the_vendors_key_is_not_taken_whole_beside_a_namesake_written_with_accents() {
+        let keys = TestKey(format!(r"Software\OxidizeAccentName{}", std::process::id()));
+        set_test_value(&format!(r"{}\Brightway\Lumen", keys.0), "theme", "dark");
+        let stays = listed("Lumén", "stays", None);
+        let t = name_only_target_with("Lumen Pro", Some("Brightway"), &installed(vec![stays]));
+        assert!(t.name_in_use);
+        let mut out = Vec::new();
+        scan_software_root(Hive::CurrentUser, &keys.0, &t, true, &mut out);
+        assert!(
+            out.iter().all(|l| l.confidence != Confidence::High),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn the_vendors_key_is_not_taken_whole_beside_a_short_accented_namesake_in_one_word() {
+        let keys = TestKey(format!(
+            r"Software\OxidizeShortAccent{}",
+            std::process::id()
+        ));
+        let vendor = format!(r"{}\Brightway", keys.0);
+        set_test_value(&format!(r"{vendor}\Zoé"), "theme", "dark");
+        let zoe = listed("Zoé", "zoe", Some("Brightway"));
+        let stays = listed("ZoéStudio", "stays", None);
+        let t = build_target_with(&zoe, &installed(vec![zoe.clone(), stays]));
+        assert!(t.name_in_use);
+        let mut out = Vec::new();
+        take_vendor_key(Hive::CurrentUser, &vendor, "Brightway", &t, &mut out);
+        assert!(
+            out.iter()
+                .all(|l| l.subpath.as_deref() != Some(vendor.as_str())
+                    || l.confidence != Confidence::High),
+            "{out:?}"
+        );
     }
 
     #[test]

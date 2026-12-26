@@ -553,9 +553,6 @@ pub struct ScanTarget {
     /// Those of `namesakes` by the program's publisher or by none: a name all
     /// of whose words stand in theirs is theirs as much.
     pub kin_namesakes: Vec<String>,
-    /// One of them has the program's name, versions and architectures aside:
-    /// a second copy, per user beside per machine. It caps the name at Medium.
-    pub twin_installed: bool,
     /// An installed Windows Installer entry that records no folder at all
     /// shares the program's name or publisher: nothing tells what of the
     /// vendor's key is its, so that key is Medium at most.

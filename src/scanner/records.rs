@@ -398,20 +398,25 @@ fn app_id_records(hive: Hive, places: &AppIdPlaces, target: &ScanTarget) -> Vec<
 }
 
 /// Are the words of an app id, the vendor's and the noise left out, another
-/// installed program's name, or the program's own while a twin is installed
-/// (see `rules::shared_name`)?
+/// installed program's name, or one that another installed program's name
+/// holds (see `rules::shared_name`)? The accents are taken off both sides, and an id
+/// with no word left that way is read by its words as they stand.
 fn app_id_names_another(id: &str, target: &ScanTarget) -> bool {
-    let own = id_words(&target.display_name);
-    let words: Vec<String> = id_words(id)
-        .into_iter()
-        .filter(|w| !target.publisher_tokens.contains(w))
+    let fold = |w: &String| super::rules::fold(w);
+    let own: Vec<String> = id_words(&target.display_name).iter().map(fold).collect();
+    let publisher: Vec<String> = target.publisher_tokens.iter().map(fold).collect();
+    let all: Vec<String> = id_words(id).iter().map(fold).collect();
+    let words: Vec<String> = all
+        .iter()
+        .filter(|w| !publisher.contains(w))
         .filter(|w| !crate::util::is_stopword(w) || own.contains(w))
         .filter(|w| !super::rules::is_version(w) || own.contains(w))
+        .cloned()
         .collect();
+    let words = if words.is_empty() { all } else { words };
     super::rules::shared_name(
         &words.join(" "),
         &target.display_name,
-        target.twin_installed,
         &target.namesakes,
         &target.kin_namesakes,
         &target.publisher_tokens,
@@ -1053,6 +1058,25 @@ mod tests {
         assert!(!app_id_is_programs("Brightway.Lumen_x1y2z3!App", &target));
         assert!(!app_id_is_programs(r"C:\Apps\brightway.lumen.exe", &target));
         assert!(!app_id_is_programs("BrightwayLumen", &target));
+    }
+
+    #[test]
+    fn an_app_id_beside_a_namesake_with_accents_or_in_short_words_names_another() {
+        // The namesakes as `namesakes` now hands them: found without accents, or by a short name's words.
+        for (name, stays, id) in [
+            ("Go", "Go Studio", "com.brightway.go"),
+            ("Lumén", "Lumen Viewer", "com.brightway.lumen"),
+            ("Lumen", "Lumén Studio", "com.brightway.lumen"),
+        ] {
+            let mut target = super::super::name_target(name, Some("Brightway Labs"));
+            target.namesakes = vec![stays.to_string()];
+            target.kin_namesakes = vec![stays.to_string()];
+            target.name_in_use = true;
+            assert!(app_id_names_another(id, &target), "{name} beside {stays}");
+        }
+        // Alone, the id stays the program's.
+        let alone = super::super::name_target("Go", Some("Brightway Labs"));
+        assert!(!app_id_names_another("com.brightway.go", &alone));
     }
 
     #[test]

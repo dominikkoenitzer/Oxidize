@@ -272,6 +272,81 @@ pub fn file_path() -> Result<PathBuf> {
 #[cfg(test)]
 pub(crate) fn use_test_list(path: &Path) {
     TEST_LIST.with(|t| *t.borrow_mut() = Some(path.to_path_buf()));
+    TEST_KNOWN.with(|t| *t.borrow_mut() = None);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The list a test finds where Windows keeps the local app data; None: the thread's own list.
+    static TEST_KNOWN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Make `path` the list this test thread finds where Windows keeps the local app data.
+#[cfg(test)]
+pub(crate) fn use_test_known_list(path: &Path) {
+    TEST_KNOWN.with(|t| *t.borrow_mut() = Some(path.to_path_buf()));
+}
+
+/// This account's list where Windows keeps its local app data, which a changed LOCALAPPDATA does not move; None when Windows does not answer.
+#[cfg(not(test))]
+fn known_file_path() -> Option<PathBuf> {
+    crate::system::known_folder(crate::system::Known::LocalAppData)
+        .map(|local| local.join("Oxidize").join(FILE_NAME))
+}
+
+/// The second place is handed in like the first: a test reads its own list there, unless it sets another.
+#[cfg(test)]
+fn known_file_path() -> Option<PathBuf> {
+    TEST_KNOWN
+        .with(|t| t.borrow().clone())
+        .or_else(|| file_path().ok())
+}
+
+/// This account's list where Windows keeps its local app data, when it is another file than `own`.
+fn known_beside(own: &Path) -> Option<PathBuf> {
+    known_file_path().filter(|known| key_of(known) != key_of(own))
+}
+
+/// The lists that hold beside `own`: this account's own where Windows keeps its local app data when that is another file, and those of the user signed in (`users_list_files`).
+fn lists_beside(own: &Path) -> Vec<PathBuf> {
+    known_beside(own)
+        .into_iter()
+        .chain(users_list_files())
+        .collect()
+}
+
+/// Is the drive of `letter` mapped to a share, as Windows says?
+#[cfg(windows)]
+fn remote_letter(letter: char) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOTE: u32 = 4;
+    let root: Vec<u16> = format!("{letter}:\\")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn remote_letter(_letter: char) -> bool {
+    false
+}
+
+/// Run as administrator and not as the user signed in, a list of another account that lies on a network path is neither read nor written, as opening it would sign the administrator in to a machine the user chose: the sentence that stops, for the first of `lists` that does.
+fn network_stop<'a>(lists: impl IntoIterator<Item = &'a Path>) -> Result<()> {
+    if !crate::safety::is_elevated() || runs_as_session_user() == Some(true) {
+        return Ok(());
+    }
+    for list in lists {
+        if rule::on_network(&list.to_string_lossy(), remote_letter) {
+            anyhow::bail!(
+                "Nothing is removed: the protected list {} of another account lies on a network path, and opening it as administrator would sign in to that machine.",
+                list.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The user's list. A missing file is an empty list.
@@ -298,14 +373,13 @@ fn removal_list_path() -> Result<PathBuf> {
 /// `load_for_removal` with the list kept in `path`: the window reads the file it shows.
 pub fn load_for_removal_from(path: &Path) -> Result<Protected> {
     let path = path.to_path_buf();
-    let mut list = match std::fs::read_to_string(&path) {
-        Ok(text) => checked(&path, &text)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Protected::default(),
-        Err(e) => anyhow::bail!(
-            "Nothing is removed: the protected list {} cannot be read ({e}).",
-            path.display()
-        ),
-    };
+    let mut list = read_own(&path)?;
+    // A run with a changed LOCALAPPDATA reads the list where Windows keeps it as well.
+    if let Some(known) = known_beside(&path) {
+        for entry in read_own(&known)?.entries() {
+            list.add(entry);
+        }
+    }
     for theirs in users_list(&path)? {
         for entry in theirs.entries() {
             list.add(entry);
@@ -314,16 +388,31 @@ pub fn load_for_removal_from(path: &Path) -> Result<Protected> {
     Ok(list)
 }
 
+/// A list of this account in `path`, as a removal reads it: a missing file is an empty list, one that cannot be read or a line that names no folder stops every removal.
+fn read_own(path: &Path) -> Result<Protected> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => checked(path, &text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Protected::default()),
+        Err(e) => anyhow::bail!(
+            "Nothing is removed: the protected list {} cannot be read ({e}).",
+            path.display()
+        ),
+    }
+}
+
 /// The lists that hold beside the own one: the list Oxidize's own start as administrator handed over, and, when this process does not run as the user signed in to this session, that user's list as found in their folder. A handover only adds; the signed-in user's list is looked for all the same. Their `%VAR%`s would be read as this account's folders, so a line with one stops every removal; so does a list that cannot be read, or a signed-in user whose list cannot be found or who cannot be told.
 fn users_list(own: &Path) -> Result<Vec<Protected>> {
-    let same_file = |a: &Path, b: &Path| key_of(a) == key_of(b);
-    let handed = handed_over().filter(|h| !same_file(h, own));
     let same = runs_as_session_user();
+    let handed = handed_over();
     let searched = if same == Some(true) {
         None
     } else {
         session_users_list()
     };
+    // Before any look at them: comparing names asks the disk too.
+    network_stop(handed.iter().chain(&searched).map(PathBuf::as_path))?;
+    let same_file = |a: &Path, b: &Path| key_of(a) == key_of(b);
+    let handed = handed.filter(|h| !same_file(h, own));
     let found_of = |r: &std::io::Result<String>| match r {
         Ok(text) => rule::Found::Read {
             variable: rule::names_variable(text),
@@ -412,6 +501,7 @@ pub fn panel_list() -> Result<PanelList> {
         Err(rule::Refused::OtherAccount) => anyhow::bail!(OTHER_ACCOUNT),
         Err(_) => anyhow::bail!(CANNOT_TELL),
     };
+    network_stop(shown.as_deref())?;
     // Every removal reads this account's own list too, so where it cannot be told nothing is shown either.
     let own = removal_list_path()?;
     let shown = shown.unwrap_or_else(|| own.clone());
@@ -428,8 +518,10 @@ pub fn panel_refusal(shown_is_own: bool, entry: &str) -> Option<&'static str> {
 
 /// The files a removal reads the list from: this account's own, then those of the user signed in that hold beside it.
 pub fn list_files() -> Result<Vec<PathBuf>> {
-    let mut files = vec![removal_list_path()?];
-    for file in users_list_files() {
+    let own = removal_list_path()?;
+    network_stop(users_list_files().iter().map(PathBuf::as_path))?;
+    let mut files = vec![own.clone()];
+    for file in lists_beside(&own) {
         if !files.iter().any(|f| key_of(f) == key_of(&file)) {
             files.push(file);
         }
@@ -476,17 +568,15 @@ pub fn note_problems(path: &Path) -> Vec<String> {
 fn checked(path: &Path, text: &str) -> Result<Protected> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (n, line) in text.lines().enumerate() {
-        let entry = line.trim().trim_start_matches('\u{feff}').trim();
-        if entry.starts_with('#') || entry.trim_matches('"').trim().is_empty() {
+        let Some(read) = rule::read_line(line, util::expand_env_vars) else {
             continue;
-        }
-        let why = rule::bad_line(&util::expand_env_vars(entry.trim_matches('"').trim())).or(
-            match entry_and_key(entry) {
-                Err(NotAdded::DriveRoot) => Some("is a whole drive"),
-                Err(NotAdded::NotFullPath) => Some("is not a full path with a drive letter"),
-                _ => None,
-            },
-        );
+        };
+        let entry = line.trim().trim_start_matches('\u{feff}').trim();
+        let why = read.err().or(match entry_and_key(entry) {
+            Err(NotAdded::DriveRoot) => Some("is a whole drive"),
+            Err(NotAdded::NotFullPath) => Some("is not a full path with a drive letter"),
+            _ => None,
+        });
         if let Some(why) = why {
             anyhow::bail!(
                 "Nothing is removed: line {} of the protected list {}, {entry}, {why}.",
@@ -582,7 +672,7 @@ pub fn load_for_clean() -> Result<Protected> {
 /// `load_for_clean` with the list kept in `path`, right before a clearing or cleaning starts.
 pub fn load_for_clean_from(path: &Path) -> Result<Protected> {
     let mut list = load_for_removal_from(path)?;
-    for file in std::iter::once(path.to_path_buf()).chain(users_list_files()) {
+    for file in std::iter::once(path.to_path_buf()).chain(lists_beside(path)) {
         if let Some(dir) = file.parent() {
             list.add(&dir.display().to_string());
         }
@@ -695,7 +785,9 @@ pub fn verdict(path: &Path, own_backups: bool) -> Verdict {
     };
     let mut entries: Vec<String> = list.entries().to_vec();
     if !own_backups {
-        for file in file_path().ok().into_iter().chain(users_list_files()) {
+        let own = file_path().ok();
+        let beside = own.as_deref().map_or_else(users_list_files, lists_beside);
+        for file in own.into_iter().chain(beside) {
             if let Some(dir) = file.parent() {
                 entries.push(dir.display().to_string());
             }
@@ -769,8 +861,9 @@ pub fn refusal(path: &Path, own_backups: bool) -> Option<String> {
 pub fn existing_entries() -> Result<Vec<(String, rule::FileId)>> {
     let list = load_for_removal()?;
     // The list files it read are noted too: one that goes would read as an empty list at the next look.
-    let files: Vec<String> = std::iter::once(removal_list_path()?)
-        .chain(users_list_files())
+    let own = removal_list_path()?;
+    let files: Vec<String> = std::iter::once(own.clone())
+        .chain(lists_beside(&own))
         .map(|p| p.display().to_string())
         .collect();
     let mut noted = Vec::new();
@@ -880,7 +973,7 @@ pub fn save(list: &Protected) -> Result<()> {
     save_to(list, &file_path()?)
 }
 
-/// Write the list into `path`. The file is written through its own handle, so it keeps its owner and rights and the user can still change it after a run as administrator; it is opened without sharing, so a removal that reads it meanwhile finds it unreadable and stops. A link in place of the file or of its folder is refused with one sentence and nothing is written: both are checked on the opened handles, and the folder stays held until the write is done.
+/// Write the list into `path`. The file is written through its own handle, so it keeps its owner and rights and the user can still change it after a run as administrator; it is opened without sharing, so a removal that reads it meanwhile finds it unreadable and stops. The bytes go in the order of `rule::save_steps`, so a power cut leaves the old list, the new one, or a first line that names no folder; a failure after the first step leaves that line and says so. A link in place of the file or of its folder is refused with one sentence and nothing is written: both are checked on the opened handles, and the folder stays held until the write is done.
 pub fn save_to(list: &Protected, path: &Path) -> Result<()> {
     use std::io::{Seek, Write};
     let dir = path
@@ -923,13 +1016,27 @@ pub fn save_to(list: &Protected, path: &Path) -> Result<()> {
     };
     rule::list_write(in_folder.reparse, file_held).map_err(link)?;
     let text = list.to_file_text();
-    file.seek(std::io::SeekFrom::Start(0))
-        .and_then(|_| file.write_all(text.as_bytes()))
-        .with_context(|| format!("writing {}", path.display()))?;
-    file.set_len(text.len() as u64)
-        .with_context(|| format!("cutting {} to the new list", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("writing {}", path.display()))?;
+    let steps = rule::save_steps(text.as_bytes());
+    for (done, step) in steps.iter().enumerate() {
+        let result = match step {
+            rule::SaveStep::Write(at, bytes) => file
+                .seek(std::io::SeekFrom::Start(*at))
+                .and_then(|_| file.write_all(bytes)),
+            rule::SaveStep::SetLen(len) => file.set_len(*len),
+            rule::SaveStep::Sync => file.sync_all(),
+        };
+        if let Err(e) = result {
+            let said = if rule::marked_after(&steps, done) {
+                format!(
+                    "Nothing is removed until the first line of the protected list {} is put right: the save stopped halfway and left that line naming no folder",
+                    path.display()
+                )
+            } else {
+                format!("writing {}", path.display())
+            };
+            return Err(anyhow::Error::new(e).context(said));
+        }
+    }
     drop(file);
     drop(folder);
     Ok(())
@@ -1472,6 +1579,41 @@ mod tests {
         // The same account: only its own folder, as before.
         use_test_account(None, Some(true), Some(&user));
         assert_eq!(verdict(&users_folder, false), Verdict::Free);
+    }
+
+    #[test]
+    fn the_list_where_windows_keeps_the_local_app_data_holds_beside_the_own() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_known_list_test");
+        let own_keep = dir.join("OwnKeep");
+        let known_keep = dir.join("KnownKeep");
+        let own = list_file(&dir, "changed", &format!("{}\n", own_keep.display()));
+        let entries = || load_for_removal().map(|l| l.entries().to_vec());
+        // A list of its own is read alone, never the list of the PC the test runs on.
+        use_test_list(&own);
+        assert_eq!(entries().unwrap(), [own_keep.display().to_string()]);
+        assert_eq!(list_files().unwrap(), std::slice::from_ref(&own));
+        // LOCALAPPDATA changed: the list where Windows keeps it holds as well, and its folder is kept.
+        let known = list_file(&dir, "known", &format!("{}\n", known_keep.display()));
+        use_test_known_list(&known);
+        let both = entries().unwrap();
+        assert!(both.contains(&own_keep.display().to_string()), "{both:?}");
+        assert!(both.contains(&known_keep.display().to_string()), "{both:?}");
+        assert_eq!(list_files().unwrap(), [own.clone(), known.clone()]);
+        assert!(matches!(
+            verdict(known.parent().unwrap(), false),
+            Verdict::Listed(_)
+        ));
+        // Not there: the own list alone; there but not readable: nothing is removed.
+        use_test_known_list(&dir.join(r"none\Oxidize\protected.txt"));
+        assert_eq!(entries().unwrap(), [own_keep.display().to_string()]);
+        let unreadable = dir.join(r"folder\Oxidize\protected.txt");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        use_test_known_list(&unreadable);
+        let e = entries().unwrap_err().to_string();
+        assert!(e.starts_with("Nothing is removed"), "{e}");
+        // The same file by two names is read once.
+        use_test_known_list(&own);
+        assert_eq!(entries().unwrap(), [own_keep.display().to_string()]);
     }
 
     #[test]
