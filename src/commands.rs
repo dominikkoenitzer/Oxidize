@@ -15,7 +15,7 @@ macro_rules! println {
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::json;
 
@@ -2282,7 +2282,10 @@ impl std::error::Error for DocumentsStop {}
 
 /// The documents of a person's in the app's data folder, outside its cache and temp folders.
 fn app_documents(app: &Package, local: Option<&std::path::Path>) -> Result<Vec<Document>> {
-    match local.and_then(|local| packages::data_folder(local, &app.family_name)) {
+    let local = local.context("the folder of the apps' data is not known")?;
+    let place = packages::data_place(local, &app.family_name)
+        .context("the app's data folder could not be looked into")?;
+    match place {
         Some(folder) => documents::in_app_data(&folder),
         None => Ok(Vec::new()),
     }
@@ -2318,7 +2321,7 @@ pub(crate) fn package_stop(
         return Some(uninstall::ProtectedStop(why));
     }
     let data =
-        local_appdata.and_then(|local| crate::packages::data_folder(local, &app.family_name));
+        local_appdata.and_then(|local| packages::data_place(local, &app.family_name).ok()?);
     let folders: Vec<PathBuf> = data.into_iter().collect();
     uninstall::protected_stop(&folders).or_else(|| {
         clean::protect::existing_entries()
@@ -5157,12 +5160,15 @@ mod tests {
         }
     }
 
+    /// A folder for the apps' data that is not there.
+    const NO_DATA: &str = "no such folder";
+
     /// The fake store, a folder standing in for `%LOCALAPPDATA%` and a scan
     /// by name that finds one folder by the app's name.
     fn fake_env(store: &FakePackageStore, local_appdata: Option<PathBuf>) -> StoreEnv<'_> {
         StoreEnv {
             store,
-            local_appdata,
+            local_appdata: local_appdata.or_else(|| Some(PathBuf::from(NO_DATA))),
             scan_by_name: |target| {
                 vec![Leftover::fs(
                     crate::model::LeftoverKind::Directory,
@@ -5505,9 +5511,13 @@ mod tests {
         let env = fake_env(&store, None);
 
         for app in [&engine, &windows_store] {
-            let err = remove_package(&store, app, None, &[], &mut || -> Result<()> {
-                panic!("closed")
-            })
+            let err = remove_package(
+                &store,
+                app,
+                Some(NO_DATA.as_ref()),
+                &[],
+                &mut || -> Result<()> { panic!("closed") },
+            )
             .unwrap_err();
             assert!(format!("{err:#}").contains(" stays: "), "{err:#}");
         }
@@ -5583,7 +5593,8 @@ mod tests {
         let mut store = FakePackageStore::new(vec![notes.clone()]);
         store.takes = Some((notes.full_name.clone(), keep.clone()));
         store.fail_with = Some("0x80073CFA, removal failed".to_string());
-        let err = remove_package(&store, &notes, None, &[], &mut || Ok(())).unwrap_err();
+        let err = remove_package(&store, &notes, Some(NO_DATA.as_ref()), &[], &mut || Ok(()))
+            .unwrap_err();
         assert!(err.is::<uninstall::ProtectedGone>(), "{err:#}");
         // Windows removed the app and the entry went with it: the app counts as gone, the run as failed.
         let removed = FakePackageStore::new(Vec::new());
@@ -6359,6 +6370,18 @@ mod tests {
         assert!(err.is::<DocumentsStop>(), "{err:#}");
         assert!(store.removed.borrow().is_empty());
         std::fs::remove_file(&late).unwrap();
+        // An app moved to another drive: its whole data folder is a link.
+        let paint = &notes_and_paint()[1];
+        let made = std::process::Command::new(system::system32("cmd.exe"))
+            .args(["/c", "mklink", "/J"])
+            .arg(local.join("Packages").join(&paint.family_name))
+            .arg(&data)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert!(documents_stop(paint, with, &[]).is_some());
+        // Without knowing where the apps' data lies nobody can say that there is none.
+        remove_package(&store, &notes, None, &agreed, &mut || Ok(())).unwrap_err();
         remove_package(&store, &notes, with, &agreed, &mut || Ok(())).unwrap();
         assert_eq!(store.removed.borrow().len(), 1);
     }

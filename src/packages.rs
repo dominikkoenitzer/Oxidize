@@ -354,6 +354,19 @@ pub fn data_folder(local_appdata: &Path, family_name: &str) -> Option<PathBuf> {
     (meta.is_dir() && !meta.file_type().is_symlink()).then_some(folder)
 }
 
+/// Where Windows keeps the app's data, also when that is a link, as for an app moved to another drive. None only when nothing is there.
+pub fn data_place(local_appdata: &Path, family_name: &str) -> std::io::Result<Option<PathBuf>> {
+    if !is_family_name(family_name) {
+        return Ok(None);
+    }
+    let folder = local_appdata.join("Packages").join(family_name);
+    match std::fs::symlink_metadata(&folder) {
+        Ok(_) => Ok(Some(folder)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Where Windows keeps what belongs to its packages: the `WindowsApps`
 /// folders and aliases, every `Packages` folder, the AppModel and
 /// AppContainer registry. A scan by name never reports anything there.

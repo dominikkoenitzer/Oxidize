@@ -73,40 +73,53 @@ pub(crate) fn split(item: &Leftover) -> Result<Split> {
     Ok(parts)
 }
 
-/// The folders of a Store app's data that Windows and the app empty on their own. A desktop program in a package keeps its real data in two folders of `LocalCache`, so those are looked into.
+/// The folders of a Store app's data that hold nothing but caches and what is temporary, named one by one: `AC` and `LocalCache` as a whole are where a program in a package keeps its real data. A folder too many here costs a person's file.
 fn is_app_cache(below: &[String]) -> bool {
     let below: Vec<&str> = below.iter().map(String::as_str).collect();
     match below.as_slice() {
-        ["ac" | "tempstate", ..] => true,
-        ["localcache", "local", "temp", ..] => true,
-        ["localcache"] | ["localcache", "local" | "roaming", ..] => false,
-        ["localcache", ..] => true,
+        ["tempstate", ..] | ["localcache", "local", "temp", ..] => true,
+        ["ac", "temp" | "inetcache" | "inetcookies" | "inethistory", ..] => true,
+        ["ac" | "localcache", name, ..] => scanner::content::made_anew(name),
         _ => false,
     }
 }
 
-/// The documents of a person's in the data folder of a Store app, which Windows deletes with the app. An error when it cannot be read whole.
+/// The documents of a person's in the data folder of a Store app, which Windows deletes with the app. A link is looked into, as an app that was moved to another drive keeps its data behind one. An error when anything cannot be read.
 pub fn in_app_data(folder: &Path) -> Result<Vec<Document>> {
-    let mut parts = Split::default();
+    let whole = std::fs::canonicalize(folder)
+        .with_context(|| format!("{} could not be looked into", folder.display()))?;
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::from([whole]);
     let mut open = vec![(folder.to_path_buf(), Vec::<String>::new())];
     while let Some((dir, below)) = open.pop() {
         let look = || format!("{} could not be looked into", dir.display());
         for entry in std::fs::read_dir(&dir).with_context(look)? {
             let entry = entry.with_context(look)?;
+            let path = entry.path();
             let mut names = below.clone();
             names.push(entry.file_name().to_string_lossy().to_lowercase());
-            if is_app_cache(&names) {
+            let is_folder = !entry.file_type().with_context(look)?.is_file();
+            if is_folder && is_app_cache(&names) {
                 continue;
             }
-            if entry.file_type().with_context(look)?.is_dir() {
-                open.push((entry.path(), names));
-            } else {
-                sort_file(entry.path(), &mut parts)?;
+            let there = || format!("{} could not be looked into", path.display());
+            let meta = std::fs::metadata(&path).with_context(there)?;
+            if meta.is_dir() {
+                // Each folder once, however many links lead to it, so a circle ends.
+                if seen.insert(std::fs::canonicalize(&path).with_context(there)?) {
+                    open.push((path, names));
+                }
+            } else if scanner::content::persons_kind(&entry.file_name().to_string_lossy()) {
+                found.push(Document {
+                    path,
+                    bytes: meta.len(),
+                    modified: meta.modified().ok(),
+                });
             }
         }
     }
-    parts.stay.sort();
-    Ok(parts.stay)
+    found.sort();
+    Ok(found)
 }
 
 /// Put one file where it belongs. Says whether it is a document.
@@ -235,12 +248,16 @@ mod tests {
             "LocalCache/Roaming/Quill/plan.odt",
             "LocalCache/Local/Quill/song.mp3",
             "RoamingState/photo.jpg",
+            "AC/Quill/plan.odt",
+            "LocalCache/LocalLow/Quill/plan.odt",
+            "LocalCache/Quill/plan.odt",
+            "LocalCache/tile.jpg",
         ];
         let not_mine = [
             "AC/INetCache/banner.jpg",
             "TempState/shot.jpg",
-            "LocalCache/tile.jpg",
-            "LocalCache/images/tile.jpg",
+            "AC/Temp/tile.jpg",
+            "LocalCache/Cache/tile.jpg",
             "LocalCache/Local/Temp/tile.jpg",
             "LocalState/state.db",
         ];
@@ -261,5 +278,40 @@ mod tests {
         let found: Vec<PathBuf> = found.into_iter().map(|d| d.path).collect();
         assert_eq!(found, wanted);
         assert!(in_app_data(&base.join("none")).is_err());
+    }
+
+    /// Make the folder `link` lead to `to`.
+    fn junction(link: &Path, to: &Path) {
+        let made = std::process::Command::new(crate::system::system32("cmd.exe"))
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+    }
+
+    #[test]
+    fn an_apps_data_behind_a_link_is_looked_into() {
+        let base = crate::backup::TestDir::new("oxidize_app_link_test");
+        let (app, other) = (base.join("app"), base.join("other"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(other.join("LocalState")).unwrap();
+        std::fs::write(other.join("LocalState").join("letter.docx"), "x").unwrap();
+        junction(&app.join("LocalState"), &other.join("LocalState"));
+        // A circle ends, and nothing is counted twice.
+        junction(&app.join("again"), &app);
+        junction(&other.join("LocalState").join("back"), &other);
+        assert_eq!(in_app_data(&app).unwrap().len(), 1);
+        // The whole folder as the link.
+        let moved = base.join("moved");
+        junction(&moved, &other);
+        assert_eq!(in_app_data(&moved).unwrap().len(), 1);
+        // One that leads nowhere can hide anything.
+        let gone = base.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        junction(&app.join("lost"), &gone);
+        std::fs::remove_dir(&gone).unwrap();
+        assert!(in_app_data(&app).is_err());
     }
 }

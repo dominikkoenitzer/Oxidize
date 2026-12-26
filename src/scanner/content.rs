@@ -43,7 +43,7 @@ pub(super) fn ending(name: &str) -> String {
 }
 
 /// Is a folder of this name made anew by whatever program runs?
-pub(super) fn made_anew(name: &str) -> bool {
+pub(crate) fn made_anew(name: &str) -> bool {
     MADE_ANEW.contains(&squash(name).as_str())
 }
 
