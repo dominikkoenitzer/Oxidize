@@ -256,7 +256,10 @@ fn check(action: &Undo, came_home: bool) -> Result<()> {
         // The same answers the real run gives: a copy with something new in
         // its place stays where it is, and one already home is fine.
         Undo::MoveBack { from, to, partial } => match (from.exists(), to.exists()) {
-            (true, true) if *partial && missing_part(from, to) => Ok(()),
+            (true, true) if *partial && missing_part(from, to) => match made_anew(from, to)? {
+                0 => Ok(()),
+                _ => anyhow::bail!(MADE_ANEW),
+            },
             (true, true) => anyhow::bail!("already exists: {}", to.display()),
             (false, false) => {
                 anyhow::bail!("the quarantined copy is missing: {}", from.display())
@@ -366,7 +369,11 @@ fn move_back(from: &Path, to: &Path, partial: bool, came_home: bool) -> Result<(
     }
     if partial && to.exists() && missing_part(from, to) {
         put_back_missing(from, to)?;
-        // What is left in the copy is what the delete never took.
+        // What is left in the copy is what the delete never took, unless a file was made anew since.
+        let differ = made_anew(from, to)?;
+        if differ > 0 {
+            anyhow::bail!(MADE_ANEW);
+        }
         if let Some(why) = crate::clean::protect::refusal(from, true) {
             anyhow::bail!(why);
         }
@@ -390,6 +397,55 @@ fn missing_part(from: &Path, to: &Path) -> bool {
     // A link is not a folder by this reading, so neither side is followed.
     let dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     dir(from) && dir(to) && !backup::still_whole(to, from)
+}
+
+/// Said when only a part of a folder could go back.
+const MADE_ANEW: &str =
+    "what was missing goes back, but some files there are different now, so the backup keeps its own";
+
+/// How many files of the copy have another one in their place now. The copy may be the only one of what they held.
+fn made_anew(from: &Path, to: &Path) -> Result<usize> {
+    let reading = |p: &Path| format!("reading {}", p.display());
+    let mut differ = 0;
+    for entry in fs::read_dir(from).with_context(|| reading(from))? {
+        let entry = entry.with_context(|| reading(from))?;
+        let copy_is = entry.file_type().with_context(|| reading(from))?;
+        let (copy, home) = (entry.path(), to.join(entry.file_name()));
+        let there = match fs::symlink_metadata(&home) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            there => there.with_context(|| reading(&home))?,
+        };
+        if copy_is.is_dir() && there.is_dir() {
+            differ += made_anew(&copy, &home)?;
+        } else if copy_is.is_symlink() && there.file_type().is_symlink() {
+            differ += usize::from(fs::read_link(&copy).ok() != fs::read_link(&home).ok());
+        } else {
+            let same = copy_is.is_file()
+                && there.is_file()
+                && same_bytes(&copy, &home).with_context(|| reading(&home))?;
+            differ += usize::from(!same);
+        }
+    }
+    Ok(differ)
+}
+
+/// Do two files hold the same?
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut one, mut two) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+    loop {
+        let n = a.read(&mut one)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        if b.read_exact(&mut two[..n]).is_err() || one[..n] != two[..n] {
+            return Ok(false);
+        }
+    }
 }
 
 /// Move each item of the copy that is not at the target back into it.
@@ -1023,15 +1079,16 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_was_only_partly_removed_comes_back_whole() {
+    fn a_folder_that_was_only_partly_removed_comes_back_beside_what_changed() {
         let (app, session, _cleanup) = partly_removed("partly_removed");
         // What the delete never took was changed since, and stays as it is.
         fs::write(app.join("z.txt"), "changed").unwrap();
 
         let dry = restore(&listed(&session), true).unwrap();
-        assert!(dry.iter().all(|i| i.result.is_ok()), "{dry:?}");
         let items = restore(&listed(&session), false).unwrap();
-        assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
+        for said in [&dry[0].result, &items[0].result] {
+            assert_eq!(said.as_ref().unwrap_err(), MADE_ANEW);
+        }
         for (file, text) in [
             ("a.txt", "first"),
             (r"sub\b.txt", "inner"),
@@ -1039,10 +1096,48 @@ mod tests {
         ] {
             assert_eq!(fs::read_to_string(app.join(file)).unwrap(), text, "{file}");
         }
+        // The backup holds the only copy of what the changed file was.
+        assert!(listed(&session).restored.is_none());
+        let copy = copy_of(&session, &app);
+        assert_eq!(fs::read_to_string(copy.join("z.txt")).unwrap(), "last");
+    }
+
+    #[test]
+    fn a_partly_removed_folder_with_nothing_changed_comes_back_whole() {
+        let (app, session, _cleanup) = partly_removed("partly_unchanged");
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
+        }
+        assert!(app.join("a.txt").exists());
         assert!(listed(&session).restored.is_some());
         assert!(!session.root().join("files").exists());
         let again = restore(&listed(&session), false).unwrap();
         assert!(again.iter().all(|i| i.result.is_ok()), "{again:?}");
+    }
+
+    #[test]
+    fn a_file_made_anew_does_not_cost_the_copy_of_the_old_one() {
+        let root = crate::backup::TestDir::new("oxidize_restore_made_anew");
+        let (copy, home) = (root.join("copy"), root.join("home"));
+        for dir in [copy.join("sub"), home.join("sub")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(copy.join("drafts.db"), "drafts").unwrap();
+        fs::write(copy.join("locked.log"), "same").unwrap();
+        fs::write(home.join("locked.log"), "same").unwrap();
+        fs::write(copy.join("sub").join("notes.db"), "old").unwrap();
+        fs::write(home.join("sub").join("notes.db"), "new").unwrap();
+        let said = move_back(&copy, &home, true, false).unwrap_err();
+        assert_eq!(said.to_string(), MADE_ANEW);
+        assert!(home.join("drafts.db").exists());
+        let read = |dir: &Path| fs::read_to_string(dir.join("sub").join("notes.db")).unwrap();
+        assert_eq!((read(&home).as_str(), read(&copy).as_str()), ("new", "old"));
+        // The rest of a copy that holds nothing else goes.
+        fs::write(copy.join("late.txt"), "x").unwrap();
+        fs::write(copy.join("sub").join("notes.db"), "new").unwrap();
+        move_back(&copy, &home, true, false).unwrap();
+        assert!(!copy.exists() && home.join("late.txt").exists());
     }
 
     #[test]

@@ -1360,20 +1360,21 @@ fn complete_confirm_text(name: &str, ctx: &SafetyContext) -> String {
     if ctx.dry_run {
         format!(
             "Preview removing {name} completely? Dry run is on: nothing is closed or removed, \
-             what is listed here would go, also data its own uninstaller offers to keep."
+             what is listed here would go, also data its own uninstaller offers to keep, and a \
+             folder or key of the vendor's that is empty then."
         )
     } else if ctx.make_backups {
         // The backup holds only what Oxidize removes itself.
         format!(
             "Remove {name} completely? Running copies are asked to close and what is listed \
-             here goes, also data its own uninstaller offers to keep. A backup is kept. What its \
-             own uninstaller removes, if it runs, is not in the backup."
+             here goes, also data its own uninstaller offers to keep, and a folder or key of the \
+             vendor's that is empty then. A backup is kept. What its own uninstaller removes, if it runs, is not in the backup."
         )
     } else {
         format!(
             "Remove {name} completely? Running copies are asked to close and what is listed \
-             here goes permanently, also data its own uninstaller offers to keep. No backup is \
-             kept."
+             here goes permanently, also data its own uninstaller offers to keep, and a folder or \
+             key of the vendor's that is empty then. No backup is kept."
         )
     }
 }
@@ -1557,7 +1558,7 @@ fn complete_status(name: &str, out: &Outcome, dry_run: bool) -> String {
         e.clone()
     } else if out.uninstaller_left_it_registered() {
         format!(
-            "{name} is still registered. The uninstaller may have been cancelled or is still running."
+            "{name} is still registered. The uninstaller may have been cancelled or has failed."
         )
     } else if !out.unseen.is_empty() && out.unseen.len() == out.verdict.remaining.len() {
         format!(
@@ -1823,7 +1824,11 @@ impl OxidizeApp {
                 Action::RemoveCompletely(p) if self.confirm.is_none() => {
                     let id = pick(&p);
                     match &self.scan {
-                        Some(report) if self.scan_for.as_deref() == Some(id.as_str()) => {
+                        // A list from before the program was installed again shows less than what goes.
+                        Some(report)
+                            if report.installed
+                                && self.scan_for.as_deref() == Some(id.as_str()) =>
+                        {
                             let shown = report.clone();
                             self.confirm = Some(Confirm::Complete(p, self.safety_ctx(), shown));
                         }
@@ -2588,7 +2593,7 @@ fn show_complete(ui: &mut egui::Ui, t: &Tint, done: &Completed, undo: bool, idle
         ui.add(
             egui::Label::new(
                 RichText::new(format!(
-                    "{} is still registered. The uninstaller may have been cancelled or is still running.",
+                    "{} is still registered. The uninstaller may have been cancelled or has failed.",
                     done.program.display_name
                 ))
                 .color(t.amber),
@@ -5169,14 +5174,14 @@ mod tests {
         assert_eq!(
             complete_confirm_text("Example Player", &ctx(false, true)),
             "Remove Example Player completely? Running copies are asked to close and what is \
-             listed here goes, also data its own uninstaller offers to keep. A backup is kept. \
-             What its own uninstaller removes, if it runs, is not in the backup."
+             listed here goes, also data its own uninstaller offers to keep, and a folder or key \
+             of the vendor's that is empty then. A backup is kept. What its own uninstaller removes, if it runs, is not in the backup."
         );
         assert_eq!(
             complete_confirm_text("Example Player", &ctx(false, false)),
             "Remove Example Player completely? Running copies are asked to close and what is \
-             listed here goes permanently, also data its own uninstaller offers to keep. No \
-             backup is kept."
+             listed here goes permanently, also data its own uninstaller offers to keep, and a \
+             folder or key of the vendor's that is empty then. No backup is kept."
         );
         assert!(complete_confirm_text("Example Player", &ctx(true, true))
             .contains("nothing is closed or removed"));

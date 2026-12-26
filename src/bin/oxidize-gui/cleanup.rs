@@ -566,7 +566,7 @@ fn buttons(
                 .frame(false)
                 .selected(state.show_protected),
         )
-        .on_hover_text("Folders and files Clean up never touches");
+        .on_hover_text("Folders and files that are never cleaned or removed, and that keep a program in or around them from being uninstalled");
     if toggle.clicked() {
         state.show_protected = !state.show_protected;
     }
@@ -1083,7 +1083,7 @@ pub fn protected_panel(ui: &mut egui::Ui, t: &Tint, state: &mut Cleanup) {
     ui.add(
         egui::Label::new(
             RichText::new(
-                "Never cleaned, with everything inside. A path such as %TEMP%\\tools works too.",
+                "Never cleaned or removed, with everything inside. A program whose folders hold one is not uninstalled. A path such as %TEMP%\\tools works too.",
             )
             .small()
             .color(t.weak),

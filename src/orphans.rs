@@ -10,12 +10,13 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 
 use crate::model::{Confidence, Hive, Leftover, LeftoverKind, Package, Program};
 use crate::reach::Reach;
-use crate::scanner;
+use crate::scanner::{self, again::Seen};
 use crate::system;
 use crate::util::{self, normalize, significant_tokens};
 
@@ -259,12 +260,11 @@ pub fn dangling_references() -> Vec<Leftover> {
             if !path_folder_gone(&dir, &roots) {
                 continue;
             }
-            out.push(Leftover::path_entry(
-                hive,
-                entry,
-                Confidence::High,
-                "folder does not exist",
-            ));
+            if hive == Hive::LocalMachine && per_user(&entry) {
+                continue;
+            }
+            let item = Leftover::path_entry(hive, entry, Confidence::High, "folder does not exist");
+            out.push(while_gone(item, &dir));
         }
     }
 
@@ -287,14 +287,18 @@ pub fn dangling_references() -> Vec<Leftover> {
             let Some(exe) = system::command_exe(&data) else {
                 continue;
             };
+            if *hive == Hive::LocalMachine && per_user(&data) {
+                continue;
+            }
             if exe.is_absolute() && system::is_missing(&exe) && system::volume_available(&exe) {
-                out.push(Leftover::reg_value(
+                let item = Leftover::reg_value(
                     *hive,
                     *base,
                     name,
                     Confidence::High,
                     "autostart, file does not exist",
-                ));
+                );
+                out.push(while_gone(item, &exe));
             }
         }
     }
@@ -306,24 +310,26 @@ pub fn dangling_references() -> Vec<Leftover> {
             && system::volume_available(exe)
             && !system::in_windows_dir(exe)
         {
-            out.push(Leftover::service(
+            let item = Leftover::service(
                 svc.name,
                 &exe.to_string_lossy(),
                 Confidence::High,
                 "file does not exist",
-            ));
+            );
+            out.push(while_gone(item, exe));
         }
     }
 
     for task in system::scheduled_tasks() {
         let Some(exe) = &task.exe else { continue };
         if task_gone(&task) {
-            out.push(Leftover::task(
+            let item = Leftover::task(
                 task.name,
                 &exe.to_string_lossy(),
                 Confidence::High,
                 "file does not exist",
-            ));
+            );
+            out.push(while_gone(item, exe));
         }
     }
 
@@ -332,9 +338,14 @@ pub fn dangling_references() -> Vec<Leftover> {
     out
 }
 
-/// Is the file a task runs gone? A command in a per-user folder is expanded
-/// for the task's own account, which may be another user's, so it never is.
-fn task_gone(task: &system::TaskInfo) -> bool {
+/// `item`, which goes only while `gone` is not there: it is looked at once more right before.
+fn while_gone(mut item: Leftover, gone: &std::path::Path) -> Leftover {
+    item.seen = Some(Arc::new(Seen::of_gone(gone.to_path_buf())));
+    item
+}
+
+/// Does a command or folder of the whole machine name a per-user folder? Windows expands it for each account, so it can be there for another one.
+fn per_user(raw: &str) -> bool {
     const PER_USER: &[&str] = &[
         "%localappdata%",
         "%appdata%",
@@ -346,12 +357,15 @@ fn task_gone(task: &system::TaskInfo) -> bool {
         // Also %OneDriveConsumer% and %OneDriveCommercial%.
         "%onedrive",
     ];
+    let raw = raw.to_lowercase();
+    PER_USER.iter().any(|v| raw.contains(v))
+}
+
+/// Is the file a task runs gone? A command in a per-user folder is expanded
+/// for the task's own account, which may be another user's, so it never is.
+fn task_gone(task: &system::TaskInfo) -> bool {
     let Some(exe) = &task.exe else { return false };
-    let per_user = task.command.as_deref().is_some_and(|c| {
-        let c = c.to_lowercase();
-        PER_USER.iter().any(|v| c.contains(v))
-    });
-    !per_user
+    !task.command.as_deref().is_some_and(per_user)
         && exe.is_absolute()
         && system::is_missing(exe)
         && system::volume_available(exe)
@@ -416,6 +430,13 @@ mod tests {
         let found = unclaimed_below(roots(), &[]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, base.0.join("shared").join("Zzquillmark"));
+    }
+
+    #[test]
+    fn a_command_of_the_whole_machine_in_a_per_user_folder_may_be_another_accounts() {
+        assert!(per_user(r#""%LocalAppData%\Harbor\harbor.exe" /quiet"#));
+        assert!(per_user(r"%USERPROFILE%\bin"));
+        assert!(!per_user(r"%ProgramFiles%\Harbor\harbor.exe"));
     }
 
     #[test]

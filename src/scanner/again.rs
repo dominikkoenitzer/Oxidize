@@ -36,6 +36,8 @@ pub struct Seen {
     target: Option<ScanTarget>,
     /// The list held the item because no installed program claimed it.
     unclaimed: bool,
+    /// The list held the item because this file or folder was gone.
+    gone: Option<PathBuf>,
     then: Installed,
 }
 
@@ -44,7 +46,21 @@ impl Seen {
         Seen {
             target: Some(target.clone()),
             unclaimed: false,
+            gone: None,
             then,
+        }
+    }
+
+    /// For what points at `gone`, which was not there.
+    pub fn of_gone(gone: PathBuf) -> Seen {
+        Seen {
+            target: None,
+            unclaimed: false,
+            gone: Some(gone),
+            then: Installed {
+                programs: Vec::new(),
+                apps: None,
+            },
         }
     }
 
@@ -53,6 +69,7 @@ impl Seen {
         Seen {
             target: target.cloned(),
             unclaimed: true,
+            gone: None,
             then,
         }
     }
@@ -256,7 +273,8 @@ pub struct Again {
 impl Again {
     /// Reads only when a list came with what it was made from: build output has no owner to ask about.
     pub fn new(items: &[Leftover], read: &dyn Fn() -> Result<Installed>) -> Result<Again> {
-        let asked = items.iter().any(|l| l.seen.is_some());
+        let owned = |s: &Arc<Seen>| s.gone.is_none();
+        let asked = items.iter().any(|l| l.seen.as_ref().is_some_and(owned));
         Ok(Again {
             now: if asked { Some(read()?) } else { None },
             since: RefCell::default(),
@@ -265,6 +283,9 @@ impl Again {
 
     /// Is `item` no longer what the list showed: somebody else's by now, or a folder that holds something new?
     pub fn changed(&self, item: &Leftover) -> bool {
+        if let Some(gone) = item.seen.as_ref().and_then(|s| s.gone.as_deref()) {
+            return !system::is_missing(gone);
+        }
         let (Some(seen), Some(now)) = (&item.seen, &self.now) else {
             return false;
         };
@@ -307,6 +328,21 @@ mod tests {
     use super::*;
     use crate::model::RegistryView;
     use crate::packages::fake::package;
+
+    #[test]
+    fn what_points_at_a_file_that_is_back_stays() {
+        let base = crate::backup::TestDir::new("oxidize_gone_and_back");
+        fs::create_dir_all(&*base).unwrap();
+        let exe = base.join("harbor.exe");
+        let mut run = Leftover::service("Harbor".to_string(), "", Confidence::High, "gone");
+        run.seen = Some(Arc::new(Seen::of_gone(exe.clone())));
+        // Nothing installed has to be read for it.
+        let unread = || anyhow::bail!("the installed programs could not be read");
+        let again = Again::new(std::slice::from_ref(&run), &unread).unwrap();
+        assert!(!again.changed(&run));
+        fs::write(&exe, "x").unwrap();
+        assert!(again.changed(&run));
+    }
 
     fn program(name: &str, publisher: &str, folder: &str) -> Program {
         Program {
