@@ -271,7 +271,8 @@ fn scheme_names_program(scheme: &str, target: &ScanTarget) -> Option<Confidence>
     if brand {
         Some(Confidence::High)
     } else {
-        is_product_name(scheme, target).then_some(Confidence::Medium)
+        (is_product_name(scheme, target) && super::stands_alone(scheme, target))
+            .then_some(Confidence::Medium)
     }
 }
 
@@ -612,7 +613,8 @@ fn scan_temp_dir(root: &Path, target: &ScanTarget, snap: &Snapshot) -> Vec<Lefto
         }
         // The name alone, so never High.
         let hit = score_product(&name, target)
-            .map(|(_, reason)| (Confidence::Medium, format!("{reason}, in the temp folder")));
+            .map(|hit| super::graded(hit, super::stands_alone(&name, target), target))
+            .map(|(conf, reason)| (conf, format!("{reason}, in the temp folder")));
         if let Some((conf, reason)) = hit {
             push_dir_leftover(&mut out, path, conf, reason, snap.roots());
         }
@@ -896,6 +898,31 @@ mod tests {
         assert!(
             found.iter().any(|l| Path::new(&l.path) == holder),
             "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_part_of_a_gone_programs_name_gives_it_no_temp_folder_and_no_link_type() {
+        let snap = Snapshot::with_programs(Vec::new());
+        let t = crate::scanner::name_only_target_with("Quillmark Studio", None, &snap);
+        let root = crate::backup::TestDir::new("oxidize_part_of_a_name_temp_test");
+        for name in ["Studio", "Inkwell Studio", "Quillmark Studio"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        for l in scan_temp_dir(&root, &t, &snap) {
+            let own = Path::new(&l.path) == root.join("Quillmark Studio");
+            let want = if own {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            };
+            assert_eq!(l.confidence, want, "{}", l.path);
+        }
+        assert_eq!(scheme_names_program("studio", &t), None);
+        assert_eq!(scheme_names_program("inkwell-studio", &t), None);
+        assert_eq!(
+            scheme_names_program("quillmark-studio", &t),
+            Some(Confidence::Medium)
         );
     }
 

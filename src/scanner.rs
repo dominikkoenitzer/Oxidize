@@ -1319,7 +1319,7 @@ fn vendor_dir_of(
             && !system::path_under(exe, loc)
             && !names
                 .iter()
-                .any(|n| carries_brand(n, brand) || score_product(n, target).is_some())
+                .any(|n| carries_brand(n, brand) || is_named_for(n, target))
     });
     (!foreign).then_some(dir)
 }
@@ -1491,8 +1491,10 @@ fn shared_install_folder(
             // Right in the install folder: the program's own.
             return false;
         };
-        score_product(subfolder, target).is_none()
-            && names.iter().all(|n| score_product(n, target).is_none())
+        let parent = loc.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        let own =
+            score_product(subfolder, target).is_some() && stands_in(parent, subfolder, target);
+        !own && !names.iter().any(|n| is_named_for(n, target))
     })
 }
 
@@ -2024,9 +2026,68 @@ fn name_hit(name: &str, target: &ScanTarget) -> Option<(bool, String)> {
 }
 
 /// How sure a folder named `name` is the program's, by the rules every
-/// leftover folder is scored with.
+/// leftover folder is scored with. None where only a part of the name says so.
 pub fn folder_score(name: &str, target: &ScanTarget) -> Option<(Confidence, String)> {
-    score_product(name, target)
+    score_product(name, target).filter(|_| stands_alone(name, target))
+}
+
+/// Does a name that [`name_hit`] accepts say by itself whose it is? It has to carry every word of the program's name, the maker's too. Without the maker's word nothing foreign may stand beside the rest: "Inkwell Studio" is not "Quillmark Studio"'s. And a single word of a longer name, "Studio", may be anybody's, unless the program's own file has it.
+fn stands_alone(name: &str, target: &ScanTarget) -> bool {
+    // Such a name was matched whole already.
+    if !target.lone_words_match || target.exact_names.contains(&normalize(name)) {
+        return true;
+    }
+    let whole = product_tokens(&target.display_name, &[]);
+    let have = significant_tokens(name);
+    let maker = &target.publisher_tokens;
+    // A name of one word is another's with a foreign word before it: "Inkwell Notes" is not "Notes".
+    if let [only] = whole.as_slice() {
+        let first = have.iter().find(|w| *w == only || !maker.contains(w));
+        if have.contains(only) && first != Some(only) {
+            return false;
+        }
+    }
+    if whole.iter().all(|w| have.contains(w)) || normalize(name).contains(&whole.concat()) {
+        return true;
+    }
+    if !have.iter().all(|w| whole.contains(w) || maker.contains(w)) {
+        return false;
+    }
+    let rest: Vec<&String> = whole.iter().filter(|w| !maker.contains(w)).collect();
+    let several = rest.len() >= 2
+        || (carries_whole_name(name, target)
+            && plain_words(&target.display_name)
+                .iter()
+                .any(|w| util::is_stopword(w) && !util::is_noise_word(w)));
+    if several && !rest.is_empty() && rest.iter().all(|w| have.contains(w)) {
+        return true;
+    }
+    have.iter().any(|w| {
+        is_own_word(w, target)
+            && !BRAND_STOP.contains(&w.as_str())
+            && target.exe_names.contains(&format!("{w}.exe"))
+    })
+}
+
+/// The same for `name` in a folder or key named `parent`: the maker's word may stand there.
+fn stands_in(parent: &str, name: &str, target: &ScanTarget) -> bool {
+    stands_alone(name, target)
+        || publisher_proves(parent, target)
+        || stands_alone(&format!("{parent} {name}"), target)
+}
+
+/// A match by name as it is listed: Low where only a part of the name says so.
+fn graded(hit: (Confidence, String), stands: bool, target: &ScanTarget) -> (Confidence, String) {
+    if stands {
+        return hit;
+    }
+    let why = format!("only a part of the name \"{}\"", target.display_name);
+    (Confidence::Low, why)
+}
+
+/// Is `name` the program's by itself? For questions of whose something is, where a part of the name is no answer.
+fn is_named_for(name: &str, target: &ScanTarget) -> bool {
+    folder_score(name, target).is_some()
 }
 
 fn contains_subslice(haystack: &[String], needle: &[String]) -> bool {
@@ -2234,12 +2295,15 @@ fn path_names_product(p: &Path, target: &ScanTarget) -> bool {
     if in_others_folder(p, target) {
         return false;
     }
-    let named = system::long_path(p).components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .map(|s| is_product_name(s, target))
-            .unwrap_or(false)
-    });
+    let long = system::long_path(p);
+    let mut parent = "";
+    let named = long
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .any(|name| {
+            let above = std::mem::replace(&mut parent, name);
+            is_product_name(name, target) && stands_in(above, name, target)
+        });
     named || path_names_brand(p, target)
 }
 
@@ -2329,7 +2393,7 @@ fn in_others_folder(p: &Path, target: &ScanTarget) -> bool {
             .iter()
             .fold(root.clone(), |dir, s| dir.join(s))
     };
-    let ours = score_product(top, target).is_some()
+    let ours = is_named_for(top, target)
         || matches_publisher(top, target)
         || is_publisher_exactly(top, target)
         || target
@@ -2992,6 +3056,10 @@ fn flag_product_children(
     let Ok(children) = fs::read_dir(parent) else {
         return;
     };
+    let above = parent
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     for child in children.flatten() {
         let cname = child.file_name().to_string_lossy().to_string();
         if fs_denied(&cname) {
@@ -3005,10 +3073,12 @@ fn flag_product_children(
             }) {
                 continue;
             }
-            if let Some((conf, reason)) = key_names_product(&cname, target) {
+            if let Some(hit) = key_names_product(&cname, target) {
+                let stands = stands_in(&above, &cname, target);
+                let (conf, reason) = graded(hit, stands, target);
                 let path = child.path();
                 let shared = another_copy_may_use(&path, target);
-                let conf = if unproven || shared {
+                let conf = if unproven || shared || !stands {
                     conf
                 } else {
                     under_publisher(&cname, target, conf)
@@ -3212,11 +3282,15 @@ fn scan_children(
                 };
                 let (conf, reason) = match proof {
                     Some(why) => (Confidence::High, format!("exact name, {why}")),
-                    None if desktop => {
-                        let reason = "exact name".to_string();
-                        by_name_alone(&path, target, Confidence::Medium, reason)
+                    None => {
+                        let hit = (Confidence::Medium, "exact name".to_string());
+                        let (conf, reason) = graded(hit, stands_alone(&name, target), target);
+                        if desktop && conf == Confidence::Medium {
+                            by_name_alone(&path, target, conf, reason)
+                        } else {
+                            (conf, reason)
+                        }
                     }
-                    None => (Confidence::Medium, "exact name".to_string()),
                 };
                 push_dir_leftover(out, path, conf, reason, roots);
             } else if matches_publisher(&name, target) {
@@ -3247,7 +3321,8 @@ fn scan_children(
                 // recorded install folder, is listed on its own. A family
                 // folder is shared the same way.
                 continue;
-            } else if let Some((conf, reason)) = score_unclaimed(&name, target) {
+            } else if let Some(hit) = score_unclaimed(&name, target) {
+                let (conf, reason) = graded(hit, stands_alone(&name, target), target);
                 // A longer name made of the program's and other words, such as
                 // a test build's "Lumen Beta", may be another product: the
                 // check `key_names_product` makes for keys, so High at most
@@ -3278,7 +3353,8 @@ fn scan_children(
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or(name.clone());
-            if let Some((conf, reason)) = score_unclaimed(&stem, target) {
+            if let Some(hit) = score_unclaimed(&stem, target) {
+                let (conf, reason) = graded(hit, stands_alone(&stem, target), target);
                 let size = entry.metadata().map(|m| m.len()).ok();
                 out.push(Leftover::fs(
                     LeftoverKind::File,
@@ -3396,15 +3472,21 @@ fn scan_user_folder(
                 } else {
                     "exact name, but a plain folder in the user's folder may be the user's own"
                 };
-                let (conf, reason) = by_name_alone(&path, target, sure, reason.to_string());
+                let hit = (sure, reason.to_string());
+                let (conf, reason) = graded(hit, stands_alone(plain, target), target);
+                let (conf, reason) = by_name_alone(&path, target, conf, reason);
                 push_dir_leftover(out, path, conf, reason, roots);
             } else if ft.is_file() && is_settings_file_of(&name, target) {
                 let size = entry.metadata().map(|m| m.len()).ok();
+                let plain = name.strip_prefix('.').unwrap_or(&name);
+                let stem = plain.rsplit_once('.').map_or(plain, |(stem, _)| stem);
+                let hit = (sure, place.to_string());
+                let (conf, reason) = graded(hit, stands_alone(stem, target), target);
                 out.push(Leftover::fs(
                     LeftoverKind::File,
                     path,
-                    sure,
-                    place.to_string(),
+                    conf,
+                    reason,
                     size,
                     false,
                 ));
@@ -3688,7 +3770,8 @@ fn scan_software_root(
         if matches_publisher(&child, target) {
             let proves = publisher_proves(&child, target);
             for grand in registry::enum_subkeys(hive, &child_path) {
-                if let Some((conf, reason)) = key_names_product(&grand, target) {
+                if let Some(hit) = key_names_product(&grand, target) {
+                    let (conf, reason) = graded(hit, stands_in(&child, &grand, target), target);
                     let shared = hive == Hive::LocalMachine && another_copy_unread(target);
                     let conf = if proves && !shared {
                         under_publisher(&grand, target, conf)
@@ -3706,10 +3789,10 @@ fn scan_software_root(
                     );
                 }
             }
-        } else if let Some((conf, reason)) = key_names_product(&child, target) {
+        } else if let Some(hit) = key_names_product(&child, target) {
             let (conf, reason) = match key_proof(hive, &child_path, target) {
-                Some(proof) => (Confidence::High, format!("{reason}, {proof}")),
-                None => (conf, reason),
+                Some(proof) => (Confidence::High, format!("{}, {proof}", hit.1)),
+                None => graded(hit, stands_alone(&child, target), target),
             };
             take_product_key(hive, &child_path, target, conf, &reason, 0, out);
         }
@@ -4010,7 +4093,7 @@ fn key_goes_with_program(
     name: &str,
     target: &ScanTarget,
 ) -> Option<(Confidence, String)> {
-    score_product(name, target).or_else(|| key_names_program_file(hive, path, target))
+    folder_score(name, target).or_else(|| key_names_program_file(hive, path, target))
 }
 
 /// Why a subkey of the vendor's key goes with the program: it has the
@@ -4133,10 +4216,17 @@ fn match_run_value(name: &str, data: &str, target: &ScanTarget) -> Option<(Confi
     {
         return None;
     }
-    if let Some((conf, reason)) = score_product(name, target) {
-        return Some((conf, format!("autostart, {reason}")));
+    let hit = score_product(name, target).map(|hit| {
+        let (conf, reason) = graded(hit, stands_alone(name, target), target);
+        (conf, format!("autostart, {reason}"))
+    });
+    if hit
+        .as_ref()
+        .is_some_and(|(conf, _)| *conf != Confidence::Low)
+    {
+        return hit;
     }
-    let exe = exe?;
+    let Some(exe) = exe else { return hit };
     if let Some((conf, why)) = owned_exe(&exe, target) {
         return Some((conf, format!("autostart, {why}")));
     }
@@ -4146,7 +4236,7 @@ fn match_run_value(name: &str, data: &str, target: &ScanTarget) -> Option<(Confi
             "autostart, points to a missing file".to_string(),
         ));
     }
-    None
+    hit
 }
 
 /// The keys whose values Windows starts at sign-in.
@@ -4259,7 +4349,7 @@ fn match_exe_item(
             return Some((conf, "points to a missing file".to_string()));
         }
     }
-    score_product(name, target)
+    score_product(name, target).map(|hit| graded(hit, stands_alone(name, target), target))
 }
 
 /// Tasks and autostart values that start a file in `dirs`, the folders that
@@ -9440,6 +9530,137 @@ mod tests {
         let t = named("Backup Wizard", Some("Backup"));
         assert!(!t.publisher_guessed);
         assert!(publisher_proves("Backup", &t));
+    }
+
+    #[test]
+    fn a_part_of_a_gone_programs_name_never_gives_it_a_folder() {
+        let gone = [
+            ("Quillmark Studio", None),
+            ("Quillmark Studio", Some("Quillmark")),
+            ("Quillmark Studio", Some("Inkhorn")),
+            ("Quillmark Notes", None),
+            ("Quillmark Player", None),
+            ("Quillmark Tools", None),
+        ];
+        for (name, publisher) in gone {
+            let t = named(name, publisher);
+            let word = name.split(' ').nth(1).unwrap();
+            for foreign in [
+                word.to_string(),
+                format!("Inkwell {word}"),
+                format!("{word} Projects"),
+                format!("Inkwell {word} Projects"),
+            ] {
+                assert_eq!(folder_score(&foreign, &t), None, "{foreign}: {name}");
+                for hit in [
+                    match_run_value(&foreign, "", &t),
+                    match_exe_item(&foreign, None, &t),
+                ] {
+                    assert!(
+                        hit.as_ref().is_none_or(|(c, _)| *c == Confidence::Low),
+                        "{foreign}: {name}: {hit:?}"
+                    );
+                }
+            }
+            for own in [name.to_string(), name.replace(' ', "")] {
+                let conf = folder_score(&own, &t).map(|(c, _)| c);
+                assert_eq!(conf, Some(Confidence::Medium), "{own}: {publisher:?}");
+            }
+        }
+        // A name that is one common word: a foreign word before it makes it another's.
+        for (publisher, own) in [
+            (None, &["Notes", "Notes 2", "Notes Beta"][..]),
+            (Some("Quillmark"), &["Notes", "Quillmark Notes"][..]),
+        ] {
+            let t = named("Notes", publisher);
+            assert_eq!(folder_score("Inkwell Notes", &t), None, "{publisher:?}");
+            for name in own {
+                let conf = folder_score(name, &t).map(|(c, _)| c);
+                assert_eq!(conf, Some(Confidence::Medium), "{name}: {publisher:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scan_for_a_gone_program_leaves_a_strangers_things_low() {
+        let root = crate::backup::TestDir::new("oxidize_part_of_a_name_test");
+        let t = named("Quillmark Studio", None);
+        let low = ["Inkwell Studio", "Studio"];
+        let own = ["Quillmark Studio"];
+        for name in low.iter().chain(&own) {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(format!("{name}.lnk")), b"x").unwrap();
+        }
+        fs::create_dir_all(root.join("Quillmark").join("Studio")).unwrap();
+        let mut out = Vec::new();
+        scan_dir_children(&root, &t, &[], false, &fs_roots(), &mut out);
+        let conf = |out: &[Leftover], p: PathBuf| {
+            out.iter()
+                .find(|l| Path::new(&l.path) == p)
+                .map(|l| l.confidence)
+        };
+        for (names, want) in [(&low[..], Confidence::Low), (&own[..], Confidence::Medium)] {
+            for name in names {
+                assert_eq!(conf(&out, root.join(name)), Some(want), "{name}");
+                let link = root.join(format!("{name}.lnk"));
+                assert_eq!(conf(&out, link), Some(want), "{name}.lnk");
+            }
+        }
+        // The maker's word may stand on the folder above.
+        let below = root.join("Quillmark").join("Studio");
+        assert_eq!(conf(&out, below), Some(Confidence::Medium));
+
+        // A piece of the publisher's name on the folder above says nothing.
+        let piece = crate::backup::TestDir::new("oxidize_part_of_a_name_piece_test");
+        fs::create_dir_all(piece.join("Games").join("Studio")).unwrap();
+        let theirs = named("Quillmark Studio", Some("Example Games"));
+        let mut out = Vec::new();
+        scan_dir_children(&piece, &theirs, &[], false, &fs_roots(), &mut out);
+        let below = piece.join("Games").join("Studio");
+        assert_eq!(conf(&out, below), Some(Confidence::Low));
+
+        // In the user's folder too.
+        let home = crate::backup::TestDir::new("oxidize_part_of_a_name_home_test");
+        fs::create_dir_all(home.join(".studio")).unwrap();
+        fs::write(home.join("studio.json"), b"x").unwrap();
+        let mut out = Vec::new();
+        scan_user_folder(&home, &t, &[], &fs_roots(), &mut out);
+        assert!(
+            out.iter().all(|l| l.confidence == Confidence::Low),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_scan_for_a_gone_program_leaves_a_strangers_key_low() {
+        let keys = TestKey(format!(
+            r"Software\OxidizePartOfAName{}",
+            std::process::id()
+        ));
+        for key in [
+            "Inkwell Studio",
+            "Studio",
+            "Quillmark Studio",
+            r"Quillmark\Studio",
+        ] {
+            set_test_value(&format!(r"{}\{key}", keys.0), "x", "1");
+        }
+        let t = named("Quillmark Studio", None);
+        let mut out = Vec::new();
+        scan_software_root(Hive::CurrentUser, &keys.0, &t, false, &mut out);
+        let conf = |key: &str| {
+            let end = format!(r"{}\{key}", keys.0).to_lowercase();
+            out.iter()
+                .find(|l| l.path.to_lowercase().ends_with(&end))
+                .map(|l| l.confidence)
+        };
+        assert!(
+            conf("Inkwell Studio").is_none_or(|c| c == Confidence::Low),
+            "{out:?}"
+        );
+        assert_eq!(conf("Studio"), Some(Confidence::Low), "{out:?}");
+        assert_eq!(conf("Quillmark Studio"), Some(Confidence::Medium));
+        assert_eq!(conf(r"Quillmark\Studio"), Some(Confidence::Medium));
     }
 
     #[test]

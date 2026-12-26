@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A folder, key, shortcut or autostart entry that shares only a part of a
+  program's name, as "Inkwell Studio" or "Studio" with "Quillmark Studio", is
+  now listed as Low and no longer taken by `--medium`. The whole name counts,
+  also when the maker's word stands on the folder above.
 - A folder `%APPDATA%\<name>` whose publisher differs now waits for the user.
 - A vendor's registry key is no longer offered whole while another installed
   program has the name of the one that goes. Only the subkeys that go with

@@ -816,6 +816,7 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     let exact = pc.orphan("Quillmark Studio", 120);
     let loose = pc.orphan("Quillmark", 30);
     let other = pc.orphan("PortableThing", 50);
+    let stranger = pc.orphan("Inkwell Studio", 70);
     let kept_folder = pc.orphan("Kept Folder", 10);
     let removed = vec![("Quillmark Studio".to_string(), None)];
     let snap = scanner::Snapshot::with_programs(Vec::new()).with_store_apps(Vec::new());
@@ -824,6 +825,7 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
             exact.clone(),
             loose.clone(),
             other.clone(),
+            stranger.clone(),
             kept_folder.clone(),
         ],
         &removed,
@@ -835,6 +837,8 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     assert_eq!(conf(&other.path), Confidence::Low);
     // Only the maker's word of the name: other programs of theirs may keep their files there.
     assert_eq!(conf(&loose.path), Confidence::Low);
+    // Only the common word of it: another program's.
+    assert_eq!(conf(&stranger.path), Confidence::Low);
 
     let protected = Protected::new([kept_folder.path.display().to_string()]);
     let source = move || scored.clone();
@@ -843,7 +847,7 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     let f = a.finding(Category::Orphans).unwrap();
     // Nothing in it is High, so the category does not start ticked.
     assert!(!f.preselected);
-    assert_eq!(f.folders.len(), 3);
+    assert_eq!(f.folders.len(), 4);
     assert_eq!(kept(&f.kept, &KeptReason::Protected).0, 1);
     let choice = a.default_choice();
     assert!(choice.folders.is_empty(), "{:?}", choice.folders);
@@ -877,7 +881,8 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     let _cleanup = crate::backup::TestCleanup(o.backup.iter().map(|b| base.join(b)).collect());
     assert_eq!((o.removed, o.freed), (1, 120));
     assert!(!exact.path.exists() && loose.path.exists());
-    assert!(other.path.exists() && kept_folder.path.exists());
+    assert!(other.path.exists() && stranger.path.exists());
+    assert!(kept_folder.path.exists());
 
     // The folder went into a backup and comes back from it.
     let name = o.backup.clone().expect("a backup");
