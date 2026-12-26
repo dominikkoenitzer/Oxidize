@@ -4233,41 +4233,48 @@ mod tests {
     #[test]
     fn the_scan_takes_the_tasks_that_start_a_file_in_a_folder_that_goes() {
         let files = crate::backup::TestDir::new("oxidize_scan_starts_test");
-        let exe = files
-            .join("Brightway Notes")
-            .join("Updater")
-            .join("wake.exe");
-        fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        fs::write(&exe, b"").unwrap();
-        // Neither its name nor its file says whose it is.
+        // Neither its name nor its file says whose the task is.
         let name = r"\Daily Wake";
-        let tasks = vec![system::TaskInfo {
-            name: name.to_string(),
-            file: PathBuf::new(),
-            command: Some(format!("\"{}\" --wake", exe.display())),
-            exe: Some(exe.clone()),
-        }];
-        let snap = |roots: Vec<PathBuf>| {
-            Snapshot::with_programs(Vec::new())
+        let listed_with = |folder: &Path, roots: Vec<PathBuf>| {
+            let exe = folder.join("Updater").join("wake.exe");
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, b"").unwrap();
+            let snap = Snapshot::with_programs(Vec::new())
                 .with_store_apps(Vec::new())
-                .with_tasks(tasks.clone())
-                .with_roots(roots)
+                .with_tasks(vec![system::TaskInfo {
+                    name: name.to_string(),
+                    file: PathBuf::new(),
+                    command: Some(format!("\"{}\" --wake", exe.display())),
+                    exe: Some(exe.clone()),
+                }])
+                .with_roots(roots);
+            let t = name_target("Brightway Notes", Some("Brightway Corporation"));
+            let want = Leftover::task(name, &exe.to_string_lossy(), Confidence::High, "").path;
+            let items = scan_with(&t, false, &snap).items;
+            (items.iter().any(|l| l.path == want), items)
         };
-        let by_name = name_target("Brightway Notes", Some("Brightway Corporation"));
-        let mut t = by_name.clone();
-        t.install_location = Some(files.join("Brightway Notes"));
-        t.install_vouched = true;
-        let want = Leftover::task(name, &exe.to_string_lossy(), Confidence::High, "").path;
 
-        // The folder is the program's own, so the task into it goes too.
-        let report = scan_with(&t, false, &snap(vec![files.to_path_buf()]));
-        assert!(report.items.iter().any(|l| l.path == want));
+        // In the publisher's folder the program's is sure to go, so the task into it goes too.
+        let proven = files.join("proven");
+        let folder = proven.join("Brightway").join("Brightway Notes");
+        let (listed, items) = listed_with(&folder, vec![proven.clone()]);
+        assert!(listed, "{items:?}");
 
-        // Found by its name alone the folder waits for the user, and with none found nothing goes: the task stays.
-        for roots in [vec![files.to_path_buf()], Vec::new()] {
-            let report = scan_with(&by_name, false, &snap(roots));
-            assert!(report.items.iter().all(|l| l.path != want));
-        }
+        // Found by its name alone the folder waits for the user, and the task stays.
+        let named = files.join("named");
+        let folder = named.join("Brightway Notes");
+        let (listed, items) = listed_with(&folder, vec![named.clone()]);
+        assert!(!listed, "{items:?}");
+        assert!(
+            items
+                .iter()
+                .any(|l| Path::new(&l.path) == folder && l.confidence == Confidence::Medium),
+            "{items:?}"
+        );
+
+        // With the folder not found, the task stays.
+        let (listed, items) = listed_with(&folder, Vec::new());
+        assert!(!listed, "{items:?}");
     }
 
     #[test]
