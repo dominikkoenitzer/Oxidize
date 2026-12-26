@@ -5309,20 +5309,37 @@ mod tests {
 
     #[test]
     fn remove_completely_asks_once_the_scan_is_there() {
+        fn installed(program: &Program) -> ScanReport {
+            ScanReport {
+                installed: true,
+                ..stand_in_scan(program)
+            }
+        }
+        fn wait(app: &mut OxidizeApp, ctx: &egui::Context) {
+            let start = std::time::Instant::now();
+            while app.jobs > 0 && start.elapsed() < ANSWER_WAIT {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                app.drain_messages(ctx);
+            }
+        }
         let ctx = egui::Context::default();
         let mut app = app();
+        app.scan_program = installed;
         app.act(&ctx, Action::RemoveCompletely(example_program()));
         assert!(app.confirm.is_none() && app.ask_after_scan.is_some());
-        let start = std::time::Instant::now();
-        while app.jobs > 0 && start.elapsed() < ANSWER_WAIT {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            app.drain_messages(&ctx);
-        }
+        wait(&mut app, &ctx);
         assert!(matches!(app.confirm, Some(Confirm::Complete(..))));
         // With its scan there it asks at once, and a scan alone never asks.
         app.confirm = None;
         app.act(&ctx, Action::RemoveCompletely(example_program()));
         assert!(app.confirm.is_some() && app.jobs == 0);
+        // A list from while it was gone shows less than what goes, so it scans again first.
+        app.confirm = None;
+        app.scan.as_mut().expect("the scan is shown").installed = false;
+        app.act(&ctx, Action::RemoveCompletely(example_program()));
+        assert!(app.confirm.is_none() && app.ask_after_scan.is_some());
+        wait(&mut app, &ctx);
+        assert!(app.confirm.is_some());
         app.confirm = None;
         app.ask_after_scan = Some(example_program());
         app.act(&ctx, Action::Scan(example_program()));

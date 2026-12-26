@@ -1562,7 +1562,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_first_view_promises_no_age_rule_the_categories_do_not_keep() {
-        // Crash dumps, browser caches and folders of removed programs go however new.
+        // Browser caches and folders of removed programs go however new.
         let text = tab_text(&mut tab(), false);
         assert!(text.contains("What it looks at"), "{text}");
         assert!(!text.contains("changed in the last 7 days"), "{text}");

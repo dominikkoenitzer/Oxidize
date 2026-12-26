@@ -833,7 +833,8 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     // A removed program leaves nothing to prove its folder by: the name alone is Medium.
     assert_eq!(conf(&exact.path), Confidence::Medium);
     assert_eq!(conf(&other.path), Confidence::Low);
-    assert_ne!(conf(&loose.path), Confidence::High);
+    // Only the maker's word of the name: other programs of theirs may keep their files there.
+    assert_eq!(conf(&loose.path), Confidence::Low);
 
     let protected = Protected::new([kept_folder.path.display().to_string()]);
     let source = move || scored.clone();
@@ -850,11 +851,11 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
         a.chosen_bytes(&a.choice(&[Category::Orphans], Confidence::High)),
         0
     );
-    // The two named for it wait at Medium, and the clean says so.
+    // The one named for it waits at Medium, and the clean says so.
     let orphans = [Category::Orphans];
     assert_eq!(
         a.orphans_waiting(&orphans, &a.choice(&orphans, Confidence::High)),
-        2
+        1
     );
     assert_eq!(
         a.orphans_waiting(&orphans, &a.choice(&orphans, Confidence::Medium)),
@@ -862,7 +863,7 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     );
     assert_eq!(a.orphans_waiting(&[], &choice), 0);
 
-    // Widened to Medium, the two folders named for it go.
+    // Widened to Medium, the folder named for it goes.
     let done = clean_with(
         &pc,
         &a,
@@ -874,8 +875,8 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     let o = &done[0];
     let base = crate::backup::backups_base().unwrap();
     let _cleanup = crate::backup::TestCleanup(o.backup.iter().map(|b| base.join(b)).collect());
-    assert_eq!((o.removed, o.freed), (2, 150));
-    assert!(!exact.path.exists() && !loose.path.exists());
+    assert_eq!((o.removed, o.freed), (1, 120));
+    assert!(!exact.path.exists() && loose.path.exists());
     assert!(other.path.exists() && kept_folder.path.exists());
 
     // The folder went into a backup and comes back from it.
