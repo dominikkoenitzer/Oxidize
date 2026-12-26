@@ -164,6 +164,31 @@ impl BackupSession {
         !self.manifest.entries.is_empty()
     }
 
+    /// How many entries it holds, to take back with [`Self::forget_since`].
+    pub fn entry_count(&self) -> usize {
+        self.manifest.entries.len()
+    }
+
+    /// Take back the entries from `count` on, when what they back up was not removed.
+    pub fn forget_since(&mut self, count: usize) -> Result<()> {
+        if self.manifest.entries.len() <= count {
+            return Ok(());
+        }
+        let forgotten: Vec<ManifestEntry> = self.manifest.entries.drain(count..).collect();
+        // With no entry left the manifest goes too, so discard_if_unused can take the folder.
+        if self.made && self.manifest.entries.is_empty() {
+            let _ = fs::remove_file(self.root.join(MANIFEST));
+        } else {
+            write_manifest(&self.root, &self.manifest)?;
+        }
+        for entry in forgotten {
+            if let Undo::RegImport { file, .. } | Undo::TaskImport { file, .. } = &entry.undo {
+                let _ = fs::remove_file(file);
+            }
+        }
+        Ok(())
+    }
+
     /// Take away a folder this run made and wrote no entry to; only empty folders go, never a file.
     pub fn discard_if_unused(&self) {
         if self.made && !self.has_entries() {
@@ -186,6 +211,15 @@ impl BackupSession {
             undo,
         });
         write_manifest(&self.root, &self.manifest)
+    }
+
+    /// Record, and take the entry back when it did not reach disk, so no later write carries it.
+    fn record_or_forget(&mut self, kind: LeftoverKind, path: &str, undo: Undo) -> Result<()> {
+        let written = self.record(kind, path, undo);
+        if written.is_err() {
+            self.manifest.entries.pop();
+        }
+        written
     }
 
     /// Export a key (with its subtree) to a validated `.reg` file. For a
@@ -218,14 +252,18 @@ impl BackupSession {
             let _ = fs::remove_file(&out_file);
             return Err(e).with_context(|| format!("backing up {} to {}", key, out_file.display()));
         }
-        self.record(
+        // Without its entry the export would be taken for a good backup by the shortcut above.
+        self.record_or_forget(
             kind,
             display,
             Undo::RegImport {
                 file: out_file.clone(),
                 key: Some(format!("{}\\{}", hive.full_name(), subpath)),
             },
-        )?;
+        )
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&out_file);
+        })?;
         Ok(out_file)
     }
 
@@ -241,7 +279,16 @@ impl BackupSession {
         value: &winreg::RegValue,
     ) -> Result<()> {
         let vtype = value.vtype.clone() as u32;
-        let undo = match crate::registry::as_text(value) {
+        // Text only when it writes back the same bytes; a lone surrogate would not.
+        let text = crate::registry::as_text(value).filter(|t| {
+            let back: Vec<u8> = t
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            value.bytes[..] == back[..] || value.bytes[..] == back[..back.len() - 2]
+        });
+        let undo = match text {
             Some(data) => Undo::ValueWrite {
                 hive,
                 subpath: subpath.to_string(),
@@ -257,7 +304,7 @@ impl BackupSession {
                 bytes: value.bytes.to_vec(),
             },
         };
-        self.record(kind, display, undo)
+        self.record_or_forget(kind, display, undo)
     }
 
     pub fn backup_path_entry(
@@ -267,7 +314,7 @@ impl BackupSession {
         entry: &str,
         index: usize,
     ) -> Result<()> {
-        self.record(
+        self.record_or_forget(
             LeftoverKind::PathEntry,
             display,
             Undo::PathAdd {
@@ -289,7 +336,7 @@ impl BackupSession {
             hasher.finish()
         ));
         system::export_task(task, &out)?;
-        self.record(
+        self.record_or_forget(
             LeftoverKind::ScheduledTask,
             display,
             Undo::TaskImport {
@@ -334,7 +381,10 @@ impl BackupSession {
                 partial: false,
             },
         ) {
-            let _ = move_path(&dest, original);
+            // Moved back, the entry must not reach disk later; still in quarantine, it must.
+            if move_path(&dest, original).is_ok() {
+                self.manifest.entries.pop();
+            }
             return Err(e);
         }
         Ok(dest)
@@ -1166,6 +1216,12 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
             let entry = entry?;
             copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
         }
+    } else if meta.file_type().is_symlink() {
+        // Copying a link copies what it points to, which the removal never took.
+        return Err(std::io::Error::other(format!(
+            "{} is a link",
+            src.display()
+        )));
     } else {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
@@ -1221,6 +1277,88 @@ mod tests {
 
         assert!(validate_reg_file(&path, Hive::CurrentUser, r"SOFTWARE\OxidizeTest").is_ok());
         assert!(validate_reg_file(&path, Hive::CurrentUser, r"SOFTWARE\Other").is_err());
+    }
+
+    #[test]
+    fn an_entry_whose_manifest_write_failed_is_not_written_later() {
+        let root = test_path("oxidize_failed_record_test");
+        let _ = fs::remove_dir_all(&root);
+        let mut cleanup = TestCleanup(vec![root.clone()]);
+        fs::create_dir_all(&root).unwrap();
+        let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let mut session = BackupSession::new("Oxidize Failed Record Test").unwrap();
+        cleanup.0.push(session.root().to_path_buf());
+        // A folder where the manifest's temporary file goes makes the write fail.
+        let block = session.root().join("manifest.json.new");
+        fs::create_dir_all(&block).unwrap();
+        session.quarantine(LeftoverKind::File, &a).unwrap_err();
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a");
+        fs::remove_dir(&block).unwrap();
+        session.quarantine(LeftoverKind::File, &b).unwrap();
+        let entries = read_manifest(session.root()).unwrap().entries;
+        assert_eq!(entries.len(), 1, "{entries:?}");
+    }
+
+    #[test]
+    fn a_value_whose_manifest_write_failed_is_not_written_later() {
+        let root = test_path("oxidize_failed_value_record_test");
+        let _ = fs::remove_dir_all(&root);
+        let mut cleanup = TestCleanup(vec![root.clone()]);
+        fs::create_dir_all(&root).unwrap();
+        let b = root.join("b.txt");
+        fs::write(&b, "b").unwrap();
+        let mut session = BackupSession::new("Oxidize Failed Value Record Test").unwrap();
+        cleanup.0.push(session.root().to_path_buf());
+        let value = winreg::RegValue {
+            bytes: vec![0x41, 0, 0, 0].into(),
+            vtype: winreg::enums::RegType::REG_SZ,
+        };
+        let block = session.root().join("manifest.json.new");
+        fs::create_dir_all(&block).unwrap();
+        session
+            .backup_value(
+                LeftoverKind::RegistryValue,
+                r"HKCU\SOFTWARE\OxidizeTest : v",
+                Hive::CurrentUser,
+                r"SOFTWARE\OxidizeTest",
+                "v",
+                &value,
+            )
+            .unwrap_err();
+        fs::remove_dir(&block).unwrap();
+        session.quarantine(LeftoverKind::File, &b).unwrap();
+        let entries = read_manifest(session.root()).unwrap().entries;
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(matches!(entries[0].undo, Undo::MoveBack { .. }));
+    }
+
+    #[test]
+    fn a_string_value_that_is_not_valid_text_keeps_its_bytes() {
+        let mut cleanup = TestCleanup(Vec::new());
+        let mut session = BackupSession::new("Oxidize Raw String Test").unwrap();
+        cleanup.0.push(session.root().to_path_buf());
+        let bytes = vec![0x41, 0, 0x00, 0xD8, 0x42, 0, 0, 0, 0x7F];
+        let value = winreg::RegValue {
+            bytes: bytes.clone().into(),
+            vtype: winreg::enums::RegType::REG_SZ,
+        };
+        session
+            .backup_value(
+                LeftoverKind::RegistryValue,
+                r"HKCU\SOFTWARE\OxidizeTest : v",
+                Hive::CurrentUser,
+                r"SOFTWARE\OxidizeTest",
+                "v",
+                &value,
+            )
+            .unwrap();
+        let entries = read_manifest(session.root()).unwrap().entries;
+        match &entries[0].undo {
+            Undo::RawValueWrite { bytes: kept, .. } => assert_eq!(kept, &bytes),
+            other => panic!("unexpected undo: {other:?}"),
+        }
     }
 
     #[test]
@@ -1474,6 +1612,23 @@ mod tests {
             "kept"
         );
         assert_eq!(fs::read_to_string(src.join("a.txt")).unwrap(), "first");
+    }
+
+    #[test]
+    fn a_file_link_in_a_folder_is_not_copied_as_what_it_points_to() {
+        let root = TestDir::new("oxidize_copy_link_test");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let outside = root.join("outside.txt");
+        fs::write(&outside, "the user's own").unwrap();
+        if std::os::windows::fs::symlink_file(&outside, src.join("config.ini")).is_err() {
+            // Making a file link needs Developer Mode or administrator.
+            return;
+        }
+        let dst = root.join("dst");
+        let _ = copy_recursive(&src, &dst);
+        assert!(fs::read_to_string(dst.join("config.ini")).is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "the user's own");
     }
 
     #[test]

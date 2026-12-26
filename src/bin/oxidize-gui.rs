@@ -477,6 +477,8 @@ impl OxidizeApp {
     }
 
     fn start_uninstall(&mut self, ctx: &egui::Context, program: Program, silent: bool) {
+        // The uninstaller replaces the result of a complete removal.
+        self.complete = None;
         self.status = format!("Running the uninstaller for {}...", program.display_name);
         self.spawn(ctx, move || match uninstall::plan(&program, silent) {
             Ok(plan) => match uninstall::run(&plan) {
@@ -1237,16 +1239,19 @@ fn removal_log(outcome: &DeletionOutcome, dry_run: bool) -> Vec<String> {
             ItemStatus::WouldRemove => lines.push(format!("would remove {}", item.path)),
         }
     }
+    // A dry run names the emptied folders and keys the real run removes.
+    let verb = if dry_run { "would remove" } else { "removed" };
     for p in &outcome.emptied_parents {
-        lines.push(format!("removed {} (emptied folder)", p.display()));
+        lines.push(format!("{verb} {} (emptied folder)", p.display()));
     }
     for k in &outcome.emptied_keys {
-        lines.push(format!("removed {k} (emptied key)"));
+        lines.push(format!("{verb} {k} (emptied key)"));
     }
+    let emptied = outcome.emptied_parents.len() + outcome.emptied_keys.len();
     lines.push(if dry_run {
         format!(
             "dry run: {} would be removed",
-            count(outcome.attempted, "item", "items")
+            count(outcome.attempted + emptied, "item", "items")
         )
     } else {
         let mut parts = vec![format!("{} removed", outcome.deleted)];
@@ -4182,6 +4187,42 @@ mod tests {
         app.drain_messages(&ctx);
         assert!(app.scan.is_some(), "the leftovers on screen were dropped");
         assert_eq!(app.jobs, 0, "a second scan started");
+    }
+
+    #[test]
+    fn an_uninstall_after_a_dry_run_drops_the_preview_and_scans_the_leftovers() {
+        let program = example_program();
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.programs = vec![program.clone()];
+        app.selected = Some(program.id().to_string());
+        app.on_completed(program.clone(), finished(None), true);
+        assert!(app.shown_complete().is_some());
+
+        // No uninstall string, so the job answers with an error at once.
+        app.start_uninstall(&ctx, program.clone(), true);
+        assert!(app.shown_complete().is_none(), "the dry run is still shown");
+        let start = std::time::Instant::now();
+        while app.jobs > 0 && start.elapsed() < ANSWER_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            app.drain_messages(&ctx);
+        }
+
+        app.tx
+            .send(Msg::Uninstalled {
+                program: program.clone(),
+                message: "done".to_string(),
+                still_installed: false,
+            })
+            .unwrap();
+        app.tx.send(Msg::Programs(Vec::new())).unwrap();
+        app.drain_messages(&ctx);
+        let start = std::time::Instant::now();
+        while app.scan.is_none() && start.elapsed() < ANSWER_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            app.drain_messages(&ctx);
+        }
+        assert!(app.scan.is_some(), "the leftovers were not scanned");
     }
 
     #[test]

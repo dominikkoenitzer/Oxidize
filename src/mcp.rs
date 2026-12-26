@@ -543,7 +543,7 @@ pub(crate) const HOW_IT_RUNS: &str = "Running copies of each program are closed 
     finish, up to 30 minutes, then up to two minutes for its entry to go. An uninstaller still \
     running after that keeps its leftovers. Then exactly the leftovers listed are removed: each one \
     backed up first when the plan keeps a backup, and permanently when it does not. Nothing else is \
-    touched.";
+    touched, except a vendor folder or key the removal leaves empty.";
 
 fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
     let steps: Vec<Value> = plan
@@ -581,6 +581,11 @@ fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
             out["leftovers"] = json!(leftovers);
             out["bytes"] = json!(file_bytes(leftovers));
             out["needs_admin"] = json!(safety::needs_elevation(leftovers));
+            // What the removal also takes once these are gone, as the dry run names it.
+            let (emptied, keys) = safety::would_empty(leftovers, false);
+            let folders: Vec<String> = emptied.iter().map(|p| p.display().to_string()).collect();
+            out["emptied_folders"] = json!(folders);
+            out["emptied_keys"] = json!(keys);
             out
         })
         .collect();
@@ -913,7 +918,7 @@ impl Server {
     /// Plan the removal of programs or Store apps: the uninstaller each one
     /// runs, then exactly which leftovers go (kind, path, size, confidence,
     /// reason), whether administrator rights are needed, and whether a backup
-    /// is kept. No backup is kept unless backup is true, and then the
+    /// is kept. No backup is kept unless backup is true; without one, the
     /// removal is permanent. Changes nothing. Returns a plan_id; show the
     /// plan to the user, and once they agree, apply_removal_plan carries it
     /// out.
@@ -1467,6 +1472,24 @@ mod tests {
         assert_eq!(apply["inputSchema"]["required"], json!(["plan_id"]));
     }
 
+    #[test]
+    fn plan_removal_says_a_plan_without_a_backup_is_permanent() {
+        let plan = Server::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|t| t.name == "plan_removal")
+            .unwrap();
+        // The macro joins the doc lines with newlines.
+        let d = plan
+            .description
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!d.contains("and then the removal is permanent"), "{d}");
+        assert!(d.contains("without one, the removal is permanent"), "{d}");
+    }
+
     #[tokio::test]
     async fn reading_tools_answer_with_the_command_lines_json_and_change_nothing() {
         let (server, recorder) = server_on(pc());
@@ -1989,6 +2012,16 @@ mod tests {
         ("plan_removal", "uninstall Thing --dry-run --json"),
         ("apply_removal_plan", "uninstall Thing --yes --json"),
     ];
+
+    #[test]
+    fn how_a_plan_runs_names_the_emptied_vendor_folder_and_key() {
+        // The removal also takes a parent folder or vendor key it leaves empty.
+        assert!(
+            !HOW_IT_RUNS.ends_with("Nothing else is touched."),
+            "{HOW_IT_RUNS}"
+        );
+        assert!(HOW_IT_RUNS.contains("vendor folder or key the removal leaves empty"));
+    }
 
     #[test]
     fn every_tool_but_one_mirrors_a_command_line_that_changes_nothing() {

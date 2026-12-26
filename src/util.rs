@@ -258,9 +258,14 @@ pub fn program_prefix_end(s: &str) -> Option<usize> {
             && (std::path::Path::new(p).is_file()
                 || std::path::Path::new(&format!("{p}.exe")).is_file())
     };
+    // A run that goes on into a real folder is not the program: `My Game\x.exe` is not `My`.
+    let goes_on = |i: usize| {
+        let j = s[i..].find(['\\', '/']).map(|k| i + k);
+        j.is_some_and(|j| !s[i..j].trim().is_empty() && std::path::Path::new(&s[..j]).is_dir())
+    };
     let mut candidate = None;
     for (i, c) in s.char_indices() {
-        if (c == ' ' || c == '\t') && is_program(&s[..i]) {
+        if (c == ' ' || c == '\t') && is_program(&s[..i]) && !goes_on(i) {
             candidate = Some(i);
         }
     }
@@ -706,6 +711,17 @@ mod tests {
         assert_eq!(split_uninstall_command(&cmd), [cmd.as_str()]);
         std::fs::write(program, b"").unwrap();
         assert_eq!(split_uninstall_command(&cmd), [program, "/S"]);
+    }
+
+    #[test]
+    fn a_file_beside_a_folder_with_a_space_does_not_stand_in_for_a_missing_uninstaller() {
+        let root = crate::backup::TestDir::new("oxidize_split_planted_test");
+        std::fs::create_dir_all(root.join("Vendor App")).unwrap();
+        std::fs::write(root.join("Vendor.exe"), b"").unwrap();
+        let program = root.join("Vendor App").join("uninst.exe");
+        let program = program.to_str().unwrap();
+        let v = split_uninstall_command(&format!("{program} /S"));
+        assert_eq!(v, [program, "/S"]);
     }
 
     #[test]

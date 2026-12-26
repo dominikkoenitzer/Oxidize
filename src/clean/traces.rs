@@ -709,11 +709,14 @@ pub fn clear(places: &TracePlaces, protected: &Protected, shell: &dyn Shell) -> 
                 a.count.saturating_sub(explained)
             };
             if left > 0 && b.count > 0 {
-                done.keep(
-                    KeptReason::Failed("still there afterwards".to_string()),
-                    left,
-                    0,
-                );
+                let cleared = !problems.iter().any(|p| p.0 == b.trace);
+                let reason = if b.trace == Trace::Clipboard && cleared {
+                    // Windows' ClearHistory keeps the pinned clipboard items.
+                    KeptReason::Pinned
+                } else {
+                    KeptReason::Failed("still there afterwards".to_string())
+                };
+                done.keep(reason, left, 0);
             }
             if b.trace == Trace::Clipboard && !b.count_known && !done.failed() {
                 done.notes.push("cleared".to_string());

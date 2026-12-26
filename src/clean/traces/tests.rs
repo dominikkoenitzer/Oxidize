@@ -20,6 +20,8 @@ struct FakeShell {
     clipboard: Mutex<ClipboardState>,
     recent_dir: Option<PathBuf>,
     fail: bool,
+    /// Clipboard items that stay pinned when the history is cleared.
+    clip_pinned: usize,
     /// Also delete what Windows deletes: every recent item and every list
     /// without pins, whatever the protected list says.
     whole: Option<PathBuf>,
@@ -32,6 +34,7 @@ impl FakeShell {
             clipboard: Mutex::new(clipboard),
             recent_dir: places.automatic(),
             fail: false,
+            clip_pinned: 0,
             whole: None,
         }
     }
@@ -85,7 +88,7 @@ impl Shell for FakeShell {
         self.calls.lock().unwrap().push("clear_clipboard");
         let mut c = self.clipboard.lock().unwrap();
         if let ClipboardState::Items(_) = *c {
-            *c = ClipboardState::Items(0);
+            *c = ClipboardState::Items(self.clip_pinned);
         }
         Ok(())
     }
@@ -497,6 +500,21 @@ fn windows_refusing_is_reported() {
     // Its own work still happened.
     assert!(!p.recent().join("Notes.lnk").exists());
     assert!(p.values("TypedPaths").is_empty());
+}
+
+#[test]
+fn pinned_clipboard_items_stay_and_are_no_failure() {
+    let p = Profile::new("clip_pinned");
+    let mut shell = FakeShell::new(&p.places, ClipboardState::Items(7));
+    shell.clip_pinned = 2;
+    let done = clear(&p.places, &Protected::default(), &shell);
+    let c = find(&done, Trace::Clipboard);
+    assert_eq!(c.count, 5);
+    assert!(!c.failed(), "{c:#?}");
+    assert!(c
+        .kept
+        .iter()
+        .any(|k| k.reason == KeptReason::Pinned && k.count == 2));
 }
 
 #[test]

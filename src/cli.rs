@@ -273,7 +273,8 @@ pub struct CleanArgs {
     pub windows_old: bool,
 
     /// Folders of removed programs, deleted for good, or moved into a backup
-    /// with --backup. High confidence only, unless --medium or --all.
+    /// with --backup. High confidence only, unless --medium or --all; found
+    /// by the removed program's name alone, they are Medium.
     #[arg(long)]
     pub orphans: bool,
 
@@ -355,7 +356,7 @@ pub struct ProtectArgs {
 /// Which confidence levels a removal acts on. High is always included.
 #[derive(Args, Debug, Clone, Copy, Default)]
 pub struct LevelOpts {
-    /// Also remove medium-confidence items.
+    /// Also remove medium-confidence items: those found by their name alone.
     #[arg(long)]
     pub medium: bool,
 

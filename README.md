@@ -26,7 +26,13 @@ AppData and ProgramData, settings in the user's folder, services, scheduled
 tasks, firewall rules, PATH entries that point nowhere. Oxidize closes whatever still runs from the
 program's folders, runs its uninstaller when one is needed, then finds those
 leftovers and removes them. A second scan ends the run with `Nothing left.` or
-a list of what is still there and why. A removal is permanent unless you ask
+a list of what is still there and why. Every leftover is High, Medium or Low.
+High needs the program's name and a second proof that it is the program's:
+it lies in or points into the install folder, sits under the publisher's
+folder or key with the exact name, or names a file of the program. What is
+found by its name alone is Medium: listed for you to look at, never taken by
+default. A removal takes High only, unless you add `--medium` or `--all`.
+A removal is permanent unless you ask
 for a backup: with `--backup`, or Back up before deleting turned on in the
 window, everything removed is backed up first and can be put back with one
 command.
@@ -64,7 +70,8 @@ says what would go and what stays, and why: changed in the last 7 days, in
 use by a running program, protected, needs administrator rights, the browser
 is running. `oxidize clean --yes` then cleans the safe set, which is
 temporary files, crash dumps, browser caches and folders of removed programs
-at high confidence. Every file is checked again right before it goes, and
+at high confidence. A removed program leaves only its name to match a folder
+by, so its folders are Medium and `--orphans --medium` takes them. Every file is checked again right before it goes, and
 the run ends with what was freed per category and what stayed.
 
 ```

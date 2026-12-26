@@ -163,11 +163,19 @@ pub fn hunt(query: &str, programs: &[Program]) -> Vec<HunterMatch> {
         // Of two folders that both hold it, the deeper one is the closer.
         if let Some(install) = &install {
             let depth = install.components().count() as u32;
+            // Depth only decides when the folder holds every hit, not between unrelated folders.
+            let closer = |hits: &[PathBuf]| {
+                if hits.iter().all(|p| path_under(p, install)) {
+                    depth
+                } else {
+                    0
+                }
+            };
             if exe_paths.iter().any(|exe| path_under(exe, install)) {
-                score += 1000 + depth;
+                score += 1000 + closer(&exe_paths);
                 reasons.push("executable runs from this program's install folder".to_string());
             } else if dirs.iter().any(|d| path_under(d, install)) {
-                score += 500 + depth;
+                score += 500 + closer(&dirs);
                 reasons.push("located inside this program's install folder".to_string());
             }
         }

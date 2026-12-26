@@ -656,10 +656,7 @@ fn what_it_counts(ui: &mut egui::Ui, t: &Tint) {
             }
         });
     ui.add_space(10.0);
-    ui.label(
-        RichText::new("Protected folders and anything changed in the last 7 days are left alone.")
-            .color(t.weak),
-    );
+    ui.label(RichText::new("Protected folders are left alone.").color(t.weak));
 }
 
 /// The size a category row shows: what cleaning it would free. For the
@@ -1416,6 +1413,14 @@ pub(crate) mod tests {
             "{text}"
         );
         assert!(text.contains("What it looks at"), "{text}");
+    }
+
+    #[test]
+    fn the_first_view_promises_no_age_rule_the_categories_do_not_keep() {
+        // Crash dumps, browser caches and folders of removed programs go however new.
+        let text = tab_text(&mut tab(), false);
+        assert!(text.contains("What it looks at"), "{text}");
+        assert!(!text.contains("changed in the last 7 days"), "{text}");
     }
 
     #[test]

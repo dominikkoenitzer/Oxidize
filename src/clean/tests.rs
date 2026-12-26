@@ -821,7 +821,8 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
         &snap,
     );
     let conf = |p: &Path| scored.iter().find(|o| o.path == p).unwrap().confidence;
-    assert_eq!(conf(&exact.path), Confidence::High);
+    // A removed program leaves nothing to prove its folder by: the name alone is Medium.
+    assert_eq!(conf(&exact.path), Confidence::Medium);
     assert_eq!(conf(&other.path), Confidence::Low);
     assert_ne!(conf(&loose.path), Confidence::High);
 
@@ -834,16 +835,17 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     assert_eq!(f.folders.len(), 3);
     assert_eq!(kept(&f.kept, &KeptReason::Protected).0, 1);
     let choice = a.default_choice();
-    assert_eq!(choice.folders, std::slice::from_ref(&exact.path));
+    assert!(choice.folders.is_empty(), "{:?}", choice.folders);
     assert_eq!(
         a.chosen_bytes(&a.choice(&[Category::Orphans], Confidence::High)),
-        120
+        0
     );
 
+    // Widened to Medium, the two folders named for it go.
     let done = clean_with(
         &pc,
         &a,
-        &a.choice(&[Category::Orphans], Confidence::High),
+        &a.choice(&[Category::Orphans], Confidence::Medium),
         &protected,
         false,
         &tools,
@@ -851,9 +853,9 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     let o = &done[0];
     let base = crate::backup::backups_base().unwrap();
     let _cleanup = crate::backup::TestCleanup(o.backup.iter().map(|b| base.join(b)).collect());
-    assert_eq!((o.removed, o.freed), (1, 120));
-    assert!(!exact.path.exists());
-    assert!(loose.path.exists() && other.path.exists() && kept_folder.path.exists());
+    assert_eq!((o.removed, o.freed), (2, 150));
+    assert!(!exact.path.exists() && !loose.path.exists());
+    assert!(other.path.exists() && kept_folder.path.exists());
 
     // The folder went into a backup and comes back from it.
     let name = o.backup.clone().expect("a backup");
@@ -1174,8 +1176,13 @@ fn two_removed_programs(
         ("Inkwell Studio".to_string(), None),
     ];
     let snap = scanner::Snapshot::with_programs(Vec::new());
-    let scored = score_orphans(&[quill.clone(), ink.clone()], &removed, &snap);
-    assert!(scored.iter().all(|o| o.confidence == Confidence::High));
+    let mut scored = score_orphans(&[quill.clone(), ink.clone()], &removed, &snap);
+    // By name alone a removed program's folder is Medium.
+    assert!(scored.iter().all(|o| o.confidence == Confidence::Medium));
+    // The rest is about dead folders, so they are made sure here by hand.
+    for o in &mut scored {
+        o.confidence = Confidence::High;
+    }
     let source = move || scored.clone();
     let a = analyse_with(pc, &Protected::default(), false, &[], tools, &source);
     (quill, ink, a)

@@ -17,7 +17,8 @@ already gone; while it is still installed, use `oxidize uninstall`.
 `oxidize clean` only shows what it would clean; `--yes` cleans it. Without a
 category flag it takes the safe set, with one or more it takes exactly those.
 `--orphans` takes high-confidence folders, `--medium` and `--all` widen it as
-for leftovers, and `--delete-dead` deletes the proven dead ones outright. `--elevate` brings back the elevated run's output, because
+for leftovers; a removed program's folder is found by its name alone, so it is
+Medium, and `--delete-dead` deletes the proven dead ones outright. `--elevate` brings back the elevated run's output, because
 `clean` never asks a question.
 
 `oxidize uninstall <program> --yes` removes a program completely in one go.
@@ -58,7 +59,11 @@ part of Windows. An app Oxidize would never remove, such as the Store itself, a
 runtime or the package of a normal program, is marked `protected` with the
 reason.
 
-Every leftover has a confidence. `--remove` takes the high-confidence ones;
+Every leftover has a confidence. High needs the program's name and a second
+proof: it is in or points into the install folder, sits under the publisher's
+folder or key with the exact name, names a file of the program, or is a path of
+its uninstall entry. Found by its name alone it is Medium, listed for a look.
+`--remove` takes the high-confidence ones;
 `--medium` adds the plausible ones, `--all` takes everything listed. The same as
 one flag: `--level high`, `--level medium` or `--level low`.
 
@@ -96,7 +101,8 @@ With `--json`, a run that fails before it has a result prints one object
 instead: `{"error": {"code": "not_found", "message": "..."}}`. The codes are
 `error`, `not_found`, `ambiguous`, `usage`, `still_installed`, `incomplete`
 and `cancelled`. A run that already printed its result only sets the exit code,
-so stdout always holds one JSON document. A command that would ask a question
+so stdout always holds one JSON document. A command line that does not parse
+prints its message on stderr, not JSON, and exits with 2. A command that would ask a question
 needs `-y` as well; without it the answer is no.
 
 `oxidize uninstall <program> --yes --json` prints `nothing_left`,
@@ -107,7 +113,7 @@ reasons), `closed` (the processes it closed), `uninstaller`,
 when no backup was kept) and `seconds`; a run that stopped early has
 `error`, the plain sentence, and `error_chain` with every cause when that
 says more. A dry
-run has `would_close` and `would_remove` instead. With several names a batch
+run has `would_close`, `would_end` and `would_remove` instead. With several names a batch
 prints `{"programs": [...], "uninstalled", "failed", "cancelled"}`; a single
 name keeps the single-program shape. `oxidize scan <program> --json` prints
 `program_name`, `installed` and `items`. In `oxidize list --json` every entry
@@ -119,7 +125,8 @@ programs would go into one), `analysis` (each category in `findings` with
 `folders` of removed programs with their confidence), `chosen`,
 `chosen_folders` and `chosen_bytes`. Each `kept` entry has a `code`
 (`recent`, `recently_deleted`, `in_use`, `protected`, `repository`,
-`access_denied`, `unreadable`, `needs_admin`, `running`, `failed`), the
+`access_denied`, `unreadable`, `needs_admin`, `running`, `left_out`,
+`uncommitted`, `checkout_unknown`, `failed`), the
 `reason` in words, a
 `count` and `bytes`. With `--yes` it prints `cleaned`, one entry per category
 with `freed`, `removed`, `kept`, `backup` and `notes`, and the total `freed`;

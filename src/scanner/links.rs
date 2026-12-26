@@ -7,8 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
-    carries_brand, dir_contains, env_dir, exe_missing, fs_denied, is_brand_name, is_exact_product,
-    locate_exe, matches_publisher, norm_path_key, other_program_install_dirs, own_install_folder,
+    carries_brand, dir_contains, env_dir, exe_missing, fs_denied, holds_other_product,
+    is_brand_name, is_exact_product, is_product_name, locate_exe, matches_publisher,
+    named_path_confidence, norm_path_key, other_program_install_dirs, own_install_folder,
     owned_folders, path_names_product, path_within_shared_dir, push_dir_leftover, score_product,
     Snapshot,
 };
@@ -117,7 +118,8 @@ fn match_handler(command: &str, target: &ScanTarget, inside: &str) -> Option<(Co
         return Some((Confidence::High, inside.to_string()));
     }
     if exe_missing(&exe) && path_names_product(&exe, target) {
-        return Some((Confidence::High, "points to a missing file".to_string()));
+        let conf = named_path_confidence(&exe, target);
+        return Some((conf, "points to a missing file".to_string()));
     }
     None
 }
@@ -260,15 +262,20 @@ struct Allowed {
     scheme: String,
 }
 
-/// Is a link type named after the program: it carries the vendor's word
-/// with nothing else of theirs installed, or the product's name for sure?
-fn scheme_names_program(scheme: &str, target: &ScanTarget) -> bool {
-    target
+/// Is a link type named after the program, and how sure: the vendor's word
+/// with nothing else of theirs installed is High, the product's name alone
+/// Medium.
+fn scheme_names_program(scheme: &str, target: &ScanTarget) -> Option<Confidence> {
+    let brand = target
         .brand
         .as_deref()
         .filter(|_| target.brand_alone)
-        .is_some_and(|brand| carries_brand(scheme, brand))
-        || matches!(score_product(scheme, target), Some((Confidence::High, _)))
+        .is_some_and(|brand| carries_brand(scheme, brand));
+    if brand {
+        Some(Confidence::High)
+    } else {
+        is_product_name(scheme, target).then_some(Confidence::Medium)
+    }
 }
 
 /// The entries that let a link type open without asking, once the link type
@@ -310,11 +317,10 @@ fn allowed_leftovers(
             }
             let (conf, reason) = match levels.into_iter().max() {
                 Some(conf) => (conf, "lets the program's link type open without asking"),
-                None if scheme_names_program(&a.scheme, target) => (
-                    Confidence::High,
+                None => (
+                    scheme_names_program(&a.scheme, target)?,
                     "lets the program's link type open without asking, its handler is gone",
                 ),
-                None => return None,
             };
             Some(Leftover::reg_key(a.hive, a.key, conf, reason))
         })
@@ -383,7 +389,7 @@ pub(super) fn scan_file_types(target: &ScanTarget) -> Vec<Leftover> {
     let mut out = Vec::new();
     for (hive, base) in CLASSES_ROOTS {
         let children = registry::enum_subkeys(hive, base);
-        let mut ours: Vec<String> = Vec::new();
+        let mut ours: Vec<(String, Confidence)> = Vec::new();
         for name in &children {
             // Only classes named after the product have their command read:
             // reading every class would take seconds.
@@ -401,7 +407,7 @@ pub(super) fn scan_file_types(target: &ScanTarget) -> Vec<Leftover> {
                 .and_then(|c| match_opener(c, target, "file type opened from the install folder"))
             {
                 out.push(Leftover::reg_key(hive, key, conf, reason));
-                ours.push(name.clone());
+                ours.push((name.clone(), conf));
             }
         }
 
@@ -429,12 +435,14 @@ pub(super) fn scan_file_types(target: &ScanTarget) -> Vec<Leftover> {
                 continue;
             };
             for (value, _) in key.enum_values().flatten() {
-                if ours.iter().any(|p| p.eq_ignore_ascii_case(&value)) {
+                // As sure as the file type it names.
+                let class = ours.iter().find(|(p, _)| p.eq_ignore_ascii_case(&value));
+                if let Some(&(_, conf)) = class {
                     out.push(Leftover::reg_value(
                         hive,
                         sub.clone(),
                         value,
-                        Confidence::High,
+                        conf,
                         "opens with the program's file type",
                     ));
                 }
@@ -476,7 +484,12 @@ fn match_shortcut(link_target: &Path, target: &ScanTarget) -> Option<(Confidence
     (exe_missing(link_target)
         && system::volume_available(link_target)
         && path_names_product(link_target, target))
-    .then(|| (Confidence::High, "shortcut to a missing file".to_string()))
+    .then(|| {
+        (
+            named_path_confidence(link_target, target),
+            "shortcut to a missing file".to_string(),
+        )
+    })
 }
 
 /// Shortcuts in `root` and in its subfolders two levels down whose target is
@@ -576,10 +589,17 @@ fn scan_temp_dir(root: &Path, target: &ScanTarget, snap: &Snapshot) -> Vec<Lefto
         }
         // The vendor's own temp folder, with nothing else of theirs installed.
         if is_brand_name(&name, target) {
+            // One that holds a folder of another of their products is not
+            // the program's as a whole.
+            let conf = if holds_other_product(&path, target) {
+                Confidence::Medium
+            } else {
+                Confidence::High
+            };
             push_dir_leftover(
                 &mut out,
                 path,
-                Confidence::High,
+                conf,
                 "the vendor's temp folder, nothing else of theirs is installed".to_string(),
                 snap.roots(),
             );
@@ -590,15 +610,9 @@ fn scan_temp_dir(root: &Path, target: &ScanTarget, snap: &Snapshot) -> Vec<Lefto
         if matches_publisher(&name, target) && !is_exact_product(&name, target) {
             continue;
         }
-        let hit = if is_exact_product(&name, target) && !target.vendor_is_shared {
-            Some((
-                Confidence::High,
-                "exact name, in the temp folder".to_string(),
-            ))
-        } else {
-            score_product(&name, target)
-                .map(|(_, reason)| (Confidence::Medium, format!("{reason}, in the temp folder")))
-        };
+        // The name alone, so never High.
+        let hit = score_product(&name, target)
+            .map(|(_, reason)| (Confidence::Medium, format!("{reason}, in the temp folder")));
         if let Some((conf, reason)) = hit {
             push_dir_leftover(&mut out, path, conf, reason, snap.roots());
         }
@@ -625,7 +639,11 @@ fn stale_uninstall_entry(
 ) -> Option<(Confidence, String)> {
     let as_path = |s: &str| PathBuf::from(util::expand_env_vars(s).trim().trim_matches('"'));
     let uninstaller = locate_exe(&system::command_exe(entry.uninstall_string.as_deref()?)?);
-    if !uninstaller.is_absolute() || system::in_windows_dir(&uninstaller) || exists(&uninstaller) {
+    if !uninstaller.is_absolute()
+        || system::in_windows_dir(&uninstaller)
+        || exists(&uninstaller)
+        || !system::volume_available(&uninstaller)
+    {
         return None;
     }
     let icon = entry
@@ -807,7 +825,8 @@ mod tests {
             })
             .collect();
         found.sort();
-        assert!(found.contains(&("Quillmark".to_string(), Confidence::High)));
+        // The exact name alone is only Medium.
+        assert!(found.contains(&("Quillmark".to_string(), Confidence::Medium)));
         assert!(found.contains(&("Quillmark Setup 2".to_string(), Confidence::Medium)));
         assert!(!found
             .iter()
@@ -1037,6 +1056,8 @@ mod tests {
             paths(&found),
             [r"HKCU\Software\Microsoft\Internet Explorer\ProtocolExecute\brightway-player"]
         );
+        // That is the name alone, so it is only Medium.
+        assert_eq!(found[0].confidence, Confidence::Medium);
     }
 
     #[test]
@@ -1109,6 +1130,21 @@ mod tests {
             is_windows_installer: false,
             is_system_component: false,
         }
+    }
+
+    #[test]
+    fn an_uninstaller_on_a_drive_that_is_not_there_is_not_gone() {
+        let Some(drive) = ('D'..='Z')
+            .rev()
+            .find(|c| !Path::new(&format!(r"{c}:\")).exists())
+        else {
+            return;
+        };
+        let away = format!(r#""{drive}:\Quillmark Add-ons\unins000.exe" /S"#);
+        let icon = format!(r"{HOME}\quillmark.exe,0");
+        let gone = |_: &Path| false;
+        let entry = entry(Some(&away), Some(&icon), None);
+        assert!(stale_uninstall_entry(&entry, Path::new(HOME), gone).is_none());
     }
 
     #[test]
@@ -1224,12 +1260,12 @@ mod tests {
 
     #[test]
     fn a_link_handler_whose_file_is_gone_is_found_by_its_path() {
-        // No recorded folder: the path still names the product.
+        // No recorded folder: the path still names the product, by name alone.
         let t = quillmark(None);
         let gone = r#""C:\Program Files\Quillmark 7f3a\quillmark.exe" "%1""#;
         assert_eq!(
             match_link_handler(gone, &t),
-            Some((Confidence::High, "points to a missing file".to_string()))
+            Some((Confidence::Medium, "points to a missing file".to_string()))
         );
         // A path that does not name it says nothing.
         let other = r#""C:\Program Files\Other Tool 7f3a\tool.exe" "%1""#;
@@ -1251,5 +1287,66 @@ mod tests {
         let elsewhere = match_link_handler(&format!(r#""{}" "%1""#, exe.display()), &t);
         drop(dir);
         assert!(elsewhere.is_none());
+    }
+
+    #[test]
+    fn a_folder_named_for_the_program_is_sure_with_a_shortcut_into_its_folder() {
+        let root = crate::backup::TestDir::new("oxidize_folder_proof_test");
+        let own = root.join(r"Apps\Quillmark");
+        let other = root.join(r"Apps\Other Tool");
+        fs::create_dir_all(&own).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let mut t = quillmark(Some(&own.display().to_string()));
+        t.install_vouched = true;
+        let into_own = own.join("quillmark.exe").display().to_string();
+        let into_other = other.join("tool.exe").display().to_string();
+        let cases = [
+            ("a", "Quillmark", Some(into_own.as_str())),
+            ("b", "Quillmark", None),
+            ("c", "Quillmark", Some(into_other.as_str())),
+            ("d", "Settings", Some(into_own.as_str())),
+        ];
+        for (slot, folder, link) in cases {
+            let dir = root.join(slot).join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            if let Some(to) = link {
+                let lnk = dir.join("Quillmark.lnk");
+                fs::write(&lnk, shortcut_bytes(to)).unwrap();
+            }
+        }
+        let others = std::slice::from_ref(&other);
+        let found = |slot: &str| {
+            let mut out = Vec::new();
+            let dir = root.join(slot);
+            super::super::scan_dir_children(&dir, &t, others, false, &[], &mut out);
+            out.iter().map(|l| l.confidence).collect::<Vec<_>>()
+        };
+        // A shortcut in it leads into the install folder: a second proof.
+        assert_eq!(found("a"), [Confidence::High]);
+        // The name alone, or a shortcut into another program's folder, is not.
+        assert_eq!(found("b"), [Confidence::Medium]);
+        assert_eq!(found("c"), [Confidence::Medium]);
+        // The proof without the name finds nothing, as before.
+        assert!(found("d").is_empty());
+
+        // On a desktop the same folder is the user's to name: never sure.
+        let place = super::super::Place {
+            name_shared: false,
+            desktop: true,
+        };
+        let mut out = Vec::new();
+        super::super::scan_children(&root.join("a"), &t, others, place, &[], &mut out);
+        let levels: Vec<Confidence> = out.iter().map(|l| l.confidence).collect();
+        assert_eq!(levels, [Confidence::Medium]);
+    }
+
+    #[test]
+    fn the_vendors_temp_folder_holding_another_product_is_not_sure() {
+        let root = crate::backup::TestDir::new("oxidize_brand_temp_other_test");
+        fs::create_dir_all(root.join(r"Brightway\Brightway Studio")).unwrap();
+        let snap = Snapshot::with_programs(Vec::new());
+        let found = scan_temp_dir(&root, &brightway(true), &snap);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].confidence, Confidence::Medium);
     }
 }

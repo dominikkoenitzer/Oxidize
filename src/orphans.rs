@@ -282,11 +282,7 @@ pub fn dangling_references() -> Vec<Leftover> {
 
     for task in system::scheduled_tasks() {
         let Some(exe) = &task.exe else { continue };
-        if exe.is_absolute()
-            && !exe.exists()
-            && system::volume_available(exe)
-            && !system::in_windows_dir(exe)
-        {
+        if task_gone(&task) {
             out.push(Leftover::task(
                 task.name,
                 &exe.to_string_lossy(),
@@ -297,6 +293,32 @@ pub fn dangling_references() -> Vec<Leftover> {
     }
 
     out
+}
+
+/// Is the file a task runs gone? A command in a per-user folder is expanded
+/// for the task's own account, which may be another user's, so it never is.
+fn task_gone(task: &system::TaskInfo) -> bool {
+    const PER_USER: &[&str] = &[
+        "%localappdata%",
+        "%appdata%",
+        "%userprofile%",
+        "%homepath%",
+        "%temp%",
+        "%tmp%",
+        "%username%",
+        // Also %OneDriveConsumer% and %OneDriveCommercial%.
+        "%onedrive",
+    ];
+    let Some(exe) = &task.exe else { return false };
+    let per_user = task.command.as_deref().is_some_and(|c| {
+        let c = c.to_lowercase();
+        PER_USER.iter().any(|v| c.contains(v))
+    });
+    !per_user
+        && exe.is_absolute()
+        && !exe.exists()
+        && system::volume_available(exe)
+        && !system::in_windows_dir(exe)
 }
 
 pub fn sweep(programs: &[Program]) -> OrphanReport {
@@ -342,6 +364,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
+    }
+
+    #[test]
+    fn a_task_run_from_a_users_own_folder_is_never_gone() {
+        let raw = r"%LOCALAPPDATA%\oxidize_orphans_task_gone\Updater.exe";
+        let task = system::TaskInfo {
+            name: r"\Example Updater Task-S-1-5-21-1".to_string(),
+            file: PathBuf::new(),
+            command: Some(raw.to_string()),
+            exe: Some(PathBuf::from(util::expand_env_vars(raw))),
+        };
+        assert!(!task.exe.as_ref().unwrap().exists());
+        assert!(!task_gone(&task));
+        for raw in [
+            r"C:\Users\%USERNAME%\oxidize_orphans_task_gone\Updater.exe",
+            r"%OneDriveCommercial%\oxidize_orphans_task_gone\Updater.exe",
+        ] {
+            let other = system::TaskInfo {
+                command: Some(raw.to_string()),
+                exe: Some(std::env::temp_dir().join(r"oxidize_orphans_task_gone\Updater.exe")),
+                ..task.clone()
+            };
+            assert!(!task_gone(&other), "{raw}");
+        }
+        let machine = system::TaskInfo {
+            command: None,
+            exe: Some(std::env::temp_dir().join(r"oxidize_orphans_task_gone\Updater.exe")),
+            ..task
+        };
+        assert!(task_gone(&machine));
     }
 
     #[test]

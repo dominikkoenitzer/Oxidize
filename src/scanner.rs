@@ -15,6 +15,7 @@ use crate::model::{
     Confidence, Hive, Leftover, LeftoverKind, Package, Program, RegistrySource, ScanReport,
     ScanTarget,
 };
+use crate::lnk;
 use crate::registry;
 use crate::system;
 use crate::util::{self, normalize, significant_tokens};
@@ -783,7 +784,10 @@ fn vendor_dir_of(
         return None;
     }
     let dir = root.join(first);
-    if is_protected_path_in(&dir, protected) || others.iter().any(|o| system::path_under(o, &dir)) {
+    if is_protected_path_in(&dir, protected)
+        || others.iter().any(|o| system::path_under(o, &dir))
+        || holds_other_product(&dir, target)
+    {
         return None;
     }
     let foreign = runs.iter().any(|(names, exe)| {
@@ -1259,15 +1263,59 @@ fn is_exact_product(name: &str, target: &ScanTarget) -> bool {
 }
 
 /// Score a folder or key name against the product. Word-aware, so "ZoomIt"
-/// does not match "Zoom"; a single coincidental keyword is capped at Medium,
-/// and counts for nothing where lone words do not match.
+/// does not match "Zoom"; a single coincidental keyword counts for nothing
+/// where lone words do not match. A name alone is never sure, so the answer
+/// is Medium at most; a second proof makes it High where it is found.
 fn score_product(name: &str, target: &ScanTarget) -> Option<(Confidence, String)> {
+    name_hit(name, target).map(|(_, reason)| (Confidence::Medium, reason))
+}
+
+/// Is `name` this program's name: its exact name, or one that carries the
+/// whole of it? This asks only whose name it is, never how sure a leftover is.
+pub(crate) fn is_product_name(name: &str, target: &ScanTarget) -> bool {
+    matches!(name_hit(name, target), Some((true, _)))
+}
+
+/// The exact name, give or take a version or an architecture after it:
+/// "Foo 2.1" and "Foo x64" for Foo, never "Foo Pro".
+fn is_exact_with_version(name: &str, target: &ScanTarget) -> bool {
+    if is_exact_product(name, target) {
+        return true;
+    }
+    let words: Vec<&str> = name
+        .split(|c: char| c.is_whitespace() || c == '_' || c == '-')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut end = words.len();
+    while end > 1 && is_version_or_arch(words[end - 1]) {
+        end -= 1;
+    }
+    end < words.len() && is_exact_product(&words[..end].join(" "), target)
+}
+
+fn is_version_or_arch(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    let bare = lower
+        .strip_prefix('v')
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(&lower);
+    (bare.starts_with(|c: char| c.is_ascii_digit())
+        && bare.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        || matches!(
+            bare,
+            "x64" | "x86" | "amd64" | "arm64" | "win32" | "win64" | "64bit" | "32bit"
+        )
+}
+
+/// How `name` matches the product's name: `true` where it is or carries the
+/// whole name, `false` where it shares one word of it, with why.
+fn name_hit(name: &str, target: &ScanTarget) -> Option<(bool, String)> {
     let norm = normalize(name);
     if norm.len() < 3 {
         return None;
     }
     if is_exact_product(name, target) && !target.vendor_is_shared {
-        return Some((Confidence::High, "exact name".to_string()));
+        return Some((true, "exact name".to_string()));
     }
 
     let candidate = significant_tokens(name);
@@ -1296,14 +1344,11 @@ fn score_product(name: &str, target: &ScanTarget) -> Option<(Confidence, String)
         && !target.vendor_is_shared
         && enough_words
     {
-        return Some((
-            Confidence::High,
-            format!("contains \"{}\"", target.display_name),
-        ));
+        return Some((true, format!("contains \"{}\"", target.display_name)));
     }
 
     if target.name_tokens.len() >= 2 && target.name_tokens.iter().all(|t| candidate.contains(t)) {
-        return Some((Confidence::High, "all name words present".to_string()));
+        return Some((true, "all name words present".to_string()));
     }
 
     if !target.lone_words_match {
@@ -1326,7 +1371,7 @@ fn score_product(name: &str, target: &ScanTarget) -> Option<(Confidence, String)
         .iter()
         .find(|t| t.len() >= 4 && candidate.contains(*t))
     {
-        return Some((Confidence::Medium, format!("matches \"{hit}\"")));
+        return Some((false, format!("matches \"{hit}\"")));
     }
     None
 }
@@ -1501,7 +1546,10 @@ fn owned_exe(p: &Path, target: &ScanTarget) -> Option<(Confidence, &'static str)
         // that name that is still there sits somewhere else and can be
         // another program's: every runtime ships its own `node.exe`.
         return Some(if exe_missing(p) {
-            (Confidence::High, "runs the program's executable")
+            (
+                Confidence::Medium,
+                "runs a missing file named like the program's executable",
+            )
         } else {
             (
                 Confidence::Medium,
@@ -1538,10 +1586,44 @@ fn path_names_product(p: &Path, target: &ScanTarget) -> bool {
     let named = system::long_path(p).components().any(|c| {
         c.as_os_str()
             .to_str()
-            .map(|s| matches!(score_product(s, target), Some((Confidence::High, _))))
+            .map(|s| is_product_name(s, target))
             .unwrap_or(false)
     });
     named || path_names_brand(p, target)
+}
+
+/// How sure a path [`path_names_product`] accepts is the program's. The
+/// brand with nothing else of the vendor's installed, or the exact name in
+/// the vendor's folder, is a second proof; the name alone is Medium.
+fn named_path_confidence(p: &Path, target: &ScanTarget) -> Confidence {
+    if path_names_brand(p, target) || in_vendor_folder_by_name(p, target) {
+        Confidence::High
+    } else {
+        Confidence::Medium
+    }
+}
+
+/// Does a folder named for the publisher hold a part with the product's
+/// exact name, as `Acme\Foo` does for Acme's Foo?
+fn in_vendor_folder_by_name(p: &Path, target: &ScanTarget) -> bool {
+    if target.vendor_is_shared {
+        return false;
+    }
+    let long = system::long_path(p);
+    let parts: Vec<&str> = long
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    parts.windows(2).any(|pair| {
+        names_publisher(pair[0], target)
+            && !is_exact_product(pair[0], target)
+            && is_exact_with_version(pair[1], target)
+    })
+}
+
+/// Does a folder or key name the program's publisher?
+fn names_publisher(name: &str, target: &ScanTarget) -> bool {
+    matches_publisher(name, target) || is_publisher_exactly(name, target)
 }
 
 /// Folders right below an install root that hold the folders of many
@@ -1789,7 +1871,11 @@ pub fn is_protected_path(p: &Path) -> bool {
 fn is_protected_path_in(p: &Path, roots: &[PathBuf]) -> bool {
     let s = resolve_for_guard(p);
     let s = s.as_str();
-    if s.len() <= 3 {
+    // A drive root, or a share root `\\server\share`.
+    let share_root = s
+        .strip_prefix("\\\\")
+        .is_some_and(|r| r.split('\\').filter(|part| !part.is_empty()).count() <= 2);
+    if s.len() <= 3 || share_root {
         return true;
     }
     let guards = guard_paths();
@@ -1988,11 +2074,13 @@ fn holds_namesake_child(dir: &Path, target: &ScanTarget) -> bool {
 /// Flag product-matching children of `parent`, never `parent` itself. A
 /// child counts by the key rule, so the folders of the vendor's other
 /// channels and test builds stay, and a child that is or holds another
-/// program's install folder stays whole.
+/// program's install folder stays whole. `unproven`: `parent` proves
+/// nothing, as another registered program carries the name or lives in it.
 fn flag_product_children(
     parent: &Path,
     target: &ScanTarget,
     other_installs: &[PathBuf],
+    unproven: bool,
     out: &mut Vec<Leftover>,
     note: &str,
     roots: &[PathBuf],
@@ -2014,10 +2102,61 @@ fn flag_product_children(
                 continue;
             }
             if let Some((conf, reason)) = key_names_product(&cname, target) {
+                let conf = if unproven {
+                    conf
+                } else {
+                    under_publisher(&cname, target, conf)
+                };
                 push_dir_leftover(out, child.path(), conf, format!("{reason}, {note}"), roots);
             }
         }
     }
+}
+
+/// How sure a folder or key found by its name below the publisher's, or
+/// below the recorded install folder, is: the exact name there is a second
+/// proof, a version or architecture beside it allowed. A longer name stays
+/// as found. A publisher other programs share proves nothing.
+fn under_publisher(name: &str, target: &ScanTarget, found: Confidence) -> Confidence {
+    if !target.vendor_is_shared && is_exact_with_version(name, target) {
+        Confidence::High
+    } else {
+        found
+    }
+}
+
+/// How many entries of a folder are looked at for a second proof, and how
+/// many shortcuts of at most what size are read.
+const PROOF_ENTRIES: usize = 64;
+const PROOF_LINKS: usize = 4;
+const PROOF_LINK_BYTES: u64 = 64 * 1024;
+
+/// A second proof that a folder found by its name is the program's: it lies
+/// in the program's own folders, or a shortcut at its first level leads into
+/// them. Only names and shortcut targets are read, and no link is followed.
+fn folder_proof(dir: &Path, target: &ScanTarget) -> Option<&'static str> {
+    let own = owned_folders(target);
+    if own.is_empty() {
+        return None;
+    }
+    if own.iter().any(|o| system::path_under(dir, o)) {
+        return Some("inside the install folder");
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    entries
+        .flatten()
+        .take(PROOF_ENTRIES)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| {
+            Path::new(&e.file_name())
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
+        })
+        .filter(|e| e.metadata().is_ok_and(|m| m.len() <= PROOF_LINK_BYTES))
+        .take(PROOF_LINKS)
+        .filter_map(|e| lnk::target_of(&e.path()))
+        .any(|to| to.is_absolute() && own.iter().any(|o| system::path_under(&to, o)))
+        .then_some("a shortcut in it leads into the install folder")
 }
 
 /// Why a folder named after the vendor is a leftover.
@@ -2059,13 +2198,37 @@ fn scan_dir_children(
     roots: &[PathBuf],
     out: &mut Vec<Leftover>,
 ) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
     let desktop = ["USERPROFILE", "PUBLIC"]
         .iter()
         .filter_map(|v| env_dir(v))
         .any(|home| norm_path_key(&home.join("Desktop")) == norm_path_key(root));
+    let place = Place {
+        name_shared,
+        desktop,
+    };
+    scan_children(root, target, other_installs, place, roots, out);
+}
+
+/// What `scan_children` knows about the folder it reads.
+#[derive(Clone, Copy)]
+struct Place {
+    name_shared: bool,
+    /// The folder is a desktop, where all but shortcuts is the user's own.
+    desktop: bool,
+}
+
+fn scan_children(
+    root: &Path,
+    target: &ScanTarget,
+    other_installs: &[PathBuf],
+    place: Place,
+    roots: &[PathBuf],
+    out: &mut Vec<Leftover>,
+) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let (name_shared, desktop) = (place.name_shared, place.desktop);
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if fs_denied(&name) {
@@ -2111,10 +2274,28 @@ fn scan_dir_children(
                 && !contains_install
                 && !family(&path)
             {
-                push_dir_leftover(out, path, Confidence::High, "exact name".to_string(), roots);
+                // A folder on a desktop is the user's to name, so nothing proves it.
+                let proof = if desktop {
+                    None
+                } else {
+                    folder_proof(&path, target)
+                };
+                let (conf, reason) = match proof {
+                    Some(why) => (Confidence::High, format!("exact name, {why}")),
+                    None => (Confidence::Medium, "exact name".to_string()),
+                };
+                push_dir_leftover(out, path, conf, reason, roots);
             } else if matches_publisher(&name, target) {
                 let note = format!("in vendor folder {name}");
-                flag_product_children(&path, target, other_installs, out, &note, roots);
+                flag_product_children(
+                    &path,
+                    target,
+                    other_installs,
+                    name_shared,
+                    out,
+                    &note,
+                    roots,
+                );
             } else if houses_other || contains_install {
                 // Another program is installed inside, and the folder is not
                 // the vendor's, so it is shared whatever its name says:
@@ -2138,6 +2319,12 @@ fn scan_dir_children(
                 }
             }
         } else if ft.is_file() {
+            // On a desktop only shortcuts are the program's; the rest is the user's.
+            let ext = Path::new(&name).extension().unwrap_or_default();
+            let shortcut = ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url");
+            if desktop && !shortcut {
+                continue;
+            }
             // Mostly Start Menu, Startup and Desktop shortcuts.
             let stem = Path::new(&name)
                 .file_stem()
@@ -2178,21 +2365,16 @@ fn is_settings_file_of(name: &str, target: &ScanTarget) -> bool {
 
 /// The user's folder and its `.config`, where some programs keep their
 /// settings. Most of what is here is the user's own, so only the program's
-/// exact name counts, and these are never read as a vendor's folders. A plain
-/// folder of that name may be a project of the user's, so it is never High.
+/// exact name counts, and these are never read as a vendor's folders. Only
+/// the name says whose they are, so nothing here is High.
 fn scan_user_folder(
     home: &Path,
     target: &ScanTarget,
     other_installs: &[PathBuf],
-    name_shared: bool,
     roots: &[PathBuf],
     out: &mut Vec<Leftover>,
 ) {
-    let sure = if name_shared || target.vendor_is_shared {
-        Confidence::Medium
-    } else {
-        Confidence::High
-    };
+    let sure = Confidence::Medium;
     let config = home.join(".config");
     for (dir, in_config) in [(home, false), (config.as_path(), true)] {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -2219,14 +2401,14 @@ fn scan_user_folder(
                     continue;
                 }
                 let key = norm_path_key(&path);
-                let holds_install = target
+                let holds_own = target
                     .install_location
                     .as_deref()
                     .is_some_and(|loc| dir_contains(&key, &norm_path_key(loc)));
                 let houses_other = other_installs
                     .iter()
-                    .any(|other| dir_contains(&key, &norm_path_key(other)));
-                if holds_install || houses_other {
+                    .any(|other| holds_install(&key, &norm_path_key(other)));
+                if holds_own || houses_other {
                     continue;
                 }
                 if in_config || bare.is_some() {
@@ -2288,7 +2470,16 @@ fn scan_filesystem(target: &ScanTarget, snap: &Snapshot) -> Vec<Leftover> {
             let vendor_root = matches_publisher(leaf, target) && !is_exact_product(leaf, target);
 
             if houses_other {
-                flag_product_children(loc, target, other_installs, &mut out, &note, roots);
+                // A folder other programs live in is shared: it proves nothing.
+                flag_product_children(
+                    loc,
+                    target,
+                    other_installs,
+                    true,
+                    &mut out,
+                    &note,
+                    roots,
+                );
             } else if target.install_vouched {
                 push_dir_leftover(
                     &mut out,
@@ -2298,7 +2489,15 @@ fn scan_filesystem(target: &ScanTarget, snap: &Snapshot) -> Vec<Leftover> {
                     roots,
                 );
             } else if vendor_root {
-                flag_product_children(loc, target, other_installs, &mut out, &note, roots);
+                flag_product_children(
+                    loc,
+                    target,
+                    other_installs,
+                    name_shared,
+                    &mut out,
+                    &note,
+                    roots,
+                );
             } else {
                 let (conf, reason) = install_folder_score(leaf, target);
                 push_dir_leftover(&mut out, loc.clone(), conf, reason, roots);
@@ -2320,7 +2519,7 @@ fn scan_filesystem(target: &ScanTarget, snap: &Snapshot) -> Vec<Leftover> {
     if let Some(home) = env_dir("USERPROFILE") {
         jobs.push(Box::new(move || {
             let mut out = Vec::new();
-            scan_user_folder(&home, target, other_installs, name_shared, roots, &mut out);
+            scan_user_folder(&home, target, other_installs, roots, &mut out);
             out
         }));
     }
@@ -2350,13 +2549,19 @@ pub fn own_install_folder(target: &ScanTarget) -> Option<&Path> {
     }
     let leaf = loc.file_name()?.to_str()?;
     let vendors = matches_publisher(leaf, target) && !is_exact_product(leaf, target);
-    (!vendors && install_folder_score(leaf, target).0 == Confidence::High).then_some(loc)
+    (!vendors && install_folder_named(leaf, target)).then_some(loc)
+}
+
+/// Does the recorded install folder's name carry the program's name? Asks
+/// only whose name it is.
+fn install_folder_named(leaf: &str, target: &ScanTarget) -> bool {
+    let mut own_name = name_target(&target.display_name, target.publisher.as_deref());
+    own_name.vendor_is_shared = target.vendor_is_shared;
+    score_product(leaf, &own_name).is_some()
 }
 
 fn install_folder_score(leaf: &str, target: &ScanTarget) -> (Confidence, String) {
-    let mut own_name = name_target(&target.display_name, target.publisher.as_deref());
-    own_name.vendor_is_shared = target.vendor_is_shared;
-    if score_product(leaf, &own_name).is_some() {
+    if install_folder_named(leaf, target) {
         (Confidence::High, "install folder".to_string())
     } else {
         (
@@ -2456,6 +2661,7 @@ fn scan_software_root(
         if matches_publisher(&child, target) {
             for grand in registry::enum_subkeys(hive, &child_path) {
                 if let Some((conf, reason)) = key_names_product(&grand, target) {
+                    let conf = under_publisher(&grand, target, conf);
                     take_product_key(
                         hive,
                         &format!("{child_path}\\{grand}"),
@@ -2468,6 +2674,10 @@ fn scan_software_root(
                 }
             }
         } else if let Some((conf, reason)) = key_names_product(&child, target) {
+            let (conf, reason) = match key_proof(hive, &child_path, target) {
+                Some(proof) => (Confidence::High, format!("{reason}, {proof}")),
+                None => (conf, reason),
+            };
             take_product_key(hive, &child_path, target, conf, &reason, 0, out);
         }
     }
@@ -2514,7 +2724,7 @@ fn own_name_words(target: &ScanTarget) -> Vec<String> {
         .collect();
     if let Some(loc) = &target.install_location {
         for part in loc.components().filter_map(|c| c.as_os_str().to_str()) {
-            if matches!(score_product(part, target), Some((Confidence::High, _))) {
+            if is_product_name(part, target) {
                 words.extend(significant_tokens(part));
             }
         }
@@ -2616,6 +2826,7 @@ fn take_own_subkeys(
         }
         let sub = format!("{path}\\{name}");
         if let Some((conf, why)) = key_names_product(&name, target) {
+            let conf = under_publisher(&name, target, conf);
             let why = format!("{why}, in vendor key {vendor}");
             take_product_key(hive, &sub, target, conf, &why, depth, out);
         } else if holds_others(hive, &sub, target) {
@@ -2642,6 +2853,15 @@ fn path_goes_with_program(p: &Path, target: &ScanTarget) -> bool {
         .into_iter()
         .any(|dir| system::path_under(p, dir))
         || path_names_product(p, target)
+}
+
+/// Is the path a second proof: in the program's own folders, or named for
+/// it where that is sure?
+fn path_proves_program(p: &Path, target: &ScanTarget) -> bool {
+    owned_folders(target)
+        .into_iter()
+        .any(|dir| system::path_under(p, dir))
+        || (path_names_product(p, target) && named_path_confidence(p, target) == Confidence::High)
 }
 
 /// Does a value of the key itself name a file that is there and is not the
@@ -2712,15 +2932,31 @@ fn key_names_program_file(
     path: &str,
     target: &ScanTarget,
 ) -> Option<(Confidence, String)> {
+    if key_proof(hive, path, target).is_some() {
+        return Some((Confidence::High, "names a file of the program".to_string()));
+    }
     let mut seen = 0;
-    names_program_file(hive, path, target, 0, &mut seen)
-        .then(|| (Confidence::High, "names a file of the program".to_string()))
+    if names_program_file(hive, path, target, false, 0, &mut seen) {
+        let why = "names a path named like the program";
+        return Some((Confidence::Medium, why.to_string()));
+    }
+    None
 }
 
+/// A second proof that a key is the program's: a value in it or below it
+/// holds a path in the program's own folders.
+fn key_proof(hive: Hive, path: &str, target: &ScanTarget) -> Option<&'static str> {
+    let mut seen = 0;
+    names_program_file(hive, path, target, true, 0, &mut seen)
+        .then_some("names a file of the program")
+}
+
+/// `proof`: count only a path that proves the program, not one named like it.
 fn names_program_file(
     hive: Hive,
     path: &str,
     target: &ScanTarget,
+    proof: bool,
     depth: usize,
     seen: &mut usize,
 ) -> bool {
@@ -2728,12 +2964,20 @@ fn names_program_file(
     if depth > VENDOR_WALK_DEPTH || *seen > VENDOR_WALK_KEYS {
         return false;
     }
+    let goes = |p: &Path| {
+        if proof {
+            path_proves_program(p, target)
+        } else {
+            path_goes_with_program(p, target)
+        }
+    };
     registry::enum_string_values(hive, path)
         .iter()
         .filter_map(|(_, data)| value_path(data))
-        .any(|p| path_goes_with_program(&p, target))
+        .any(|p| goes(&p))
         || registry::enum_subkeys(hive, path).iter().any(|name| {
-            names_program_file(hive, &format!("{path}\\{name}"), target, depth + 1, seen)
+            let sub = format!("{path}\\{name}");
+            names_program_file(hive, &sub, target, proof, depth + 1, seen)
         })
 }
 
@@ -2758,7 +3002,7 @@ fn scan_app_paths(hive: Hive, base: &str, target: &ScanTarget, out: &mut Vec<Lef
             }
             let conf = exe
                 .map(|exe| owned_exe(&exe, target).map_or(Confidence::Medium, |(c, _)| c))
-                .unwrap_or(Confidence::High);
+                .unwrap_or(Confidence::Medium);
             out.push(Leftover::reg_key(
                 hive,
                 key,
@@ -2784,7 +3028,7 @@ fn match_run_value(name: &str, data: &str, target: &ScanTarget) -> Option<(Confi
     }
     if exe_missing(&exe) && path_names_product(&exe, target) {
         return Some((
-            Confidence::High,
+            named_path_confidence(&exe, target),
             "autostart, points to a missing file".to_string(),
         ));
     }
@@ -2897,7 +3141,8 @@ fn match_exe_item(
             return None;
         }
         if exe_missing(&exe) && path_names_product(&exe, target) {
-            return Some((Confidence::High, "points to a missing file".to_string()));
+            let conf = named_path_confidence(&exe, target);
+            return Some((conf, "points to a missing file".to_string()));
         }
     }
     score_product(name, target)
@@ -2985,7 +3230,7 @@ fn match_path_entry(dir: &Path, target: &ScanTarget) -> Option<(Confidence, &'st
             (Confidence::Medium, "inside the recorded install folder")
         })
     } else if gone && path_names_product(dir, target) {
-        Some((Confidence::High, "points to a missing folder"))
+        Some((named_path_confidence(dir, target), "points to a missing folder"))
     } else {
         None
     }
@@ -3683,10 +3928,7 @@ mod tests {
         let t = name_target("Halvern Postbird (x64 en-US)", Some("Halvern"));
         assert_eq!(t.name_tokens, vec!["postbird".to_string()]);
         // The program's own folder is a strong match now.
-        assert!(matches!(
-            score_product("Postbird", &t),
-            Some((Confidence::High, _))
-        ));
+        assert!(is_product_name("Postbird", &t));
         // A shared vendor folder is not.
         assert!(score_product("Halvern-1de4eec8", &t).is_none());
     }
@@ -3821,10 +4063,7 @@ mod tests {
         let t = named("Corvane Glide", None);
         assert_eq!(t.name_tokens, vec!["glide".to_string()]);
         assert!(matches_publisher("Corvane", &t));
-        assert!(matches!(
-            score_product("Glide", &t),
-            Some((Confidence::High, _))
-        ));
+        assert!(is_product_name("Glide", &t));
         let t = named("Ludra", None);
         assert_eq!(t.name_tokens, vec!["ludra".to_string()]);
         assert!(t.publisher.is_none());
@@ -3881,40 +4120,22 @@ mod tests {
     #[test]
     fn exact_and_substring_matches() {
         let t = target();
-        assert!(matches!(
-            score_product("Corvane Glide", &t),
-            Some((Confidence::High, _))
-        ));
-        assert!(matches!(
-            score_product("Corvane Glide Beta", &t),
-            Some((Confidence::High, _))
-        ));
+        assert!(is_product_name("Corvane Glide", &t));
+        assert!(is_product_name("Corvane Glide Beta", &t));
         // The vendor word is dropped, so the product word alone is the name.
         assert_eq!(t.name_tokens, vec!["glide".to_string()]);
-        assert!(matches!(
-            score_product("Glide", &t),
-            Some((Confidence::High, _))
-        ));
+        assert!(is_product_name("Glide", &t));
         // Two-word product: one word alone is only plausible.
         let two = name_target("Backdrop Engine", None);
-        assert!(matches!(
-            score_product("Backdrop Engine", &two),
-            Some((Confidence::High, _))
-        ));
-        assert!(matches!(
-            score_product("Backdrop", &two),
-            Some((Confidence::Medium, _))
-        ));
+        assert!(is_product_name("Backdrop Engine", &two));
+        assert!(matches!(name_hit("Backdrop", &two), Some((false, _))));
     }
 
     #[test]
     fn one_word_matches_only_when_the_name_is_that_word() {
         // "Belko Update Service" is Belko's: the name really is one word.
         let belko = name_target("Belko", Some("Belko Software Inc"));
-        assert!(matches!(
-            score_product("Belko Update Service", &belko),
-            Some((Confidence::High, _))
-        ));
+        assert!(is_product_name("Belko Update Service", &belko));
 
         // "Microsoft Visual C++ 2010 x64 Redistributable" boils down to
         // "visual", which is not what the product is called, so Visual
@@ -3925,16 +4146,13 @@ mod tests {
         );
         assert_eq!(vcredist.name_tokens, vec!["visual".to_string()]);
         assert!(matches!(
-            score_product("Visual Studio Installer Elevation Service", &vcredist),
-            Some((Confidence::Medium, _))
+            name_hit("Visual Studio Installer Elevation Service", &vcredist),
+            Some((false, _))
         ));
 
         // Version noise does not stop a name from being one word.
         let ward = name_target("Wardstone version 5.6.5.306", Some("Wardstone"));
-        assert!(matches!(
-            score_product("Wardstone Anti-Malware", &ward),
-            Some((Confidence::High, _))
-        ));
+        assert!(is_product_name("Wardstone Anti-Malware", &ward));
     }
 
     #[test]
@@ -3950,10 +4168,7 @@ mod tests {
         // "Hubforge" the child "CLI" is the product.
         let cli = name_target("Hubforge CLI", Some("Hubforge, Inc."));
         assert_eq!(cli.name_tokens, vec!["cli".to_string()]);
-        assert!(matches!(
-            score_product("CLI", &cli),
-            Some((Confidence::High, _))
-        ));
+        assert!(is_product_name("CLI", &cli));
         assert!(score_product("quill-cli-nodejs", &cli).is_none());
     }
 
@@ -3983,11 +4198,11 @@ mod tests {
 
         let ludra = name_target("Ludra", Some("Ostel Corporation"));
 
-        // On its own the folder is Ludra's, by name.
+        // On its own the folder is Ludra's, by name alone, so only Medium.
         let mut out = Vec::new();
         scan_dir_children(&root, &ludra, &[], false, &fs_roots(), &mut out);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].confidence, Confidence::High);
+        assert_eq!(out[0].confidence, Confidence::Medium);
 
         // With another program installed inside it, it is shared and stays.
         let mut out = Vec::new();
@@ -4016,7 +4231,7 @@ mod tests {
                 .find(|l| Path::new(&l.path).file_name().is_some_and(|n| n == leaf))
                 .map(|l| l.confidence)
         };
-        assert_eq!(conf("Lumen"), Some(Confidence::High), "{out:?}");
+        assert_eq!(conf("Lumen"), Some(Confidence::Medium), "{out:?}");
         assert_ne!(conf("Lumen Beta"), Some(Confidence::High), "{out:?}");
     }
 
@@ -4321,10 +4536,11 @@ mod tests {
             match_exe_item("x", Some(&own.join("node.exe")), &t),
             Some((Confidence::High, _))
         ));
+        // One that is gone elsewhere has only the file name: Medium.
         let gone = program_files().join(format!("OxidizeGoneTest{}", std::process::id()));
         assert!(matches!(
             match_exe_item("x", Some(&gone.join("node.exe")), &t),
-            Some((Confidence::High, _))
+            Some((Confidence::Medium, _))
         ));
     }
 
@@ -4399,14 +4615,14 @@ mod tests {
         let foo = name_target("Fooberry", None);
         assert!(match_run_value("Helper", "fooberry.exe --tray", &foo).is_none());
         assert!(match_exe_item("Helper", Some(Path::new("fooberry.exe")), &foo).is_none());
-        // A full path that is gone still is.
+        // A full path that is gone still is, by its name alone.
         assert!(matches!(
             match_run_value(
                 "Helper",
                 r#""C:\Program Files\Fooberry\fooberry.exe" --tray"#,
                 &foo
             ),
-            Some((Confidence::High, _))
+            Some((Confidence::Medium, _))
         ));
     }
 
@@ -4418,15 +4634,9 @@ mod tests {
         assert!(score_product("vessel-secrets-engine", &engine).is_none());
         // Its own leftovers are named after it.
         for name in ["Backdrop Engine", "backdrop_engine", "BackdropEngine"] {
-            assert!(
-                matches!(score_product(name, &engine), Some((Confidence::High, _))),
-                "{name}"
-            );
+            assert!(is_product_name(name, &engine), "{name}");
         }
-        assert!(matches!(
-            score_product("Backdrop", &engine),
-            Some((Confidence::Medium, _))
-        ));
+        assert!(matches!(name_hit("Backdrop", &engine), Some((false, _))));
 
         // A one-word name stays one, whatever words its install folder adds:
         // Velloran App's own self-update task still is its.
@@ -4449,16 +4659,10 @@ mod tests {
         let launcher = name_target("Serpa Launcher", Some("Serpa Software Foundation"));
         assert!(score_product("serpa.exe", &launcher).is_none());
         assert!(match_exe_item("serpa.exe", Some(Path::new(serpa)), &launcher).is_none());
-        assert!(matches!(
-            score_product("Serpa Launcher", &launcher),
-            Some((Confidence::High, _))
-        ));
+        assert!(is_product_name("Serpa Launcher", &launcher));
         // Serpa itself keeps them.
         let interpreter = name_target("Serpa 3.13.7 (64-bit)", Some("Serpa Software Foundation"));
-        assert!(matches!(
-            score_product("serpa.exe", &interpreter),
-            Some((Confidence::High, _))
-        ));
+        assert!(is_product_name("serpa.exe", &interpreter));
     }
 
     #[test]
@@ -4472,16 +4676,13 @@ mod tests {
         );
         assert_eq!(runtime.name_tokens, ["desktop"]);
         assert!(!is_exact_product("desktop", &runtime));
-        assert!(!matches!(
-            score_product("desktop", &runtime),
-            Some((Confidence::High, _))
-        ));
+        assert!(!is_product_name("desktop", &runtime));
         // Tavra's "Driver & Support Assistant" and ZQ's updater task.
         let dsa = name_target("Tavra\u{ae} Driver & Support Assistant", Some("Tavra"));
         assert_eq!(dsa.name_tokens, ["support"]);
-        assert!(!matches!(
-            score_product("ZQ Support Solutions Framework Updater", &dsa),
-            Some((Confidence::High, _))
+        assert!(!is_product_name(
+            "ZQ Support Solutions Framework Updater",
+            &dsa,
         ));
         // Their own names still match, the whole name with more around it
         // too: Tavra's folder, ZQ's own updater task.
@@ -4489,19 +4690,16 @@ mod tests {
             "Tavra Driver & Support Assistant",
             "Driver and Support Assistant",
         ] {
-            assert!(
-                matches!(score_product(name, &dsa), Some((Confidence::High, _))),
-                "{name}"
-            );
+            assert!(is_product_name(name, &dsa), "{name}");
         }
         let zq = name_target("ZQ Support Solutions Framework", Some("ZQ Inc."));
-        assert!(matches!(
-            score_product("ZQ Support Solutions Framework Updater", &zq),
-            Some((Confidence::High, _))
+        assert!(is_product_name(
+            "ZQ Support Solutions Framework Updater",
+            &zq,
         ));
-        assert!(matches!(
-            score_product("Microsoft Windows Desktop Runtime - 8.0.23 (x64)", &runtime),
-            Some((Confidence::High, _))
+        assert!(is_product_name(
+            "Microsoft Windows Desktop Runtime - 8.0.23 (x64)",
+            &runtime,
         ));
     }
 
@@ -4537,10 +4735,7 @@ mod tests {
     fn word_boundary_prevents_concatenation_false_positive() {
         let tolk = name_target("Tolk", Some("Tolk Video Communications, Inc."));
         assert!(score_product("TolkIt", &tolk).is_none());
-        assert!(matches!(
-            score_product("Tolk", &tolk),
-            Some((Confidence::High, _))
-        ));
+        assert!(is_product_name("Tolk", &tolk));
     }
 
     #[test]
@@ -4554,10 +4749,7 @@ mod tests {
     fn publisher_only_folder_descends_not_flagged() {
         let belko = name_target("Belko", Some("Belko Software Inc"));
         assert!(matches_publisher("BelkoSoftware", &belko));
-        assert!(matches!(
-            score_product("Belko-Browser", &belko),
-            Some((Confidence::High, _))
-        ));
+        assert!(is_product_name("Belko-Browser", &belko));
     }
 
     #[test]
@@ -4578,6 +4770,24 @@ mod tests {
             r"c:\program files\vendor\app",
             r"c:\program files\vendor"
         ));
+    }
+
+    #[test]
+    fn a_share_root_is_protected_like_a_drive_root() {
+        for root in [
+            r"\\fileserver.invalid\apps",
+            r"\\fileserver.invalid\apps\",
+            r"\\?\UNC\fileserver.invalid\apps",
+            r"\\.\UNC\fileserver.invalid\apps\",
+        ] {
+            assert!(is_protected_path(Path::new(root)), "{root}");
+        }
+        assert!(!is_protected_path(Path::new(
+            r"\\fileserver.invalid\apps\Foo Editor"
+        )));
+        let mut p = player();
+        p.install_location = Some(r"\\fileserver.invalid\apps\".to_string());
+        assert!(built(&p).install_location.is_none());
     }
 
     #[test]
@@ -4739,6 +4949,24 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_the_users_on_the_desktop_is_never_a_leftover() {
+        let base = crate::backup::TestDir::new("oxidize_desktop_test");
+        let desk = base.join("Desktop");
+        fs::create_dir_all(&desk).unwrap();
+        let tag = format!("Quillmark{}", std::process::id());
+        let file = desk.join(format!("{tag} notes.docx"));
+        fs::write(&file, "x").unwrap();
+        let t = name_target(&tag, None);
+        let place = Place {
+            name_shared: false,
+            desktop: true,
+        };
+        let mut out = Vec::new();
+        scan_children(&desk, &t, &[], place, &fs_roots(), &mut out);
+        assert!(!out.iter().any(|l| Path::new(&l.path) == file), "{out:?}");
+    }
+
+    #[test]
     fn downloads_and_the_desktop_hold_the_users_own_folders() {
         for folder in system::user_file_folders() {
             assert!(in_user_files(folder), "{}", folder.display());
@@ -4846,10 +5074,7 @@ mod tests {
 
         // A program of that name keeps its rule: one word is plausible.
         let program = name_target("Game Speech Window", Some("Microsoft Corporation"));
-        assert!(matches!(
-            score_product("speech", &program),
-            Some((Confidence::Medium, _))
-        ));
+        assert!(matches!(name_hit("speech", &program), Some((false, _))));
     }
 
     #[test]
@@ -4863,10 +5088,7 @@ mod tests {
             "GameSpeechWindow",
             "Game Speech Window Cache",
         ] {
-            assert!(
-                matches!(score_product(name, &t), Some((Confidence::High, _))),
-                "{name}"
-            );
+            assert!(is_product_name(name, &t), "{name}");
         }
 
         // One word of the identity is no name either: `ohmylark.cli` does not
@@ -4875,10 +5097,7 @@ mod tests {
         lark.publisher = Some("Wren Collective".to_string());
         let lark = crate::packages::scan_target(&lark);
         assert!(score_product("cli", &lark).is_none());
-        assert!(matches!(
-            score_product("oh-my-lark", &lark),
-            Some((Confidence::High, _))
-        ));
+        assert!(is_product_name("oh-my-lark", &lark));
 
         // A one-word shown name claims the folder of that name, not every
         // folder that has the word in it.
@@ -4888,10 +5107,7 @@ mod tests {
         ));
         assert_eq!(terminal.name_tokens, ["terminal"]);
         for name in ["Windows Terminal", "WindowsTerminal"] {
-            assert!(
-                matches!(score_product(name, &terminal), Some((Confidence::High, _))),
-                "{name}"
-            );
+            assert!(is_product_name(name, &terminal), "{name}");
         }
         for name in ["Terminal", "Terminal Icons"] {
             assert!(score_product(name, &terminal).is_none(), "{name}");
@@ -4931,7 +5147,7 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, ["Game Speech Window", "XboxSpeechToTextOverlay"]);
-        assert!(out.iter().all(|l| l.confidence == Confidence::High));
+        assert!(out.iter().all(|l| l.confidence == Confidence::Medium));
     }
 
     /// A machine-wide install that keeps each build in its own folder below
@@ -5058,6 +5274,25 @@ mod tests {
         // Once the folder is gone, a path into it names the program.
         let gone = program_files().join(r"Brightway\Versions\version-0000\StudioBeta.exe");
         assert!(path_names_product(&gone, &t));
+    }
+
+    #[test]
+    fn a_vendor_folder_around_the_install_folder_holding_another_product_is_not_the_programs() {
+        let vendor = LocalDir::new("Brightway");
+        let loc = vendor.join("Versions").join(BUILD);
+        fs::create_dir_all(&loc).unwrap();
+        let player = vendor_program(
+            "Brightway Player",
+            "brightway-player-admin",
+            &loc,
+            "BrightwayPlayerInstaller.exe",
+        );
+        let snap = installed(vec![player.clone()]);
+        let t = build_target_from(&player, Some(loc.clone()), &[], &[], &snap);
+        assert_eq!(t.vendor_dir.as_deref(), Some(&*vendor));
+        fs::create_dir_all(vendor.join("Brightway Studio")).unwrap();
+        let t = build_target_from(&player, Some(loc), &[], &[], &snap);
+        assert_eq!(t.vendor_dir, None);
     }
 
     /// A test's own folder right below `%LOCALAPPDATA%`, where programs keep
@@ -5224,7 +5459,7 @@ mod tests {
         assert!(path_names_product(&own_folder, &t));
         assert!(matches!(
             match_exe_item("lumen.exe", Some(&own), &t),
-            Some((Confidence::High, _))
+            Some((Confidence::Medium, _))
         ));
         // A path into the vendor's folder that is gone still names it.
         let t = name_target("Lumen", Some("Brightway LLC"));
@@ -5754,17 +5989,17 @@ mod tests {
         }
 
         let mut out = Vec::new();
-        scan_user_folder(&home, &t, &[], false, &fs_roots(), &mut out);
+        scan_user_folder(&home, &t, &[], &fs_roots(), &mut out);
         let mut found: Vec<(String, Confidence)> =
             out.iter().map(|l| (l.path.clone(), l.confidence)).collect();
         found.sort();
         let mut want: Vec<(String, Confidence)> = [
-            (".quillmark", Confidence::High),
-            (".quillmark.toml", Confidence::High),
+            (".quillmark", Confidence::Medium),
+            (".quillmark.toml", Confidence::Medium),
             ("Quillmark", Confidence::Medium),
-            ("quillmark.json", Confidence::High),
-            (r".config\quillmark", Confidence::High),
-            (r".config\quillmark.yaml", Confidence::High),
+            ("quillmark.json", Confidence::Medium),
+            (r".config\quillmark", Confidence::Medium),
+            (r".config\quillmark.yaml", Confidence::Medium),
         ]
         .into_iter()
         .map(|(path, level)| (home.join(path).display().to_string(), level))
@@ -5772,9 +6007,7 @@ mod tests {
         want.sort();
         assert_eq!(found, want);
 
-        // Another program carries the name: nothing here is sure to be ours.
-        let mut out = Vec::new();
-        scan_user_folder(&home, &t, &[], true, &fs_roots(), &mut out);
+        // Only the name says whose they are: nothing here is sure to be ours.
         assert_eq!(out.len(), want.len());
         assert!(out.iter().all(|l| l.confidence == Confidence::Medium));
     }
@@ -5789,7 +6022,7 @@ mod tests {
         for name in USER_FOLDER_SHARED {
             let t = name_target(name, None);
             let mut out = Vec::new();
-            scan_user_folder(&home, &t, &[], false, &fs_roots(), &mut out);
+            scan_user_folder(&home, &t, &[], &fs_roots(), &mut out);
             assert!(out.is_empty(), "{name}: {} found", out.len());
         }
 
@@ -5798,14 +6031,7 @@ mod tests {
         let own = home.join(".quillmark");
         fs::create_dir_all(own.join("other")).unwrap();
         let mut out = Vec::new();
-        scan_user_folder(
-            &home,
-            &t,
-            &[own.join("other")],
-            false,
-            &fs_roots(),
-            &mut out,
-        );
+        scan_user_folder(&home, &t, &[own.join("other")], &fs_roots(), &mut out);
         assert!(out.is_empty(), "{} found", out.len());
 
         let profile = env_dir("USERPROFILE").unwrap();
@@ -5813,6 +6039,23 @@ mod tests {
         assert!(!is_protected_path(
             &profile.join(".config").join("quillmark")
         ));
+    }
+
+    #[test]
+    fn the_user_folder_keeps_a_folder_another_program_is_installed_as() {
+        let home = crate::backup::TestDir::new("oxidize_user_install_eq_test");
+        let other = home.join(".quillmark");
+        fs::create_dir_all(other.join("bin")).unwrap();
+        let t = name_target("Quillmark", None);
+        let mut out = Vec::new();
+        scan_user_folder(
+            &home,
+            &t,
+            std::slice::from_ref(&other),
+            &fs_roots(),
+            &mut out,
+        );
+        assert!(out.is_empty(), "{} found", out.len());
     }
 
     #[test]
@@ -6205,5 +6448,184 @@ mod tests {
             assert_eq!(out.len(), 2);
         }
         eprintln!("20 walks of 2000 folders: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_name_alone_is_never_high() {
+        let t = name_target("Corvane Glide", Some("Corvane LLC"));
+        for name in [
+            "Corvane Glide",
+            "Glide",
+            "Corvane Glide Beta",
+            "CorvaneGlide",
+        ] {
+            assert!(is_product_name(name, &t), "{name}");
+            assert!(
+                matches!(score_product(name, &t), Some((Confidence::Medium, _))),
+                "{name}"
+            );
+            assert_ne!(
+                folder_score(name, &t).map(|f| f.0),
+                Some(Confidence::High),
+                "{name}"
+            );
+        }
+        // A version or an architecture beside the exact name is still it.
+        assert!(is_exact_with_version("Corvane Glide 2.1", &t));
+        assert!(is_exact_with_version("Glide x64", &t));
+        assert!(!is_exact_with_version("Glide Pro", &t));
+    }
+
+    #[test]
+    fn the_exact_name_in_the_publishers_folder_is_sure_and_nothing_less() {
+        let root = crate::backup::TestDir::new("oxidize_publisher_proof_test");
+        for dir in [
+            r"Brightway\Lumen",
+            r"Brightway\Lumen 2",
+            r"Brightway\Lumen Pro",
+            r"Brightway\Lumen Studio",
+            "Lumen",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let conf = |out: &[Leftover], leaf: &str| {
+            let want = root.join(leaf);
+            out.iter()
+                .find(|l| Path::new(&l.path) == want)
+                .map(|l| l.confidence)
+        };
+        let lumen = name_target("Lumen", Some("Brightway"));
+        let mut out = Vec::new();
+        scan_dir_children(&root, &lumen, &[], false, &fs_roots(), &mut out);
+        assert_eq!(conf(&out, r"Brightway\Lumen"), Some(Confidence::High));
+        assert_eq!(conf(&out, r"Brightway\Lumen 2"), Some(Confidence::High));
+        // A longer name under the publisher is another product's, at best Medium.
+        for longer in [r"Brightway\Lumen Pro", r"Brightway\Lumen Studio"] {
+            assert_ne!(conf(&out, longer), Some(Confidence::High), "{out:?}");
+        }
+        // Without the publisher's folder the name is all there is.
+        assert_eq!(conf(&out, "Lumen"), Some(Confidence::Medium));
+
+        // Installed twice: another entry has the name, so the folder proves nothing.
+        let mut out = Vec::new();
+        scan_dir_children(&root, &lumen, &[], true, &fs_roots(), &mut out);
+        assert_eq!(conf(&out, r"Brightway\Lumen"), Some(Confidence::Medium));
+
+        // A publisher other programs share proves the vendor, not the product.
+        let mut shared = name_target("Lumen", Some("Brightway"));
+        shared.vendor_is_shared = true;
+        let mut out = Vec::new();
+        scan_dir_children(&root, &shared, &[], false, &fs_roots(), &mut out);
+        assert_ne!(conf(&out, r"Brightway\Lumen"), Some(Confidence::High));
+    }
+
+    #[test]
+    fn two_products_of_one_publisher_with_alike_names_keep_apart() {
+        let root = crate::backup::TestDir::new("oxidize_alike_products_test");
+        fs::create_dir_all(root.join(r"Brightway\Lumen")).unwrap();
+        fs::create_dir_all(root.join(r"Brightway\Lumen Studio")).unwrap();
+        let studio = name_target("Lumen Studio", Some("Brightway"));
+        let mut out = Vec::new();
+        scan_dir_children(&root, &studio, &[], false, &fs_roots(), &mut out);
+        let sure: Vec<&str> = out
+            .iter()
+            .filter(|l| l.confidence == Confidence::High)
+            .map(|l| l.path.as_str())
+            .collect();
+        let own = root.join(r"Brightway\Lumen Studio").display().to_string();
+        assert_eq!(sure, [own.as_str()], "{out:?}");
+    }
+
+    #[test]
+    fn a_key_named_for_the_program_is_sure_only_with_a_path_into_its_folder() {
+        let root = TestKey(format!(r"Software\OxidizeKeyProof{}", std::process::id()));
+        let base = crate::backup::TestDir::new("oxidize_key_proof_test");
+        let own = base.join("Quillmark");
+        fs::create_dir_all(&own).unwrap();
+        let mut t = name_target("Quillmark", Some("Example Studio"));
+        t.install_location = Some(own.clone());
+        t.install_vouched = true;
+        let quoted = |p: PathBuf| format!("\"{}\"", p.display());
+        let cases = [
+            ("a", "Quillmark", quoted(own.join("quillmark.exe"))),
+            ("b", "Quillmark", "dark".to_string()),
+            ("c", "Quillmark", quoted(base.join(r"Other Tool\tool.exe"))),
+            ("d", "Settings", quoted(own.join("quillmark.exe"))),
+        ];
+        for (slot, key, value) in &cases {
+            set_test_value(&format!(r"{}\{slot}\{key}", root.0), "Path", value);
+        }
+        let found = |slot: &str| {
+            let mut out = Vec::new();
+            let base_key = format!(r"{}\{slot}", root.0);
+            scan_software_root(Hive::CurrentUser, &base_key, &t, false, &mut out);
+            out.iter().map(|l| l.confidence).collect::<Vec<_>>()
+        };
+        // Its value holds a path in the install folder: a second proof.
+        assert_eq!(found("a"), [Confidence::High]);
+        // The name alone, or a path into another program's folder, is not.
+        assert_eq!(found("b"), [Confidence::Medium]);
+        assert_eq!(found("c"), [Confidence::Medium]);
+        // The proof without the name finds nothing, as before.
+        assert!(found("d").is_empty());
+    }
+
+    #[test]
+    fn an_app_paths_entry_with_the_programs_file_name_is_sure_only_into_its_folder() {
+        let root = TestKey(format!(r"Software\OxidizeAppPaths{}", std::process::id()));
+        let base = crate::backup::TestDir::new("oxidize_app_paths_test");
+        let own = base.join("Quillmark");
+        fs::create_dir_all(&own).unwrap();
+        let mut t = name_target("Quillmark", Some("Example Studio"));
+        t.install_location = Some(own.clone());
+        t.install_vouched = true;
+        t.exe_names = vec!["quillmark.exe".to_string()];
+        let into_own = own.join("quillmark.exe").display().to_string();
+        let elsewhere = format!(r"C:\OxidizeElsewhere{}\quillmark.exe", std::process::id());
+        set_test_value(&format!(r"{}\a\quillmark.exe", root.0), "", &into_own);
+        set_test_value(&format!(r"{}\b\quillmark.exe", root.0), "", &elsewhere);
+        set_test_value(&format!(r"{}\c\quillmark.exe", root.0), "Path", "x");
+        let found = |slot: &str| {
+            let mut out = Vec::new();
+            let base_key = format!(r"{}\{slot}", root.0);
+            scan_app_paths(Hive::CurrentUser, &base_key, &t, &mut out);
+            out.iter().map(|l| l.confidence).collect::<Vec<_>>()
+        };
+        assert_eq!(found("a"), [Confidence::High]);
+        // The same file name pointing elsewhere, or nowhere, is the name alone.
+        assert_eq!(found("b"), [Confidence::Medium]);
+        assert_eq!(found("c"), [Confidence::Medium]);
+    }
+
+    #[test]
+    fn a_program_on_a_drive_that_is_not_there_keeps_what_points_into_its_folder() {
+        let Some(letter) = ('M'..='Z').find(|l| !Path::new(&format!("{l}:\\")).exists()) else {
+            return;
+        };
+        let loc = PathBuf::from(format!(r"{letter}:\Apps\Quillmark"));
+        let mut t = name_target("Quillmark", Some("Example Studio"));
+        t.install_location = Some(loc.clone());
+        t.install_vouched = true;
+        let exe = loc.join("quillmark.exe");
+        let hit = match_exe_item("Helper", Some(&exe), &t);
+        assert!(matches!(hit, Some((Confidence::High, _))), "{hit:?}");
+        // Named like it, outside its folder on that drive: not gone, so nothing.
+        let away = PathBuf::from(format!(r"{letter}:\Other\Quillmark\quillmark.exe"));
+        assert!(match_exe_item("Helper", Some(&away), &t).is_none());
+    }
+
+    #[test]
+    fn a_missing_file_named_for_the_program_is_sure_only_in_its_vendors_folder() {
+        let t = name_target("Quillmark", Some("Quill Labs"));
+        let id = std::process::id();
+        let named = PathBuf::from(format!(r"C:\Apps{id}\Quillmark\q.exe"));
+        assert!(path_names_product(&named, &t));
+        assert_eq!(named_path_confidence(&named, &t), Confidence::Medium);
+        let longer = PathBuf::from(format!(r"C:\Apps{id}\Quill Labs\Quillmark Pro\q.exe"));
+        assert_eq!(named_path_confidence(&longer, &t), Confidence::Medium);
+        let vendor = PathBuf::from(format!(r"C:\Apps{id}\Quill Labs\Quillmark\q.exe"));
+        assert_eq!(named_path_confidence(&vendor, &t), Confidence::High);
+        let hit = match_run_value("Helper", &format!("\"{}\"", vendor.display()), &t);
+        assert!(matches!(hit, Some((Confidence::High, _))), "{hit:?}");
     }
 }

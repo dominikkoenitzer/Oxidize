@@ -45,7 +45,9 @@ cmdlet; both need administrator rights. A previous Windows installation
 through Disk Cleanup: after that there is no going back to the Windows you
 upgraded from. Folders of removed programs are the folders no installed
 program claims, scored against the programs Oxidize and Windows Installer
-removed: only high-confidence ones are chosen by default. With `--backup` they
+removed: only high-confidence ones are chosen by default, and as a removed
+program leaves only its name to match by, they are Medium and `--medium` takes
+them. With `--backup` they
 go into a backup like any other leftover, so `oxidize restore` puts them back;
 without it they are deleted for good. A backup
 on the same drive frees nothing until it is deleted, so `--delete-dead`

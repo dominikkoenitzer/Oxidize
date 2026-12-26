@@ -179,10 +179,10 @@ impl Package {
 /// is a plain comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Confidence {
-    /// Strong evidence: inside the install folder, the program's own key,
-    /// an exact name match. Removed by default.
+    /// The name and a second proof: in or into the install folder, under the
+    /// publisher's folder or key, a file of the program. Removed by default.
     High,
-    /// Plausible but could belong to something else. Review first.
+    /// Found by the name alone, or could belong to something else. Review first.
     Medium,
     /// Weak signal, shown for context.
     Low,
@@ -476,9 +476,19 @@ impl ScanReport {
         self.items.iter().filter(move |l| l.kind.group() == group)
     }
 
-    /// Sum of `size_bytes` across file and folder leftovers.
+    /// Sum of `size_bytes` across file and folder leftovers, each counted once:
+    /// one inside another listed folder is already in that folder's size.
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.group(Group::Files).filter_map(|l| l.size_bytes).sum()
+        let norm = |p: &str| p.to_lowercase().replace('/', "\\");
+        let dirs: Vec<String> = self
+            .group(Group::Files)
+            .filter(|l| l.kind == LeftoverKind::Directory)
+            .map(|l| format!("{}\\", norm(&l.path).trim_end_matches('\\')))
+            .collect();
+        self.group(Group::Files)
+            .filter(|l| !dirs.iter().any(|d| norm(&l.path).starts_with(d.as_str())))
+            .filter_map(|l| l.size_bytes)
+            .sum()
     }
 }
 
@@ -534,6 +544,30 @@ pub struct ScanTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_inside_a_listed_folder_is_not_counted_twice() {
+        let dir = |p: &str, c, size| {
+            Leftover::fs(
+                LeftoverKind::Directory,
+                PathBuf::from(p),
+                c,
+                "folder",
+                Some(size),
+                false,
+            )
+        };
+        let report = ScanReport {
+            program_name: "Lumen".to_string(),
+            installed: true,
+            items: vec![
+                dir(r"C:\Program Files\Brightway", Confidence::Medium, 100),
+                dir(r"C:\Program Files\Brightway\Lumen", Confidence::High, 90),
+                dir(r"C:\Program Files\Brightway Tools", Confidence::High, 5),
+            ],
+        };
+        assert_eq!(report.reclaimable_bytes(), 105);
+    }
 
     #[test]
     fn confidence_orders_high_first() {

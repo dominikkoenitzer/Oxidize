@@ -1126,7 +1126,9 @@ impl ProgramRun {
     /// incomplete removal (exit 4), or a plain error.
     fn failure(&self, reported: bool) -> Failure {
         let why = self.why_failed();
-        if self.error.is_some() {
+        if self.json["cancelled"] == json!(true) {
+            Failure::cancelled("Cancelled.", reported)
+        } else if self.error.is_some() {
             Failure::new("error", exit::ERROR, why, reported)
         } else if !self.gone {
             Failure::still_installed(why, reported)
@@ -1155,7 +1157,11 @@ impl ProgramRun {
         match &self.removal {
             Some(o) if dry_run => format!(
                 "{} would be removed",
-                plural(o.attempted, "leftover", "leftovers")
+                plural(
+                    o.attempted + o.emptied_parents.len() + o.emptied_keys.len(),
+                    "leftover",
+                    "leftovers",
+                )
             ),
             // Removal was offered and declined.
             Some(o) if o.attempted == 0 => {
@@ -1894,9 +1900,21 @@ fn run_package(
     json_out["report"] = json!(report);
 
     let mut removal = None;
+    let mut error = None;
     if !installed && !report.is_empty() && !keep {
-        removal = remove_from_report(&report, name, levels, g)?;
-        json_out["removal"] = removal_json(&removal);
+        // The app is gone either way; a failed leftover removal is its error.
+        match remove_from_report(&report, name, levels, g) {
+            Ok(r) => {
+                removal = r;
+                json_out["removal"] = removal_json(&removal);
+            }
+            Err(e) => {
+                let (plain, chain) = error_parts(&e);
+                json_out["error"] = json!(plain);
+                set_error_chain(&mut json_out, chain);
+                error = Some(plain);
+            }
+        }
     }
     Ok(ProgramRun {
         name: name.clone(),
@@ -1904,7 +1922,7 @@ fn run_package(
         gone,
         found: report.total(),
         removal,
-        error: None,
+        error,
         left: 0,
     })
 }
@@ -3197,28 +3215,29 @@ fn print_outcome(outcome: &DeletionOutcome) {
     for item in &outcome.items {
         println!("{}", item_line(item));
     }
+    // A dry run names the emptied folders and keys the real run removes.
+    let verb = if outcome.dry_run {
+        term::dim("would remove")
+    } else {
+        term::green("removed")
+    };
     for p in &outcome.emptied_parents {
         println!(
             "  {}  {}  {}",
-            term::green("removed"),
+            verb,
             p.display(),
             term::dim("emptied folder")
         );
     }
     for k in &outcome.emptied_keys {
-        println!(
-            "  {}  {}  {}",
-            term::green("removed"),
-            k,
-            term::dim("emptied key")
-        );
+        println!("  {}  {}  {}", verb, k, term::dim("emptied key"));
     }
     println!();
+    let emptied = outcome.emptied_parents.len() + outcome.emptied_keys.len();
     if outcome.dry_run {
-        println!("{} would be removed", outcome.attempted);
+        println!("{} would be removed", outcome.attempted + emptied);
         return;
     }
-    let emptied = outcome.emptied_parents.len() + outcome.emptied_keys.len();
     let mut parts = vec![format!("{} removed", outcome.deleted + emptied)];
     if outcome.skipped > 0 {
         parts.push(format!("{} already gone", outcome.skipped));
@@ -3251,6 +3270,8 @@ pub(crate) fn removal_json(outcome: &Option<DeletionOutcome>) -> serde_json::Val
             "failed": o.failed,
             "backup": o.backup_name,
             "permanent": o.permanent,
+            "emptied_folders": o.emptied_parents.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "emptied_keys": o.emptied_keys,
             "items": o.items.iter().map(|i| json!({
                 "path": i.path,
                 "status": match &i.status {
@@ -4348,6 +4369,12 @@ mod tests {
         left.left = 2;
         assert_eq!(left.failure(true).exit, exit::INCOMPLETE);
 
+        let mut declined = run("Example Player", true, 3, Some(DeletionOutcome::default()));
+        declined.left = 3;
+        declined.json["cancelled"] = json!(true);
+        let f = declined.failure(false);
+        assert_eq!((f.code, f.exit), ("cancelled", exit::CANCELLED));
+
         let mut stopped = run("Example Player", false, 0, None);
         stopped.error = Some("no uninstaller".into());
         let f = stopped.failure(true);
@@ -4809,6 +4836,39 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_backup_still_counts_the_removed_app_as_gone() {
+        let local = local_appdata("refused");
+        let notes = package("Vendor.Notes", "Notes");
+        let folder = local.0.join("Packages").join(&notes.family_name);
+        std::fs::create_dir_all(folder.join("LocalState")).unwrap();
+        // A file where this test's backups folder goes, so no backup can be made.
+        let base = backup::backups_base().unwrap();
+        std::fs::create_dir_all(base.parent().unwrap()).unwrap();
+        std::fs::write(&base, b"").unwrap();
+        let _cleanup = backup::TestCleanup(vec![base.parent().unwrap().to_path_buf()]);
+        let store = FakePackageStore::new(notes_and_paint());
+        let env = StoreEnv {
+            scan_by_name: |_| Vec::new(),
+            ..fake_env(&store, Some(local.0.clone()))
+        };
+        let run = run_package(
+            &env,
+            &notes,
+            false,
+            false,
+            &LevelOpts::default(),
+            &unattended(false, true),
+            &mut Vec::new(),
+        )
+        .expect("Windows removed the app; the refused backup is part of the run");
+        assert!(folder.exists(), "nothing goes without its backup");
+        assert!(run.gone && run.failed(false));
+        assert_eq!(run.json["still_installed"], false);
+        assert!(run.json["error"].is_string());
+        assert_eq!(batch_json(&[run], false)["uninstalled"], 1);
+    }
+
+    #[test]
     fn a_store_run_as_json_is_a_program_run_with_its_kind() {
         let store = FakePackageStore::new(notes_and_paint());
         let env = fake_env(&store, None);
@@ -5094,6 +5154,21 @@ mod tests {
         let json = removal_json(&Some(outcome));
         assert_eq!(json["items"][0]["status"], "removed_after_restart");
         assert_eq!(json["removed"], 1);
+    }
+
+    #[test]
+    fn the_removal_json_names_the_emptied_vendor_folder_and_key() {
+        let outcome = DeletionOutcome {
+            attempted: 1,
+            deleted: 1,
+            emptied_parents: vec![PathBuf::from(r"C:\Program Files\Vendor")],
+            emptied_keys: vec![r"HKLM\SOFTWARE\Vendor".to_string()],
+            ..Default::default()
+        };
+        let j = removal_json(&Some(outcome));
+        assert_eq!(j["emptied_folders"][0], r"C:\Program Files\Vendor");
+        assert_eq!(j["emptied_keys"][0], r"HKLM\SOFTWARE\Vendor");
+        assert_eq!(j["removed"], 1);
     }
 
     #[test]

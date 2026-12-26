@@ -541,7 +541,9 @@ pub fn remove_completely(
     // Skipped, the footprint is what goes, its uninstall entry with it; run,
     // what the uninstaller left is scanned for.
     out.report = if out.vendor.runs() {
-        pc.scan(target, false)
+        let mut after = pc.scan(target, false);
+        keep_proven(&mut after, &footprint);
+        after
     } else if registered {
         with_own_entry(footprint, target)
     } else {
@@ -577,9 +579,30 @@ pub fn remove_completely(
             rescan = pc.scan(target, installed);
         }
     }
+    keep_proven(&mut rescan, &out.report);
     out.verdict = verdict(installed, &rescan, opts.level);
     out.seconds = start.elapsed().as_secs_f64();
     out
+}
+
+/// An item the earlier scan found High keeps that level and its reason: its
+/// proof was read before the uninstaller or the removal could take it.
+fn keep_proven(report: &mut ScanReport, before: &ScanReport) {
+    let same =
+        |a: &Leftover, b: &Leftover| a.kind == b.kind && a.path.eq_ignore_ascii_case(&b.path);
+    for item in report.items.iter_mut() {
+        if item.confidence == Confidence::High {
+            continue;
+        }
+        let proven = before
+            .items
+            .iter()
+            .find(|b| b.confidence == Confidence::High && same(b, item));
+        if let Some(proven) = proven {
+            item.confidence = Confidence::High;
+            item.reason = proven.reason.clone();
+        }
+    }
 }
 
 /// Keep why the removal stopped, and its kind when it was a backup refusal.
@@ -1862,5 +1885,29 @@ mod tests {
         let empty = ScanReport::default();
         let v = verdict(true, &empty, Confidence::High);
         assert!(!v.nothing_left, "still installed is never nothing left");
+    }
+
+    #[test]
+    fn a_leftover_proven_before_the_uninstaller_stays_sure_after_it() {
+        let before = ScanReport {
+            program_name: "Example Player".to_string(),
+            installed: false,
+            items: vec![dir(r"C:\x\ExamplePlayer", Confidence::High)],
+        };
+        // The uninstaller took the file that proved it; the folder stayed.
+        let mut rescan = ScanReport {
+            program_name: "Example Player".to_string(),
+            installed: false,
+            items: vec![
+                dir(r"C:\X\ExamplePlayer", Confidence::Medium),
+                dir(r"C:\x\Other", Confidence::Medium),
+            ],
+        };
+        keep_proven(&mut rescan, &before);
+        assert_eq!(rescan.items[0].confidence, Confidence::High);
+        assert_eq!(rescan.items[1].confidence, Confidence::Medium);
+        let v = verdict(false, &rescan, Confidence::High);
+        assert!(!v.nothing_left);
+        assert_eq!(v.remaining.len(), 1);
     }
 }

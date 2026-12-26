@@ -438,6 +438,8 @@ pub fn remove_leftovers_into(
                 status: ItemStatus::WouldRemove,
             })
             .collect();
+        (outcome.emptied_parents, outcome.emptied_keys) =
+            would_empty(items, ctx.keep_emptied_parents);
         return Ok(outcome);
     }
 
@@ -534,6 +536,82 @@ pub fn remove_leftovers_into(
     Ok(outcome)
 }
 
+/// The folders and vendor keys the real run removes at the end because
+/// removing `items` leaves them empty, named the way the real run names
+/// them. Only an item that is there counts, as only that one is removed.
+pub fn would_empty(items: &[Leftover], keep_emptied_parents: bool) -> (Vec<PathBuf>, Vec<String>) {
+    let folders = if keep_emptied_parents {
+        Vec::new()
+    } else {
+        would_empty_folders(items, system::user_file_folders())
+    };
+    (folders, would_empty_keys(items))
+}
+
+fn would_empty_folders(items: &[Leftover], user_files: &[PathBuf]) -> Vec<PathBuf> {
+    let key = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    let going: std::collections::HashSet<String> = items
+        .iter()
+        .filter(|l| matches!(l.kind, LeftoverKind::File | LeftoverKind::Directory))
+        .map(|l| Path::new(&l.path))
+        .filter(|p| p.symlink_metadata().is_ok())
+        .map(key)
+        .collect();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for item in items {
+        if !going.contains(&key(Path::new(&item.path))) {
+            continue;
+        }
+        let Some(parent) = Path::new(&item.path).parent() else {
+            continue;
+        };
+        if going.contains(&key(parent)) || out.iter().any(|p| p == parent) {
+            continue;
+        }
+        let emptied = std::fs::read_dir(parent)
+            .is_ok_and(|entries| entries.flatten().all(|e| going.contains(&key(&e.path()))));
+        if emptied
+            && !scanner::is_protected_path(parent)
+            && !scanner::path_within_shared_dir(parent)
+            && !scanner::within_any(parent, user_files)
+        {
+            out.push(parent.to_path_buf());
+        }
+    }
+    out
+}
+
+fn would_empty_keys(items: &[Leftover]) -> Vec<String> {
+    let going: Vec<(crate::model::Hive, &str)> = items
+        .iter()
+        .filter(|l| l.kind == LeftoverKind::RegistryKey)
+        .filter_map(|l| Some((l.hive?, l.subpath.as_deref()?)))
+        .filter(|(hive, subpath)| registry::key_exists(*hive, subpath))
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for (hive, subpath) in &going {
+        let Some(parent) = vendor_key_above(subpath) else {
+            continue;
+        };
+        let name = format!("{}\\{}", hive.short_name(), parent);
+        if out.contains(&name) || !registry::key_exists(*hive, parent) {
+            continue;
+        }
+        let goes = |sub: &String| {
+            let path = format!("{parent}\\{sub}");
+            going
+                .iter()
+                .any(|(h, s)| h == hive && s.eq_ignore_ascii_case(&path))
+        };
+        if registry::enum_value_names(*hive, parent).is_empty()
+            && registry::enum_subkeys(*hive, parent).iter().all(goes)
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
 /// May the folder a removed item sat in go now that it is empty? Only a
 /// vendor's folder: never a protected or shared one, never a folder Windows
 /// keeps for the user, and never one in Downloads or on a desktop, which
@@ -568,10 +646,17 @@ fn empty_vendor_key(hive: crate::model::Hive, subpath: &str) -> Option<String> {
     registry::key_is_empty(hive, parent).then(|| parent.to_string())
 }
 
+/// Take back what the backup recorded for an item whose removal did not happen.
+fn forget_backup(session: Option<&mut BackupSession>, count: Option<usize>) {
+    if let (Some(s), Some(n)) = (session, count) {
+        let _ = s.forget_since(n);
+    }
+}
+
 /// Remove one item and say what became of it.
 fn remove_one(
     item: &Leftover,
-    session: Option<&mut BackupSession>,
+    mut session: Option<&mut BackupSession>,
     tasks: &[system::TaskInfo],
 ) -> Result<ItemStatus> {
     match item.kind {
@@ -584,6 +669,7 @@ fn remove_one(
             if registry::key_absent(hive, subpath) {
                 return Ok(ItemStatus::AlreadyGone);
             }
+            registry::check_deletable(hive, subpath).context("deleting registry key")?;
             if let Some(s) = session {
                 s.backup_registry_key(item.kind, &item.path, hive, subpath)
                     .context("backing up registry key")?;
@@ -607,13 +693,17 @@ fn remove_one(
             // Only the value is recorded, never the key around it. Exporting
             // the containing key would carry every other program in it, and a
             // Run key belongs to the whole machine.
-            if let Some(s) = session {
+            let before = session.as_deref().map(BackupSession::entry_count);
+            if let Some(s) = session.as_deref_mut() {
                 let raw =
                     registry::read_raw(hive, subpath, value).context("reading registry value")?;
                 s.backup_value(item.kind, &item.path, hive, subpath, value, &raw)
                     .context("backing up registry value")?;
             }
-            registry::delete_value(hive, subpath, value).context("deleting registry value")?;
+            if let Err(e) = registry::delete_value(hive, subpath, value) {
+                forget_backup(session, before);
+                return Err(e).context("deleting registry value");
+            }
             Ok(ItemStatus::Removed)
         }
         LeftoverKind::File | LeftoverKind::Directory => {
@@ -645,7 +735,8 @@ fn remove_one(
             if registry::key_absent(crate::model::Hive::LocalMachine, subpath) {
                 return Ok(ItemStatus::AlreadyGone);
             }
-            if let Some(s) = session {
+            let before = session.as_deref().map(BackupSession::entry_count);
+            if let Some(s) = session.as_deref_mut() {
                 s.backup_registry_key(
                     item.kind,
                     &item.path,
@@ -654,7 +745,14 @@ fn remove_one(
                 )
                 .context("backing up service key")?;
             }
-            Ok(match system::delete_service(name)? {
+            let removal = match system::delete_service(name) {
+                Ok(removal) => removal,
+                Err(e) => {
+                    forget_backup(session, before);
+                    return Err(e);
+                }
+            };
+            Ok(match removal {
                 system::ServiceRemoval::Removed => ItemStatus::Removed,
                 system::ServiceRemoval::AfterRestart => ItemStatus::RemovedAfterRestart,
             })
@@ -664,10 +762,14 @@ fn remove_one(
             let Some(task) = tasks.iter().find(|t| t.name.eq_ignore_ascii_case(name)) else {
                 return Ok(ItemStatus::AlreadyGone);
             };
-            if let Some(s) = session {
+            let before = session.as_deref().map(BackupSession::entry_count);
+            if let Some(s) = session.as_deref_mut() {
                 s.backup_task(&item.path, task).context("backing up task")?;
             }
-            system::delete_task(name)?;
+            if let Err(e) = system::delete_task(name) {
+                forget_backup(session, before);
+                return Err(e);
+            }
             Ok(ItemStatus::Removed)
         }
         LeftoverKind::PathEntry => {
@@ -846,6 +948,55 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_names_the_emptied_folder_and_key_the_real_run_removes() {
+        struct Vendor(String);
+        impl Drop for Vendor {
+            fn drop(&mut self) {
+                let _ = registry::delete_key_tree(Hive::CurrentUser, &self.0);
+            }
+        }
+        let base = crate::backup::TestDir::new("oxidize_dry_emptied_test");
+        let vendor = base.join("Example Vendor");
+        let product = vendor.join("Example Product");
+        std::fs::create_dir_all(&product).unwrap();
+        std::fs::write(product.join("settings.ini"), "x=1").unwrap();
+        let vendor_key = Vendor(format!(r"Software\OxidizeDryVendor{}", std::process::id()));
+        let product_key = format!(r"{}\Example Product", vendor_key.0);
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        hkcu.create_subkey(&product_key).unwrap();
+        let items = [
+            Leftover::fs(
+                LeftoverKind::Directory,
+                product.clone(),
+                Confidence::High,
+                "test",
+                None,
+                false,
+            ),
+            Leftover::reg_key(Hive::CurrentUser, &product_key, Confidence::High, "test"),
+        ];
+        let run = |dry_run: bool| {
+            let ctx = SafetyContext {
+                dry_run,
+                make_backups: false,
+                keep_emptied_parents: false,
+            };
+            remove_leftovers(&items, "Example Product", &ctx).unwrap()
+        };
+        let dry = run(true);
+        // The dry run changed nothing.
+        assert!(product.exists());
+        assert!(registry::key_exists(Hive::CurrentUser, &product_key));
+        assert_eq!(dry.emptied_parents, std::slice::from_ref(&vendor));
+        assert_eq!(dry.emptied_keys, [format!(r"HKCU\{}", vendor_key.0)]);
+        // The real run removes the very same.
+        let real = run(false);
+        assert_eq!(real.emptied_parents, dry.emptied_parents);
+        assert_eq!(real.emptied_keys, dry.emptied_keys);
+        assert!(!vendor.exists());
+    }
+
+    #[test]
     fn a_folder_the_user_made_in_downloads_stays_when_emptied() {
         // A stand-in for Downloads, holding the folder an installer was in.
         let base = crate::backup::TestDir::new("oxidize_user_files_guard_test");
@@ -918,6 +1069,26 @@ mod tests {
         assert!(no_backup_folder_left());
         drop(held);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "held");
+    }
+
+    #[test]
+    fn a_key_whose_removal_is_refused_leaves_no_backup() {
+        let _cleanup = crate::backup::TestCleanup(vec![crate::backup::backups_base().unwrap()]);
+        // A shared key every profile has: the delete refuses it, so nothing goes.
+        let item = Leftover::reg_key(
+            Hive::CurrentUser,
+            r"SOFTWARE\Policies",
+            Confidence::High,
+            "test",
+        );
+        let outcome = remove_leftovers(&[item], "Example Refused", &with_backups()).unwrap();
+        assert_eq!(outcome.failed, 1);
+        assert!(!registry::key_absent(
+            Hive::CurrentUser,
+            r"SOFTWARE\Policies"
+        ));
+        assert!(outcome.backup_name.is_none() && outcome.backup_dir.is_none());
+        assert!(no_backup_folder_left());
     }
 
     #[test]

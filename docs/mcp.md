@@ -17,7 +17,7 @@ line. Without one the plan says its removal is permanent, so the assistant can
 tell you before you agree. The result says what was removed, what was not and
 why, what a fresh scan still finds, and with a backup the `oxidize restore`
 command that puts the removed items back. The assistant cannot restore or delete backups, remove
-anything that was not in a plan, or start Oxidize as administrator. Items that
+anything that was not in a plan apart from a folder or vendor key the removal leaves empty, or start Oxidize as administrator. Items that
 need administrator rights are reported with the command that removes them as
 administrator, for you to run. Every plan also lists the commands that do the
 same from a terminal, for example `oxidize uninstall "Example Player"`, if you

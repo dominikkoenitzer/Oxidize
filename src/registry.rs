@@ -229,6 +229,24 @@ pub fn delete_key_tree(hive: Hive, subpath: &str) -> io::Result<()> {
     }
 }
 
+/// What [`delete_key_tree`] refuses before it deletes anything: a shared key,
+/// or a parent that may not be written.
+pub fn check_deletable(hive: Hive, subpath: &str) -> io::Result<()> {
+    if is_shared_root_key(subpath) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to delete the shared key {}\\{subpath}",
+                hive.short_name()
+            ),
+        ));
+    }
+    if let Some((parent, _)) = subpath.rsplit_once('\\') {
+        predef(hive).open_subkey_with_flags(parent, KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY)?;
+    }
+    Ok(())
+}
+
 /// Keys no removal may take whole: a hive's own top level, any path with an
 /// empty part, and the keys every program shares. An empty name is the
 /// dangerous one: Windows reads it as "everything in the parent", so

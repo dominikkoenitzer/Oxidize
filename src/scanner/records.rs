@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::{
-    exe_missing, is_exact_product, own_name_words, path_names_product, same_vendor, score_product,
+    exe_missing, is_exact_product, is_product_name, named_path_confidence, own_name_words,
+    path_names_product, same_vendor,
 };
 use crate::model::{Confidence, Hive, Leftover, LeftoverKind, ScanTarget};
 use crate::{registry, system};
@@ -57,18 +58,30 @@ struct Gone<'a> {
 }
 
 impl Gone<'_> {
+    #[cfg(test)]
     fn covers(&self, path: &str) -> bool {
-        let Some(p) = resolve(path) else {
-            return false;
-        };
+        self.level(path).is_some()
+    }
+
+    /// How sure it is that the file goes: High inside what goes, and for a
+    /// missing file as sure as its path is the program's.
+    fn level(&self, path: &str) -> Option<Confidence> {
+        let p = resolve(path)?;
         let inside = |list: &[PathBuf]| list.iter().any(|d| system::path_under(&p, d));
         if inside(self.others) {
-            return false;
+            return None;
         }
-        inside(self.dirs)
-            || inside(self.files)
-            || (exe_missing(&p) && path_names_product(&p, self.target))
+        if inside(self.dirs) || inside(self.files) {
+            return Some(Confidence::High);
+        }
+        (exe_missing(&p) && path_names_product(&p, self.target))
+            .then(|| named_path_confidence(&p, self.target))
     }
+}
+
+/// The least sure of the levels; none where one is none or there are none.
+fn least_sure(levels: impl Iterator<Item = Option<Confidence>>) -> Option<Confidence> {
+    levels.collect::<Option<Vec<_>>>()?.into_iter().max()
 }
 
 /// Every record of the current user that names a file `gone` covers.
@@ -97,13 +110,10 @@ pub(super) fn scan_windows_records(
     // One key per tray icon, the file in its `ExecutablePath`.
     for sub in registry::enum_subkeys(hive, NOTIFY_ICONS) {
         let key = format!(r"{NOTIFY_ICONS}\{sub}");
-        if registry::read_string(hive, &key, "ExecutablePath").is_some_and(|p| gone.covers(&p)) {
-            out.push(Leftover::reg_key(
-                hive,
-                key,
-                Confidence::High,
-                "tray icon settings of the program",
-            ));
+        let file = registry::read_string(hive, &key, "ExecutablePath");
+        if let Some(conf) = file.and_then(|p| gone.level(&p)) {
+            let why = "tray icon settings of the program";
+            out.push(Leftover::reg_key(hive, key, conf, why));
         }
     }
 
@@ -113,28 +123,18 @@ pub(super) fn scan_windows_records(
         let names_gone = registry::read_string(hive, &key, "")
             .and_then(|v| sound_device_file(&v).map(str::to_string))
             .and_then(|device_path| device_to_drive(&device_path))
-            .is_some_and(|p| gone.covers(&p));
-        if names_gone {
-            out.push(Leftover::reg_key(
-                hive,
-                key,
-                Confidence::High,
-                "the sound device chosen for the program",
-            ));
+            .and_then(|p| gone.level(&p));
+        if let Some(conf) = names_gone {
+            let why = "the sound device chosen for the program";
+            out.push(Leftover::reg_key(hive, key, conf, why));
         }
     }
 
     // Values named by the file's path.
     let mut by_name = |base: String, reason: &str, strip: fn(&str) -> &str| {
         for name in registry::enum_value_names(hive, &base) {
-            if gone.covers(strip(&name)) {
-                out.push(Leftover::reg_value(
-                    hive,
-                    base.clone(),
-                    name,
-                    Confidence::High,
-                    reason,
-                ));
+            if let Some(conf) = gone.level(strip(&name)) {
+                out.push(Leftover::reg_value(hive, base.clone(), name, conf, reason));
             }
         }
     };
@@ -204,12 +204,12 @@ pub(super) fn scan_windows_records(
             .map(String::as_str)
             .filter(|e| !e.is_empty())
             .collect();
-        if !entries.is_empty() && entries.iter().all(|e| gone.covers(e)) {
+        if let Some(conf) = least_sure(entries.iter().map(|e| gone.level(e))) {
             out.push(Leftover::reg_value(
                 hive,
                 SHORTCUT_HISTORY,
                 name,
-                Confidence::High,
+                conf,
                 "shortcut history of the program",
             ));
         }
@@ -265,13 +265,9 @@ fn walk_tiles(
             if child.is_dir() {
                 walk_tiles(hive, &child_key, &child, gone, depth + 1, budget, out);
             }
-        } else if gone.covers(&child.to_string_lossy()) {
-            out.push(Leftover::reg_key(
-                hive,
-                child_key,
-                Confidence::High,
-                "Start menu records of the program",
-            ));
+        } else if let Some(conf) = gone.level(&child.to_string_lossy()) {
+            let why = "Start menu records of the program";
+            out.push(Leftover::reg_key(hive, child_key, conf, why));
         } else {
             // Everything below a missing path is missing too, and a part
             // further down may name the product.
@@ -294,11 +290,11 @@ fn com_classes(hive: Hive, base: &str, gone: &Gone) -> Vec<Leftover> {
             .filter_map(|server| registry::read_string(hive, &format!(r"{key}\{server}"), ""))
             .filter_map(|command| system::command_exe(&command))
             .collect();
-        if !servers.is_empty() && servers.iter().all(|p| gone.covers(&p.to_string_lossy())) {
+        if let Some(conf) = least_sure(servers.iter().map(|p| gone.level(&p.to_string_lossy()))) {
             out.push(Leftover::reg_key(
                 hive,
                 key,
-                Confidence::High,
+                conf,
                 "a COM class that starts the program's file",
             ));
         }
@@ -404,9 +400,9 @@ fn app_id_is_programs(id: &str, target: &ScanTarget) -> bool {
     }
     let words: Vec<String> = id.split('.').map(str::to_lowercase).collect();
     let is_vendor = |w: &String| target.publisher_tokens.contains(w);
-    let product = words.iter().position(|w| {
-        !is_vendor(w) && matches!(score_product(w, target), Some((Confidence::High, _)))
-    });
+    let product = words
+        .iter()
+        .position(|w| !is_vendor(w) && is_product_name(w, target));
     product.is_some_and(|i| {
         words
             .iter()

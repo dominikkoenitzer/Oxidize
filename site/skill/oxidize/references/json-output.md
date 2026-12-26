@@ -103,6 +103,8 @@ Enum values, exactly as printed:
   "failed": 0,
   "backup": "2026-01-01 120000 Example Player",
   "permanent": false,
+  "emptied_folders": [],
+  "emptied_keys": [],
   "items": [
     { "path": "...", "status": "removed", "error": null }
   ]
@@ -112,7 +114,8 @@ Enum values, exactly as printed:
 - `status` is `"removed"`, `"removed_after_restart"` for a service Windows only marked for deletion, `"gone"`, `"failed"`, or `"would_remove"` in a dry run; `error` is set when it failed. `removed` counts both kinds of removal.
 - `backup` is the backup name for `oxidize restore`, or null without `--backup`.
 - `permanent` is true when no backup was kept, so nothing can be restored.
-- In a dry run, `items` lists every item that would go, `attempted` and `already_gone` both hold their number, `removed` and `failed` are 0 and `backup` is null.
+- `emptied_folders` and `emptied_keys` name a vendor folder or registry key that held nothing but the removed items and was removed with them; they are not in `items` or `removed`. A dry run names the same ones the real run would remove.
+- In a dry run, `items` lists every item that would go, `attempted` holds their number, `removed`, `already_gone` and `failed` are 0 and `backup` is null.
 - Declined, which is every run with `--json` and without `-y`: all counts 0, `backup` null, `items` empty, exit code 5.
 - `null` when nothing reached the confidence level.
 

@@ -102,13 +102,41 @@ fn stays_inside(root: &Path, action: &Undo) -> Result<()> {
                     to.display()
                 );
             }
-            if crate::scanner::is_protected_path(to) {
+            if crate::scanner::is_protected_path(to) || admin_share(to) {
                 anyhow::bail!("refused: {} is a protected folder", to.display());
             }
         }
         Undo::PathAdd { .. } | Undo::ValueWrite { .. } | Undo::RawValueWrite { .. } => {}
     }
     Ok(())
+}
+
+/// `\\host\x$\...` with `host` this machine: an administrative share, which
+/// reaches a local folder by a name the protected-folder check does not know.
+fn admin_share(p: &Path) -> bool {
+    let s = norm(p);
+    // `\\?\UNC\` and `\\.\UNC\` reach the same share as `\\`.
+    let s = [r"\\?\unc\", r"\\.\unc\"]
+        .iter()
+        .find_map(|prefix| s.strip_prefix(prefix))
+        .map(|rest| format!(r"\\{rest}"))
+        .unwrap_or(s);
+    let mut parts = s.strip_prefix(r"\\").unwrap_or("").split('\\');
+    let (host, share) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let (host, share) = (
+        host.trim_end_matches(['.', ' ']),
+        share.trim_end_matches(['.', ' ']),
+    );
+    let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let label = host.split('.').next().unwrap_or("");
+    let local = host == "localhost"
+        || host.starts_with("127.")
+        || (!computer.is_empty() && label.eq_ignore_ascii_case(&computer));
+    // A drive's share is refused on any host: this machine has more names than these.
+    let drive = share
+        .strip_suffix('$')
+        .is_some_and(|d| d == "admin" || (d.len() == 1 && d.as_bytes()[0].is_ascii_alphabetic()));
+    (local && share.ends_with('$')) || drive
 }
 
 fn norm(p: &Path) -> String {
@@ -646,6 +674,54 @@ mod tests {
         let imported = !registry::key_absent(Hive::CurrentUser, &target);
         let _ = registry::delete_key_tree(Hive::CurrentUser, &target);
         assert!(!imported, "the planted key was written");
+    }
+
+    #[test]
+    fn an_admin_share_is_known_by_every_name_that_reaches_it() {
+        for p in [
+            r"\\.\UNC\localhost\c$\Windows\x.dll",
+            r"\\?\UNC\localhost\c$\Windows\x.dll",
+            r"\\localhost.\c$\Windows\x.dll",
+            r"\\pc.corp.example.invalid\c$\Windows\x.dll",
+            r"\\192.0.2.7\admin$\x.dll",
+        ] {
+            assert!(admin_share(Path::new(p)), "{p}");
+        }
+        assert!(!admin_share(Path::new(r"\\fileserver.invalid\apps\x.dll")));
+        assert!(!admin_share(Path::new(r"\\fileserver.invalid\apps$\x.dll")));
+    }
+
+    #[test]
+    fn a_copy_is_never_put_back_through_an_admin_share() {
+        let session = BackupSession::new("Oxidize Admin Share Test").unwrap();
+        let _cleanup = cleanup(&session, &[]);
+        let windir = std::env::var("windir").unwrap();
+        let to = std::path::PathBuf::from(format!(
+            r"\\localhost\{}$\{}\oxidize_planted.txt",
+            &windir[..1],
+            windir[3..].trim_matches('\\')
+        ));
+        let from = session
+            .root()
+            .join("files")
+            .join("UNC")
+            .join(to.to_string_lossy().trim_start_matches('\\'));
+        fs::create_dir_all(from.parent().unwrap()).unwrap();
+        fs::write(&from, "planted").unwrap();
+        add_entry(
+            &session,
+            Undo::MoveBack {
+                from: from.clone(),
+                to: to.clone(),
+                partial: false,
+            },
+        );
+        let err = planted_result(&session);
+        assert!(
+            err.starts_with("refused:") && err.contains("protected"),
+            "{err}"
+        );
+        assert!(from.exists());
     }
 
     #[test]
