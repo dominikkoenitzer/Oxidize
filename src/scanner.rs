@@ -479,6 +479,7 @@ fn build_target_from(
         if let Some(folder) = loc.file_name().and_then(|s| s.to_str()) {
             for t in folder_tokens(loc, folder) {
                 if !target.name_tokens.contains(&t) && !target.publisher_tokens.contains(&t) {
+                    target.folder_words.push(t.clone());
                     target.name_tokens.push(t);
                 }
             }
@@ -1665,6 +1666,7 @@ pub fn name_target(name: &str, publisher: Option<&str>) -> ScanTarget {
         install_location: None,
         exe_names: Vec::new(),
         name_tokens,
+        folder_words: Vec::new(),
         publisher_tokens,
         registry: None,
         package_family: None,
@@ -1823,7 +1825,8 @@ fn is_exact_product(name: &str, target: &ScanTarget) -> bool {
         return true;
     }
     let product_joined: String = target.name_tokens.concat();
-    (target.name_tokens.len() >= 2 || (target.lone_words_match && name_is_one_word(target)))
+    let own = target.name_tokens.iter().any(|w| is_own_word(w, target));
+    own && (target.name_tokens.len() >= 2 || (target.lone_words_match && name_is_one_word(target)))
         && product_joined.len() >= 4
         && norm == product_joined
 }
@@ -1875,6 +1878,11 @@ fn is_version_or_arch(word: &str) -> bool {
     rules::is_version(word) || rules::is_arch(word)
 }
 
+/// Is `word` one of the program's name, not one that only the name of its install folder has?
+fn is_own_word(word: &String, target: &ScanTarget) -> bool {
+    target.name_tokens.contains(word) && !target.folder_words.contains(word)
+}
+
 /// How `name` matches the product's name: `true` where it is or carries the
 /// whole name, `false` where it shares one word of it, with why.
 fn name_hit(name: &str, target: &ScanTarget) -> Option<(bool, String)> {
@@ -1888,6 +1896,10 @@ fn name_hit(name: &str, target: &ScanTarget) -> Option<(bool, String)> {
 
     let candidate = significant_tokens(name);
     if candidate.is_empty() || target.name_tokens.is_empty() {
+        return None;
+    }
+    // A word of the install folder alone says nothing: a program in `D:\Games` does not own every folder with games in its name.
+    if !candidate.iter().any(|w| is_own_word(w, target)) {
         return None;
     }
 
@@ -1937,7 +1949,7 @@ fn name_hit(name: &str, target: &ScanTarget) -> Option<(bool, String)> {
     if let Some(hit) = target
         .name_tokens
         .iter()
-        .find(|t| t.len() >= 4 && candidate.contains(*t))
+        .find(|t| t.len() >= 4 && candidate.contains(*t) && !target.folder_words.contains(t))
     {
         return Some((false, format!("matches \"{hit}\"")));
     }
@@ -6854,6 +6866,8 @@ mod tests {
             &to_glide,
             &with_real_folders(vec![quill], std::slice::from_ref(&to_glide))
         ));
+        let by_link = located_as("Quill", "Somebody", &base.join("Q").to_string_lossy());
+        assert!(holds(&own, &installed(vec![by_link]).others_folders(None)));
         let elsewhere = base.join("Else");
         fs::create_dir_all(&elsewhere).unwrap();
         assert!(!holds(
@@ -6923,6 +6937,32 @@ mod tests {
         let (sub, _) = hkcu.create_subkey(format!(r"{root}\Plugins")).unwrap();
         sub.set_value("Host", &path(&other)).unwrap();
         assert!(!proof(&t));
+    }
+
+    #[test]
+    fn a_word_of_the_install_folder_finds_nothing_by_itself() {
+        let t = built(&located_as("Foo Editor", "Foo Works", r"D:\Games"));
+        assert_eq!(t.folder_words, ["games"]);
+        assert!(score_product("Halvern Games", &t).is_none());
+        assert!(score_product("Games", &t).is_none());
+        assert!(!is_exact_product("Games", &t));
+        assert!(score_product("Foo Editor", &t).is_some());
+        // Its name has no word that counts, so nothing is found by a name at all.
+        let t = built(&located_as("Setup", "Foo Works", r"D:\Games"));
+        assert!(score_product("Games", &t).is_none() && !is_exact_product("Games", &t));
+        // A word of the name as well as of the folder is the name's.
+        let t = built(&located_as("Quillmark", "Foo Works", r"D:\Quillmark"));
+        assert!(t.folder_words.is_empty() && score_product("Quillmark", &t).is_some());
+    }
+
+    #[test]
+    fn a_special_folder_name_still_finds_what_leads_into_it() {
+        let t = built(&located_as("Foo Editor", "Foo Works", r"D:\Apps\Xylo"));
+        assert_eq!(t.folder_words, ["xylo"]);
+        assert!(path_goes_with_program(
+            Path::new(r"D:\Apps\Xylo\foo.exe"),
+            &t
+        ));
     }
 
     #[test]

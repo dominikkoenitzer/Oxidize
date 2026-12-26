@@ -546,6 +546,8 @@ pub struct ScanTarget {
     pub exe_names: Vec<String>,
     /// Significant lower-cased tokens of the display name.
     pub name_tokens: Vec<String>,
+    /// Those of them that only the install folder's name has. They tell a longer name from another, and find nothing by themselves.
+    pub folder_words: Vec<String>,
     /// Significant lower-cased tokens of the publisher.
     pub publisher_tokens: Vec<String>,
     /// The Uninstall subkey and its source. `None` for name-only targets.
