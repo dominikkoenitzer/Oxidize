@@ -115,6 +115,7 @@ impl Tools for FakeTools {
 struct Pc {
     root: crate::backup::TestDir,
     places: Places,
+    _installed: scanner::again::NothingInstalled,
 }
 
 impl Pc {
@@ -153,7 +154,11 @@ impl Pc {
             build_roots: vec![root.to_path_buf()],
             machine_only: false,
         };
-        Pc { root, places }
+        Pc {
+            root,
+            places,
+            _installed: scanner::again::NothingInstalled::new(),
+        }
     }
 
     fn temp(&self) -> &Path {
@@ -813,7 +818,7 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     let other = pc.orphan("PortableThing", 50);
     let kept_folder = pc.orphan("Kept Folder", 10);
     let removed = vec![("Quillmark Studio".to_string(), None)];
-    let snap = scanner::Snapshot::with_programs(Vec::new());
+    let snap = scanner::Snapshot::with_programs(Vec::new()).with_store_apps(Vec::new());
     let scored = score_orphans(
         &[
             exact.clone(),
@@ -1288,7 +1293,7 @@ fn two_removed_programs(
         ("Quillmark Studio".to_string(), None),
         ("Inkwell Studio".to_string(), None),
     ];
-    let snap = scanner::Snapshot::with_programs(Vec::new());
+    let snap = scanner::Snapshot::with_programs(Vec::new()).with_store_apps(Vec::new());
     let mut scored = score_orphans(&[quill.clone(), ink.clone()], &removed, &snap);
     // By name alone a removed program's folder is Medium.
     assert!(scored.iter().all(|o| o.confidence == Confidence::Medium));
@@ -1445,7 +1450,7 @@ fn a_plain_analysis_does_not_look_for_build_output_or_prove_folders_dead() {
     cache(&checkout.join(r"app\target"), 30, 60);
     let quill = pc.orphan("Quillmark Studio", 120);
     let removed = vec![("Quillmark Studio".to_string(), None)];
-    let snap = scanner::Snapshot::with_programs(Vec::new());
+    let snap = scanner::Snapshot::with_programs(Vec::new()).with_store_apps(Vec::new());
     let scored = score_orphans(std::slice::from_ref(&quill), &removed, &snap);
     let source = move || scored.clone();
     let tools = tools_uncommitted(Some(false));

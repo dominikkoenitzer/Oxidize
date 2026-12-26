@@ -19,6 +19,10 @@ pub struct Installed {
 impl Installed {
     /// What is installed now. An error when the programs cannot be read: then nobody can say whose an item is.
     pub fn now() -> Result<Installed> {
+        #[cfg(test)]
+        if let Some(installed) = TEST_NOW.with(|t| t.borrow().clone()) {
+            return Ok(installed);
+        }
         let mut programs = registry::read_installed_programs()
             .context("the installed programs could not be read, so nothing was removed")?;
         programs.extend(read_other_accounts().programs);
@@ -26,6 +30,34 @@ impl Installed {
             programs,
             apps: read_store_apps(),
         })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NOW: RefCell<Option<Installed>> = const { RefCell::new(None) };
+}
+
+/// While it lives, this test thread's PC has nothing installed, whatever the real one has.
+#[cfg(test)]
+pub(crate) struct NothingInstalled(());
+
+#[cfg(test)]
+impl NothingInstalled {
+    pub(crate) fn new() -> Self {
+        let none = Installed {
+            programs: Vec::new(),
+            apps: Some(Vec::new()),
+        };
+        TEST_NOW.with(|t| *t.borrow_mut() = Some(none));
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for NothingInstalled {
+    fn drop(&mut self) {
+        TEST_NOW.with(|t| *t.borrow_mut() = None);
     }
 }
 

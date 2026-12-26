@@ -51,7 +51,7 @@ pub fn restore_replacing(
         .enumerate()
         .map(|(i, entry)| {
             stays_inside(&info.path, &entry.undo)?;
-            check(&entry.undo, came_home(i))?;
+            check(&entry.undo, came_home(i), dry_run)?;
             Ok(now::compare(&entry.undo))
         })
         .collect();
@@ -243,8 +243,9 @@ fn origin_of(root: &Path, from: &Path) -> Option<std::path::PathBuf> {
 
 /// What a dry run can say without writing anything: the pieces the undo needs
 /// are still there. A dry run that reports "would restore" for an entry whose
-/// quarantined copy is gone is worse than no dry run at all.
-fn check(action: &Undo, came_home: bool) -> Result<()> {
+/// quarantined copy is gone is worse than no dry run at all. The real run asks
+/// the same first, but goes on where a part can go back.
+fn check(action: &Undo, came_home: bool, dry_run: bool) -> Result<()> {
     match action {
         Undo::RegImport { file, .. } | Undo::TaskImport { file, .. } => {
             if file.exists() {
@@ -257,8 +258,8 @@ fn check(action: &Undo, came_home: bool) -> Result<()> {
         // its place stays where it is, and one already home is fine.
         Undo::MoveBack { from, to, partial } => match (from.exists(), to.exists()) {
             (true, true) if *partial && missing_part(from, to) => match made_anew(from, to)? {
-                0 => Ok(()),
-                _ => anyhow::bail!(MADE_ANEW),
+                n if n > 0 && dry_run => anyhow::bail!(MADE_ANEW),
+                _ => Ok(()),
             },
             (true, true) => anyhow::bail!("already exists: {}", to.display()),
             (false, false) => {
@@ -1128,7 +1129,16 @@ mod tests {
         fs::write(home.join("locked.log"), "same").unwrap();
         fs::write(copy.join("sub").join("notes.db"), "old").unwrap();
         fs::write(home.join("sub").join("notes.db"), "new").unwrap();
-        let said = move_back(&copy, &home, true, false).unwrap_err();
+        // The dry run says so; the real run is not stopped by it before it put anything back.
+        let entry = Undo::MoveBack {
+            from: copy.clone(),
+            to: home.clone(),
+            partial: true,
+        };
+        let said = check(&entry, false, true).unwrap_err();
+        assert_eq!(said.to_string(), MADE_ANEW);
+        check(&entry, false, false).unwrap();
+        let said = undo(&entry, false).unwrap_err();
         assert_eq!(said.to_string(), MADE_ANEW);
         assert!(home.join("drafts.db").exists());
         let read = |dir: &Path| fs::read_to_string(dir.join("sub").join("notes.db")).unwrap();
@@ -1179,7 +1189,8 @@ mod tests {
                 to: to.clone(),
                 partial: false
             },
-            false
+            false,
+            true
         )
         .is_err());
 

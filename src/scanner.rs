@@ -3300,7 +3300,20 @@ fn by_name_alone(
     conf: Confidence,
     reason: String,
 ) -> (Confidence, String) {
-    let look = look_into(dir, target, None, &[], LOOK_ENTRIES);
+    let mut look = look_into(dir, target, None, &[], LOOK_ENTRIES);
+    // A shortcut to the program itself is nobody's work.
+    let own = owned_folders(target);
+    let mut links = 0;
+    look.persons.retain(|f| {
+        if !f.to_lowercase().ends_with(".lnk") {
+            return true;
+        }
+        links += 1;
+        links > PROOF_LINKS
+            || !lnk::target_of(&dir.join(f))
+                .filter(|to| to.is_absolute())
+                .is_some_and(|to| own.iter().any(|o| system::path_under(&to, o)))
+    });
     let why = if look.stays_open.is_some() {
         "only its name is the program's, and not all of it could be looked through".to_string()
     } else if look.persons.is_empty() {
@@ -7231,11 +7244,19 @@ mod tests {
     }
 
     #[test]
-    fn a_special_folder_name_still_finds_what_leads_into_it() {
+    fn only_a_folder_with_the_programs_name_speaks_for_what_leads_into_it() {
+        // A folder of another name may hold more than this program.
         let t = built(&located_as("Foo Editor", "Foo Works", r"D:\Apps\Xylo"));
         assert_eq!(t.folder_words, ["xylo"]);
+        assert!(own_install_folder(&t).is_none());
+        assert!(!is_product_name("Xylo", &t));
+        let t = built(&located_as(
+            "Foo Editor",
+            "Foo Works",
+            r"D:\Apps\Foo Editor",
+        ));
         assert!(path_goes_with_program(
-            Path::new(r"D:\Apps\Xylo\foo.exe"),
+            Path::new(r"D:\Apps\Foo Editor\start.exe"),
             &t
         ));
     }
@@ -9017,8 +9038,11 @@ mod tests {
             let whole = out
                 .iter()
                 .find(|l| l.subpath.as_deref() == Some(vendor.as_str()))
-                .expect("the vendor's key is listed");
-            assert_eq!(whole.confidence, Confidence::Medium, "{name}: {out:?}");
+                .map(|l| l.confidence);
+            // An entry a person sees that has the program's name too: then the key is not offered whole at all.
+            let level = (!t.name_in_use).then_some(Confidence::Medium);
+            assert_eq!(whole, level, "{name}: {out:?}");
+            assert_eq!(t.name_in_use, name == "Lumen Codecs" && !hidden);
         }
     }
 

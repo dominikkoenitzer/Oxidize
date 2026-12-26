@@ -1379,8 +1379,10 @@ mod tests {
         };
         let mut out = Vec::new();
         super::super::scan_children(&root.join("a"), &t, others, place, &[], &mut out);
+        // A shortcut that leads elsewhere may be one the user put there.
+        super::super::scan_children(&root.join("c"), &t, others, place, &[], &mut out);
         let levels: Vec<Confidence> = out.iter().map(|l| l.confidence).collect();
-        assert_eq!(levels, [Confidence::Medium]);
+        assert_eq!(levels, [Confidence::Medium, Confidence::Low]);
     }
 
     #[test]

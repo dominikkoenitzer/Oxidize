@@ -1500,7 +1500,7 @@ fn token_user_sid(process: windows::Win32::Foundation::HANDLE) -> Option<String>
 mod tests {
     use super::*;
 
-    /// Make `link` a junction to `to` by writing its reparse data: `mklink` refuses a drive that is not there.
+    /// Make `link` a junction to `to` by writing its reparse data: `mklink` refuses one that leads to a drive that is not there, also through another link.
     #[cfg(windows)]
     fn junction_unchecked(link: &Path, to: &Path) {
         use std::os::windows::ffi::OsStrExt;
@@ -1571,15 +1571,6 @@ mod tests {
     fn a_path_through_a_junction_into_a_drive_that_is_not_there_is_not_missing() {
         let root = crate::backup::TestDir::new("oxidize_missing_link_test");
         fs::create_dir_all(&*root).unwrap();
-        let junction = |link: &Path, to: &Path| {
-            let made = Command::new("cmd")
-                .args(["/c", "mklink", "/J"])
-                .arg(link)
-                .arg(to)
-                .output()
-                .unwrap();
-            assert!(made.status.success(), "{made:?}");
-        };
         // A drive letter that is not in use.
         let free = ('D'..='Z')
             .rev()
@@ -1594,20 +1585,20 @@ mod tests {
         let gone = root.join("Gone");
         fs::create_dir_all(&gone).unwrap();
         let deleted = root.join("Deleted");
-        junction(&deleted, &gone);
+        junction_unchecked(&deleted, &gone);
         fs::remove_dir(&gone).unwrap();
         assert!(is_missing(&deleted.join("lumen.exe")));
         // A link to a link is followed to its end.
         let chain = root.join("Chain");
-        junction(&chain, &unplugged);
+        junction_unchecked(&chain, &unplugged);
         assert!(!is_missing(&chain.join("lumen.exe")));
         let chain_gone = root.join("ChainGone");
-        junction(&chain_gone, &deleted);
+        junction_unchecked(&chain_gone, &deleted);
         assert!(is_missing(&chain_gone.join("lumen.exe")));
         // Two links that lead to each other: cannot tell.
         let (a, b) = (root.join("LoopA"), root.join("LoopB"));
-        junction(&a, &b);
-        junction(&b, &a);
+        junction_unchecked(&a, &b);
+        junction_unchecked(&b, &a);
         assert!(!is_missing(&a.join("lumen.exe")));
         // A plain missing path.
         assert!(is_missing(&root.join(r"Plain\lumen.exe")));
