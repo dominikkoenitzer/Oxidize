@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A folder `%APPDATA%\<name>` whose publisher differs now waits for the user.
+
 ## 0.2.23, 2026-12-09
 
 - A process with no window that runs from the program's own install folder

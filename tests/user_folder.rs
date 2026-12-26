@@ -90,7 +90,9 @@ fn settings_in_the_user_folder_are_found_removed_and_restored() {
     assert_eq!(found(&report), [folder.clone(), file.clone()]);
 
     // Named settings alone are Medium, so the removal is widened to take them.
-    let args = ["scan", NAME, "--remove", "--level", "medium", "-y", "--backup"];
+    let args = [
+        "scan", NAME, "--remove", "--level", "medium", "-y", "--backup",
+    ];
     let (code, out) = run(&home, &args);
     assert_eq!(code, 0, "{out}");
     assert_eq!(out["removal"]["failed"], 0);

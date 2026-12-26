@@ -341,13 +341,19 @@ impl AppIdPlaces {
 /// The records Windows keeps under the app id of a program that is gone.
 fn app_id_records(hive: Hive, places: &AppIdPlaces, target: &ScanTarget) -> Vec<Leftover> {
     let mut out = Vec::new();
+    // The vendor word is the proof here, and a guessed one proves nothing.
+    let sure = if target.publisher_guessed {
+        Confidence::Medium
+    } else {
+        Confidence::High
+    };
     for (base, reason) in &places.keys {
         for id in registry::enum_subkeys(hive, base) {
             if app_id_is_programs(&id, target) {
                 out.push(Leftover::reg_key(
                     hive,
                     format!(r"{base}\{id}"),
-                    Confidence::High,
+                    sure,
                     *reason,
                 ));
             }
@@ -361,7 +367,7 @@ fn app_id_records(hive: Hive, places: &AppIdPlaces, target: &ScanTarget) -> Vec<
             out.push(Leftover::reg_key(
                 hive,
                 format!(r"{}\{sub}", places.tiles),
-                Confidence::High,
+                sure,
                 "Start menu records of the program",
             ));
         }
@@ -373,7 +379,7 @@ fn app_id_records(hive: Hive, places: &AppIdPlaces, target: &ScanTarget) -> Vec<
                     hive,
                     base.clone(),
                     name,
-                    Confidence::High,
+                    sure,
                     "taskbar usage record of the program",
                 ));
             }
@@ -964,6 +970,33 @@ mod tests {
             .collect();
         paths.sort();
         paths
+    }
+
+    #[test]
+    fn an_app_id_read_with_a_guessed_vendor_waits_for_the_user() {
+        let root = format!(r"Software\OxidizeGuessedAppId{}", std::process::id());
+        let places = AppIdPlaces {
+            keys: vec![(format!(r"{root}\keys"), "records of the program")],
+            tiles: format!(r"{root}\tiles"),
+            usage: Vec::new(),
+        };
+        let (key, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .create_subkey(format!(r"{root}\keys\Backup.Wizard"))
+            .unwrap();
+        drop(key);
+        let snap = super::super::Snapshot::with_programs(Vec::new());
+        let guessed = super::super::name_only_target_with("Backup Wizard", None, &snap);
+        let given = super::super::name_only_target_with("Backup Wizard", Some("Backup"), &snap);
+        let found = |t: &ScanTarget| -> Vec<Confidence> {
+            app_id_records(Hive::CurrentUser, &places, t)
+                .iter()
+                .map(|l| l.confidence)
+                .collect()
+        };
+        let (guessed, given) = (found(&guessed), found(&given));
+        let _ = registry::delete_key_tree(Hive::CurrentUser, &root);
+        assert_eq!(guessed, [Confidence::Medium]);
+        assert_eq!(given, [Confidence::High]);
     }
 
     #[test]

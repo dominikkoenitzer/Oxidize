@@ -840,6 +840,17 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
         a.chosen_bytes(&a.choice(&[Category::Orphans], Confidence::High)),
         0
     );
+    // The two named for it wait at Medium, and the clean says so.
+    let orphans = [Category::Orphans];
+    assert_eq!(
+        a.orphans_waiting(&orphans, &a.choice(&orphans, Confidence::High)),
+        2
+    );
+    assert_eq!(
+        a.orphans_waiting(&orphans, &a.choice(&orphans, Confidence::Medium)),
+        0
+    );
+    assert_eq!(a.orphans_waiting(&[], &choice), 0);
 
     // Widened to Medium, the two folders named for it go.
     let done = clean_with(

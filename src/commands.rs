@@ -2484,12 +2484,12 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
         analysis.delete_dead(&mut choice);
     }
     let run = g.yes && !g.dry_run;
+    let waiting = analysis.orphans_waiting(&named, &choice);
 
     if g.json && !run {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&clean_plan_json(&analysis, &choice, g.backup))?
-        );
+        let mut plan = clean_plan_json(&analysis, &choice, g.backup);
+        plan["orphans_waiting"] = json!(waiting);
+        println!("{}", serde_json::to_string_pretty(&plan)?);
         return Ok(());
     }
     if !g.json {
@@ -2498,6 +2498,9 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
     if !run {
         if !g.json {
             print_clean_hints(&analysis, &choice, g.dry_run, g.backup);
+            if g.dry_run {
+                print_waiting_line(waiting, args.levels.level.is_some());
+            }
         }
         return Ok(());
     }
@@ -2510,11 +2513,13 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
                     "cleaned": [],
                     "freed": 0,
                     "summary": clean::Summary::default(),
+                    "orphans_waiting": waiting,
                 }))?
             );
         } else {
             println!();
             println!("Nothing chosen can be cleaned.");
+            print_waiting_line(waiting, args.levels.level.is_some());
         }
         return Ok(());
     }
@@ -2531,10 +2536,12 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
                 "cleaned": done,
                 "freed": freed,
                 "summary": clean::cleaned_summary(&done),
+                "orphans_waiting": waiting,
             }))?
         );
     } else {
         print_cleaned(&done, freed);
+        print_waiting_line(waiting, args.levels.level.is_some());
     }
     let failed = done.iter().filter(|c| c.failed()).count();
     if failed > 0 {
@@ -2791,6 +2798,31 @@ fn orphans_backup_line(choice: &Choice, backup: bool) -> Option<&'static str> {
         .then_some(
             "The folders of removed programs are deleted permanently, with no backup. Add --backup to keep one.",
         )
+}
+
+/// The line that ends a clean of the folders of removed programs while some
+/// wait at Medium, or none when nothing waits.
+/// With `--level` given, `--medium` would clash with it, so the line names
+/// `--level medium` there.
+fn waiting_line(waiting: usize, level_given: bool) -> Option<String> {
+    (waiting > 0).then(|| {
+        format!(
+            "{} of removed programs {} at medium confidence. Take them: {}",
+            plural(waiting, "folder", "folders"),
+            if waiting == 1 { "waits" } else { "wait" },
+            if level_given {
+                "use --level medium instead of --level high"
+            } else {
+                "add --medium"
+            }
+        )
+    })
+}
+
+fn print_waiting_line(waiting: usize, level_given: bool) {
+    if let Some(line) = waiting_line(waiting, level_given) {
+        println!("{}", term::dim(&line));
+    }
 }
 
 /// The hint for the folders proven dead, which skip the backup a clean makes.
@@ -3479,6 +3511,21 @@ mod tests {
         for name in ["Setup", "2024", "Media Player"] {
             assert!(refuse_wordless(name, &named(name, None)).is_ok());
         }
+    }
+
+    #[test]
+    fn a_clean_of_removed_programs_folders_ends_with_what_waits() {
+        assert_eq!(waiting_line(0, false), None);
+        assert_eq!(waiting_line(0, true), None);
+        let level = waiting_line(3, true).unwrap();
+        assert!(level.contains("--level medium") && !level.contains("--medium"));
+        let one = waiting_line(1, false).unwrap();
+        assert!(one.starts_with("1 folder ") && one.contains("waits") && one.ends_with("--medium"));
+        let two = waiting_line(2, false).unwrap();
+        assert!(
+            two.starts_with("2 folders ") && two.contains(" wait ") && two.ends_with("--medium")
+        );
+        assert!(!two.contains('\n'));
     }
 
     #[test]

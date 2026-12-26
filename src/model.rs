@@ -539,6 +539,12 @@ pub struct ScanTarget {
     /// program's words, sorted: the stable build's when this is its Beta. A
     /// folder or key named exactly so is theirs.
     pub shorter_namesakes: Vec<Vec<String>>,
+    /// Another installed program carries the product's name, another version
+    /// of it among them, so the name alone says less whose a key or folder is.
+    pub name_in_use: bool,
+    /// The publisher was guessed from the first word of a typed name, so a
+    /// folder or key named after it proves nothing.
+    pub publisher_guessed: bool,
 }
 
 #[cfg(test)]

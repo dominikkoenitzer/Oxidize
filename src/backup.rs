@@ -335,15 +335,23 @@ impl BackupSession {
             sanitize(task.name.trim_start_matches('\\')),
             hasher.finish()
         ));
+        // An export already there belongs to an entry recorded before and stays.
+        let fresh = !out.exists();
         system::export_task(task, &out)?;
+        // Without its entry the export is a file nothing restores, so it goes too.
         self.record_or_forget(
             LeftoverKind::ScheduledTask,
             display,
             Undo::TaskImport {
                 name: task.name.clone(),
-                file: out,
+                file: out.clone(),
             },
         )
+        .inspect_err(|_| {
+            if fresh {
+                let _ = fs::remove_file(&out);
+            }
+        })
     }
 
     /// Move a file or folder into quarantine, keeping its path layout.
@@ -1299,6 +1307,44 @@ mod tests {
         session.quarantine(LeftoverKind::File, &b).unwrap();
         let entries = read_manifest(session.root()).unwrap().entries;
         assert_eq!(entries.len(), 1, "{entries:?}");
+    }
+
+    #[test]
+    fn a_task_whose_manifest_write_failed_leaves_no_export_behind() {
+        let root = test_path("oxidize_failed_task_record_test");
+        let _ = fs::remove_dir_all(&root);
+        let mut cleanup = TestCleanup(vec![root.clone()]);
+        fs::create_dir_all(&root).unwrap();
+        let xml = root.join("Updater");
+        fs::write(&xml, "<Task/>").unwrap();
+        let task = system::TaskInfo {
+            name: r"\OxidizeTest\Updater".to_string(),
+            file: xml,
+            command: None,
+            exe: None,
+        };
+        let mut session = BackupSession::new("Oxidize Failed Task Record Test").unwrap();
+        cleanup.0.push(session.root().to_path_buf());
+        let exports = |session: &BackupSession| -> Vec<PathBuf> {
+            fs::read_dir(session.root().join("tasks"))
+                .map(|d| d.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default()
+        };
+        let block = session.root().join("manifest.json.new");
+        fs::create_dir_all(&block).unwrap();
+        session.backup_task(&task.name, &task).unwrap_err();
+        assert!(exports(&session).is_empty(), "{:?}", exports(&session));
+        fs::remove_dir(&block).unwrap();
+        // Written, the export stays with its entry.
+        session.backup_task(&task.name, &task).unwrap();
+        assert_eq!(exports(&session).len(), 1);
+        let entries = read_manifest(session.root()).unwrap().entries;
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        // A second failed write keeps the export the first entry restores from.
+        fs::create_dir_all(&block).unwrap();
+        session.backup_task(&task.name, &task).unwrap_err();
+        fs::remove_dir(&block).unwrap();
+        assert_eq!(exports(&session).len(), 1);
     }
 
     #[test]

@@ -527,6 +527,21 @@ impl Analysis {
         }
     }
 
+    /// The orphan folders at Medium that a choice leaves, which `--medium`
+    /// would take. Counted only when the folders of removed programs were
+    /// asked for by name.
+    pub fn orphans_waiting(&self, named: &[Category], choice: &Choice) -> usize {
+        if !named.contains(&Category::Orphans) {
+            return 0;
+        }
+        self.finding(Category::Orphans).map_or(0, |f| {
+            f.folders
+                .iter()
+                .filter(|o| o.confidence == Confidence::Medium && !choice.folders.contains(&o.path))
+                .count()
+        })
+    }
+
     /// Have the chosen orphan folders that the analysis proved dead deleted
     /// outright, so their space comes back at once. With backups on, the
     /// others still go into a backup.

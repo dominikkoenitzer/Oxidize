@@ -10,6 +10,8 @@ use crate::backup::{self, BackupInfo, Undo};
 use crate::model::{environment_key, Hive};
 use crate::{registry, system};
 
+mod share;
+
 /// Result for one manifest entry.
 #[derive(Debug, Clone)]
 pub struct RestoreItem {
@@ -114,29 +116,29 @@ fn stays_inside(root: &Path, action: &Undo) -> Result<()> {
 /// `\\host\x$\...` with `host` this machine: an administrative share, which
 /// reaches a local folder by a name the protected-folder check does not know.
 fn admin_share(p: &Path) -> bool {
-    let s = norm(p);
-    // `\\?\UNC\` and `\\.\UNC\` reach the same share as `\\`.
-    let s = [r"\\?\unc\", r"\\.\unc\"]
-        .iter()
-        .find_map(|prefix| s.strip_prefix(prefix))
-        .map(|rest| format!(r"\\{rest}"))
-        .unwrap_or(s);
-    let mut parts = s.strip_prefix(r"\\").unwrap_or("").split('\\');
-    let (host, share) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    let (host, share) = (
-        host.trim_end_matches(['.', ' ']),
-        share.trim_end_matches(['.', ' ']),
-    );
     let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
-    let label = host.split('.').next().unwrap_or("");
-    let local = host == "localhost"
-        || host.starts_with("127.")
-        || (!computer.is_empty() && label.eq_ignore_ascii_case(&computer));
-    // A drive's share is refused on any host: this machine has more names than these.
-    let drive = share
-        .strip_suffix('$')
-        .is_some_and(|d| d == "admin" || (d.len() == 1 && d.as_bytes()[0].is_ascii_alphabetic()));
-    (local && share.ends_with('$')) || drive
+    let s = p.to_string_lossy();
+    // Only a path that starts with two separators can name a host.
+    let unc = s.starts_with(['\\', '/']) && s[1..].starts_with(['\\', '/', '?']);
+    let own = if unc && !computer.is_empty() {
+        own_addresses(&computer)
+    } else {
+        &[]
+    };
+    share::is_admin_share(&s, &computer, own)
+}
+
+/// The addresses this machine's own name resolves to, which Windows answers
+/// from the machine itself.
+fn own_addresses(computer: &str) -> &'static [std::net::IpAddr] {
+    use std::net::ToSocketAddrs;
+    static OWN: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        (computer, 0)
+            .to_socket_addrs()
+            .map(|addrs| addrs.map(|a| a.ip()).collect())
+            .unwrap_or_default()
+    })
 }
 
 fn norm(p: &Path) -> String {
@@ -684,6 +686,10 @@ mod tests {
             r"\\localhost.\c$\Windows\x.dll",
             r"\\pc.corp.example.invalid\c$\Windows\x.dll",
             r"\\192.0.2.7\admin$\x.dll",
+            r"\\localhost\\c$\Windows\x.dll",
+            r"\\.\UNC\\localhost\c$\Windows\x",
+            r"\\.\.\UNC\localhost\c$\Windows\x",
+            r"\??\UNC\localhost\c$\Windows\x",
         ] {
             assert!(admin_share(Path::new(p)), "{p}");
         }
