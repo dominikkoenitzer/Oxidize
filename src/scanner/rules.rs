@@ -337,23 +337,24 @@ fn is_build_note(inner: &str) -> bool {
         .split([' ', ',', ';'])
         .filter(|w| !w.is_empty())
         .partition(|w| is_arch(&w.replace('-', "")) || is_version(w) || *w == "bit");
-    // Three letters alone are as often a word, such as "dev".
+    // Without a region only a build beside it tells a language from a word such as "vr".
     others
         .iter()
-        .all(|w| is_language_tag(w) && (w.len() != 3 || !builds.is_empty()))
+        .all(|w| is_language_tag(w) && (w.contains(['-', '_']) || !builds.is_empty()))
 }
 
-/// A language as an installer writes it, by its form: "de", "kab", "en-US", "pt_BR", "ca-valencia".
+/// A language as an installer writes it, by its form: "de", or with its region "en-US", "pt_BR", "kab-DZ". Never "add-on", "dev" or "ai-tools", which name a product.
 fn is_language_tag(word: &str) -> bool {
-    let (language, region) = match word.split_once(['-', '_']) {
-        Some((language, region)) => (language, Some(region)),
-        None => (word, None),
-    };
-    (2..=3).contains(&language.len())
-        && language.chars().all(|c| c.is_ascii_lowercase())
-        && region.is_none_or(|r| {
-            (2..=8).contains(&r.len()) && r.chars().all(|c| c.is_ascii_alphanumeric())
-        })
+    let small = |s: &str| s.chars().all(|c| c.is_ascii_lowercase());
+    match word.split_once(['-', '_']) {
+        Some((language, region)) => {
+            (2..=3).contains(&language.len())
+                && small(language)
+                && region.len() == 2
+                && region.chars().all(|c| c.is_ascii_uppercase())
+        }
+        None => word.len() == 2 && small(word),
+    }
 }
 
 /// Does `name` carry an architecture and the program's name another one?

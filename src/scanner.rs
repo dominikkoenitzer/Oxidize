@@ -9729,10 +9729,9 @@ mod tests {
         for name in [
             "Halvern Postbird (x64 de)",
             "Halvern Postbird (x64 en-US)",
-            "Halvern Postbird (x86 kab)",
+            "Halvern Postbird (en-US)",
             "Halvern Postbird 1.3.2 (x64) de-DE",
             "Halvern Postbird (64-bit)",
-            "Halvern Postbird (de)",
             "Halvern Postbird pt_BR",
         ] {
             let t = named(name, Some("Halvern"));
@@ -9744,24 +9743,43 @@ mod tests {
             let mut out = Vec::new();
             scan_dir_children(&root, &t, &[], false, &fs_roots(), &mut out);
             let found = out.iter().find(|l| Path::new(&l.path) == own);
-            // Three letters count as a word of the name where the exact name is asked.
-            let want = if name.contains("kab") {
-                Confidence::Medium
-            } else {
-                Confidence::High
-            };
-            assert_eq!(found.map(|l| l.confidence), Some(want), "{name}: {out:?}");
+            assert_eq!(
+                found.map(|l| l.confidence),
+                Some(Confidence::High),
+                "{name}: {out:?}"
+            );
         }
-        // Any other word in brackets says which product it is.
-        for name in [
+        // Any other word says which product it is: what has the name without it may be another one's.
+        for (n, name) in [
+            "Halvern Postbird add-on",
+            "Halvern Postbird (x64 dev)",
+            "Halvern Postbird (add-on)",
+            "Halvern Postbird web-server",
+            "Halvern Postbird ai-tools",
+            "Halvern Postbird (vr)",
+            "Halvern Postbird (dev)",
             "Halvern Postbird (Studio)",
             "Halvern Postbird (Studio x64)",
-            "Halvern Postbird (dev)",
             "Halvern Postbird VR",
             "Halvern Postbird go",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let t = named(name, Some("Halvern"));
             assert_eq!(folder_score("Halvern Postbird", &t), None, "{name}");
+            let root = crate::backup::TestDir::new("oxidize_no_language_in_name_test");
+            fs::create_dir_all(root.join("Halvern").join("Postbird")).unwrap();
+            let mut out = Vec::new();
+            scan_dir_children(&root, &t, &[], false, &fs_roots(), &mut out);
+            let id = std::process::id();
+            let keys = TestKey(format!(r"Software\OxidizeNoLanguage{id}_{n}"));
+            set_test_value(&format!(r"{}\Halvern\Postbird", keys.0), "x", "1");
+            scan_software_root(Hive::CurrentUser, &keys.0, &t, true, &mut out);
+            assert!(!out.is_empty(), "{name}");
+            for l in &out {
+                assert_eq!(l.confidence, Confidence::Low, "{name}: {}", l.path);
+            }
         }
     }
 
