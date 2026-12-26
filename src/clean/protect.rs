@@ -221,8 +221,13 @@ fn entry_and_key(entry: &str) -> Result<(&str, String), NotAdded> {
     }
     let path = util::expand_env_vars(entry);
     // A character Windows never allows in a path would stop every removal, so such a line is not added.
-    if !Path::new(&path).is_absolute() || rule::bad_line(&path).is_some() {
+    if !Path::new(&path).is_absolute() {
         return Err(NotAdded::NotFullPath);
+    }
+    match rule::bad_line(&path) {
+        Some(rule::WHOLE_DRIVE) => return Err(NotAdded::DriveRoot),
+        Some(_) => return Err(NotAdded::NotFullPath),
+        None => {}
     }
     let key = key_of(Path::new(&path));
     if key.len() <= 3 {

@@ -1407,6 +1407,73 @@ fn token_user_sid(process: windows::Win32::Foundation::HANDLE) -> Option<String>
 mod tests {
     use super::*;
 
+    /// Make `link` a junction to `to` by writing its reparse data: `mklink` refuses a drive that is not there.
+    #[cfg(windows)]
+    fn junction_unchecked(link: &Path, to: &Path) {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT: opens the folder itself.
+        const FOLDER_ITSELF: u32 = 0x0200_0000 | 0x0020_0000;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn DeviceIoControl(
+                device: *mut std::ffi::c_void,
+                code: u32,
+                input: *const u8,
+                input_len: u32,
+                output: *mut u8,
+                output_len: u32,
+                returned: *mut u32,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        let shown: Vec<u16> = to.as_os_str().encode_wide().collect();
+        let real: Vec<u16> = r"\??\"
+            .encode_utf16()
+            .chain(shown.iter().copied())
+            .collect();
+        let (real_len, shown_len) = (real.len() as u16 * 2, shown.len() as u16 * 2);
+        let mut data = Vec::new();
+        data.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+        // The four lengths and offsets, then both paths, each with its end mark.
+        for n in [
+            8 + real_len + 2 + shown_len + 2,
+            0,
+            0,
+            real_len,
+            real_len + 2,
+            shown_len,
+        ] {
+            data.extend(n.to_le_bytes());
+        }
+        for unit in real.iter().chain(&[0]).chain(&shown).chain(&[0]) {
+            data.extend(unit.to_le_bytes());
+        }
+        fs::create_dir(link).unwrap();
+        let folder = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FOLDER_ITSELF)
+            .open(link)
+            .unwrap();
+        let mut returned = 0;
+        let made = unsafe {
+            DeviceIoControl(
+                folder.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                data.as_ptr(),
+                data.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(made != 0, "{}", io::Error::last_os_error());
+    }
+
     #[test]
     fn a_path_through_a_junction_into_a_drive_that_is_not_there_is_not_missing() {
         let root = crate::backup::TestDir::new("oxidize_missing_link_test");
@@ -1427,7 +1494,8 @@ mod tests {
             .find(|d| !d.exists())
             .expect("a free drive letter");
         let unplugged = root.join("Unplugged");
-        junction(&unplugged, &free.join("Lumen"));
+        junction_unchecked(&unplugged, &free.join("Lumen"));
+        assert_eq!(fs::read_link(&unplugged).unwrap(), free.join("Lumen"));
         assert!(!is_missing(&unplugged.join("lumen.exe")));
         // A folder deleted on a drive that is there stays missing.
         let gone = root.join("Gone");

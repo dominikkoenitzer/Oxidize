@@ -4261,16 +4261,21 @@ mod tests {
                 .with_tasks(tasks.clone())
                 .with_roots(roots)
         };
-        let t = name_target("Brightway Notes", Some("Brightway Corporation"));
+        let by_name = name_target("Brightway Notes", Some("Brightway Corporation"));
+        let mut t = by_name.clone();
+        t.install_location = Some(files.join("Brightway Notes"));
+        t.install_vouched = true;
         let want = Leftover::task(name, &exe.to_string_lossy(), Confidence::High, "").path;
 
-        // The scan finds the program's folder, so the task into it goes too.
+        // The folder is the program's own, so the task into it goes too.
         let report = scan_with(&t, false, &snap(vec![files.to_path_buf()]));
         assert!(report.items.iter().any(|l| l.path == want));
 
-        // With the folder not found, the task stays.
-        let report = scan_with(&t, false, &snap(Vec::new()));
-        assert!(report.items.iter().all(|l| l.path != want));
+        // Found by its name alone the folder waits for the user, and with none found nothing goes: the task stays.
+        for roots in [vec![files.to_path_buf()], Vec::new()] {
+            let report = scan_with(&by_name, false, &snap(roots));
+            assert!(report.items.iter().all(|l| l.path != want));
+        }
     }
 
     #[test]

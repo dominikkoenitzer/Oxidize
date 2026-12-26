@@ -877,9 +877,10 @@ mod tests {
         for silent in [false, true] {
             let planned = plan(&program(&line, None), silent).unwrap();
             assert_ne!(Path::new(&planned.argv[0]), plant.as_path());
+            // Without quotes and with nothing there, where its path ends cannot be told.
             assert_eq!(
                 missing_program(&planned),
-                Some(format!("{UNINSTALLER_MISSING}: {}", planned.argv[0]))
+                Some(format!("{UNREADABLE} {}", planned.argv.join(" ")))
             );
         }
         // The scan sees the same: no program, so neither the planted file nor a folder of it.
@@ -1037,6 +1038,13 @@ mod tests {
         }
     }
 
+    /// A stand-in uninstaller that runs `line` from a batch file in `root`, so no quoting is in the way.
+    fn script_plan(root: &Path, line: &str, folders: Vec<std::path::PathBuf>) -> UninstallPlan {
+        let script = root.join("uninstall.cmd");
+        std::fs::write(&script, format!("@echo off\r\n{line}\r\n")).unwrap();
+        cmd_plan(&script.display().to_string(), folders)
+    }
+
     /// The uninstaller as someone clicking through it runs it.
     fn run(plan: &UninstallPlan) -> Result<Ran> {
         start(plan, Stdio::null(), Stdio::null(), None, String::new)
@@ -1060,7 +1068,7 @@ mod tests {
         let marker = root.join("ran.txt");
         let line = format!("echo ran> \"{}\"", marker.display());
         for unattended in [true, false] {
-            let mut plan = cmd_plan(&line, vec![install.clone()]);
+            let mut plan = script_plan(&root, &line, vec![install.clone()]);
             plan.unattended = unattended;
             let err = run(&plan).unwrap_err();
             let stop = err
@@ -1073,11 +1081,11 @@ mod tests {
             assert!(!marker.exists(), "the uninstaller started");
         }
         // A data folder found at any confidence stops it the same way.
-        let plan = cmd_plan(&line, vec![root.join("Other"), keep.clone()]);
+        let plan = script_plan(&root, &line, vec![root.join("Other"), keep.clone()]);
         assert!(run(&plan).unwrap_err().is::<ProtectedStop>());
         assert!(!marker.exists());
         // With nothing listed in its folders it runs.
-        let plan = cmd_plan(&line, vec![root.join("Other")]);
+        let plan = script_plan(&root, &line, vec![root.join("Other")]);
         let ran = run(&plan).unwrap();
         assert!(ran.ended && ran.said == "finished", "{ran:?}");
         assert!(marker.exists());
@@ -1101,7 +1109,8 @@ mod tests {
             .unwrap();
         assert!(made.status.success(), "{made:?}");
         let marker = root.join("ran.txt");
-        let plan = cmd_plan(
+        let plan = script_plan(
+            &root,
             &format!("echo ran> \"{}\"", marker.display()),
             vec![install.clone()],
         );
@@ -1187,7 +1196,11 @@ mod tests {
         list_with(&root, &keep);
         // It deletes the list's own folder; the next look would read no list at all.
         let folder = root.join(r"list\Oxidize");
-        let plan = cmd_plan(&format!("rmdir /s /q \"{}\"", folder.display()), Vec::new());
+        let plan = script_plan(
+            &root,
+            &format!("rmdir /s /q \"{}\"", folder.display()),
+            Vec::new(),
+        );
         let err = run(&plan).unwrap_err();
         let gone = err
             .downcast_ref::<ProtectedGone>()
@@ -1203,7 +1216,11 @@ mod tests {
         std::fs::create_dir_all(&keep).unwrap();
         list_with(&root, &keep);
         // No scan ties the folder to the program, and the uninstaller deletes it.
-        let plan = cmd_plan(&format!("rmdir /s /q \"{}\"", keep.display()), Vec::new());
+        let plan = script_plan(
+            &root,
+            &format!("rmdir /s /q \"{}\"", keep.display()),
+            Vec::new(),
+        );
         let err = run(&plan).unwrap_err();
         let gone = err
             .downcast_ref::<ProtectedGone>()

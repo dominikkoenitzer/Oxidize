@@ -22,6 +22,9 @@ pub(crate) fn is_full_path(s: &str) -> bool {
     drive || share
 }
 
+/// What `bad_line` answers for `C:\`.
+pub(crate) const WHOLE_DRIVE: &str = "is a whole drive";
+
 /// Why a line of the list protects nothing, once its `%VAR%`s are expanded
 /// to `expanded`; None when it names a folder or file. A comment or a blank
 /// line is no entry and never asked about.
@@ -43,7 +46,7 @@ pub(crate) fn bad_line(expanded: &str) -> Option<&'static str> {
     }
     let bare = path.trim_end_matches(['\\', '/']);
     if bare.len() <= 2 && bare.ends_with(':') {
-        return Some("is a whole drive");
+        return Some(WHOLE_DRIVE);
     }
     None
 }

@@ -3964,8 +3964,27 @@ mod tests {
     /// How long the stand-ins' answers may take to come back.
     const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-    fn stand_in_list() -> std::path::PathBuf {
-        std::env::temp_dir().join("oxidize-gui-test-protected.txt")
+    /// A row's own list file, gone when the row's thread ends.
+    struct ListFile(std::path::PathBuf);
+
+    impl Drop for ListFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    thread_local! {
+        static LIST: ListFile = {
+            let id = format!("{:?}", std::thread::current().id());
+            let id: String = id.chars().filter(|c| c.is_ascii_digit()).collect();
+            let name = format!("oxidize-gui-test-protected-{}-{id}.txt", std::process::id());
+            ListFile(std::env::temp_dir().join(name))
+        };
+    }
+
+    /// The protected list this row reads and saves, never the user's own.
+    pub(crate) fn stand_in_list() -> std::path::PathBuf {
+        LIST.with(|list| list.0.clone())
     }
 
     #[test]
@@ -4617,6 +4636,7 @@ mod tests {
         let mut app = app();
         app.programs = vec![program.clone()];
         app.selected = Some(pick(&program));
+        app.removal_for = app.selected.clone();
         app.jobs = 1;
         let outcome = DeletionOutcome {
             attempted: 2,
@@ -4681,6 +4701,7 @@ mod tests {
         let mut app = app();
         app.programs = vec![program.clone(), other.clone()];
         app.selected = Some(pick(&program));
+        app.removal_for = app.selected.clone();
         app.jobs = 1;
         let outcome = DeletionOutcome {
             attempted: 2,
@@ -6099,8 +6120,8 @@ mod tests {
     #[test]
     fn a_missing_uninstaller_is_named_in_one_plain_sentence() {
         let plan = uninstall::UninstallPlan {
-            argv: vec!["oxidize-test-no-such-uninstaller.exe".to_string()],
-            quoted: false,
+            argv: vec![r"C:\oxidize-test-gone\no-such-uninstaller.exe".to_string()],
+            quoted: true,
             is_msi: false,
             source: "UninstallString".to_string(),
             unattended: false,

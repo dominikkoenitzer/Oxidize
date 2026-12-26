@@ -831,7 +831,8 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     let tools = FakeTools::default();
     let a = analyse_with(&pc, &protected, false, &[], &tools, &source);
     let f = a.finding(Category::Orphans).unwrap();
-    assert!(f.preselected);
+    // Nothing in it is High, so the category does not start ticked.
+    assert!(!f.preselected);
     assert_eq!(f.folders.len(), 3);
     assert_eq!(kept(&f.kept, &KeptReason::Protected).0, 1);
     let choice = a.default_choice();

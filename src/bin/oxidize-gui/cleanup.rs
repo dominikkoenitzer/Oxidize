@@ -1253,7 +1253,7 @@ pub(crate) mod tests {
             folders: Vec::new(),
             results: None,
             protected: protect::Protected::default(),
-            list_file: Ok(std::env::temp_dir().join("oxidize-gui-test-protected.txt")),
+            list_file: Ok(crate::tests::stand_in_list()),
             own_file: None,
             also_kept: Vec::new(),
             unreadable: None,
@@ -1457,7 +1457,10 @@ pub(crate) mod tests {
     #[test]
     fn a_save_error_still_shows_after_a_later_refusal() {
         let mut state = tab();
-        state.protected = protect::Protected::new([r"C:\Example Keep".to_string()]);
+        let list = protect::Protected::new([r"C:\Example Keep".to_string()]);
+        // The file is read again before a change, so the entry has to be in it.
+        protect::save_to(&list, state.list_file.as_ref().unwrap()).unwrap();
+        state.protected = list;
         // The last save of the list failed.
         state.protect_error = Some("Access is denied.".to_string());
         assert!(!state.protected.clone().add(r"C:\Example Keep"));

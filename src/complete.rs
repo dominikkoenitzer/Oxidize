@@ -1772,7 +1772,12 @@ mod tests {
         );
         assert_eq!(out.would_stop.is_some(), out.vendor.runs());
         // The real run does not take the dry run's word: it starts the uninstaller, which looks itself.
+        // On a PC of its own, since the stand-in's dry run takes the items away.
         o.dry_run = false;
+        let pc = FakePc {
+            stop: Some(stop.to_string()),
+            ..FakePc::new(per_user_footprint())
+        };
         let out = remove_completely(&pc, &p, &target(), &plan(false), &o);
         assert!(pc.calls().contains(&"uninstall".to_string()));
         assert!(out.would_stop.is_none());

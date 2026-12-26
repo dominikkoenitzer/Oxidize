@@ -4310,7 +4310,16 @@ mod tests {
         assert_eq!(v["cancelled"], false);
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["cancelled", "failed", "programs", "uninstalled"]);
+        assert_eq!(
+            keys,
+            [
+                "cancelled",
+                "failed",
+                "programs",
+                "uninstalled",
+                "untouched"
+            ]
+        );
     }
 
     fn store_apps() -> Vec<Package> {
