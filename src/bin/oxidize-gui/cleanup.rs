@@ -1418,7 +1418,10 @@ pub(crate) mod tests {
     #[test]
     fn a_folder_the_list_refuses_stays_in_the_field_with_the_reason() {
         let mut state = tab();
-        state.protected = protect::Protected::new([r"C:\Example Keep".to_string()]);
+        let list = protect::Protected::new([r"C:\Example Keep".to_string()]);
+        // The file is read again before a change, so the entry has to be in it.
+        protect::save_to(&list, state.list_file.as_ref().unwrap()).unwrap();
+        state.protected = list;
         for (typed, why) in [
             (
                 r"Example\Keep",
