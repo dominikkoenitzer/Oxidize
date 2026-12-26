@@ -105,7 +105,8 @@ fn stays_inside(root: &Path, action: &Undo) -> Result<()> {
                 );
             }
             // The name first: the protected-folder check would reach through the share to answer.
-            if admin_share(to) || crate::scanner::is_protected_path(to) {
+            // A folder that only holds a kept one may go home: an earlier removal took it.
+            if admin_share(to) || crate::scanner::is_kept_folder(to) {
                 anyhow::bail!("refused: {} is a protected folder", to.display());
             }
         }

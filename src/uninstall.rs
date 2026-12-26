@@ -605,7 +605,7 @@ pub fn wait_for_completion(
         );
     }
     // A folder the scanner calls too wide, such as Program Files itself or a profile, would hold other programs.
-    let narrow = |dir: &std::path::PathBuf| !crate::scanner::is_protected_path(dir);
+    let narrow = |dir: &std::path::PathBuf| !crate::scanner::is_kept_folder(dir);
     let install_dir = crate::scanner::recorded_install_folder(program)
         .or_else(|| {
             program

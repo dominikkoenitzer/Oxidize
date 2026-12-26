@@ -50,7 +50,7 @@ impl Claims {
         // not claim everything under it.
         let mut push_dir = |s: &str| {
             let p = PathBuf::from(util::expand_env_vars(s.trim().trim_matches('"')));
-            if !p.as_os_str().is_empty() && !scanner::is_protected_path(&p) {
+            if !p.as_os_str().is_empty() && !scanner::is_kept_folder(&p) {
                 dirs.push(p);
             }
         };
@@ -94,7 +94,7 @@ impl Claims {
         // Running processes own their folders too.
         for exe in system::running_exes() {
             if let Some(dir) = exe.parent() {
-                if !scanner::is_protected_path(dir) {
+                if !scanner::is_kept_folder(dir) {
                     dirs.push(dir.to_path_buf());
                 }
             }
@@ -159,6 +159,7 @@ fn modified_date(p: &Path) -> Option<String> {
 
 /// Folders under the usual roots that no installed program claims.
 pub fn unclaimed_folders(programs: &[Program]) -> Vec<OrphanFolder> {
+    scanner::forget_guards();
     let claims = Claims::build(programs);
     let mut out = Vec::new();
     for root in orphan_roots() {

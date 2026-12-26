@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use crate::lnk;
@@ -20,6 +20,7 @@ use crate::registry;
 use crate::system;
 use crate::util::{self, normalize, significant_tokens};
 
+pub(crate) mod guards;
 mod links;
 mod records;
 mod rules;
@@ -172,13 +173,14 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn new() -> Self {
+        forget_guards();
         Self::default()
     }
 
     /// Start from a list of programs already read, system components
     /// included.
     pub fn with_programs(programs: Vec<Program>) -> Self {
-        let snap = Self::default();
+        let snap = Self::new();
         let _ = snap.programs.set(programs);
         snap
     }
@@ -340,7 +342,7 @@ pub fn build_target_with(program: &Program, snap: &Snapshot) -> ScanTarget {
     let own = (program.registry_key.clone(), program.source);
     let other_installs: Vec<PathBuf> = other_program_install_dirs(Some(&own), snap.programs())
         .into_iter()
-        .filter(|p| !is_protected_path_in(p, roots))
+        .filter(|p| !is_kept_folder_in(p, roots))
         .collect();
     // What services and scheduled tasks run, by name, to tell a folder of the
     // program's own from a vendor folder recorded in its place.
@@ -1172,7 +1174,7 @@ pub fn name_only_target_with(name: &str, publisher: Option<&str>, snap: &Snapsho
     let mut target = name_only_target_from(name, publisher, snap);
     target.other_installs = other_program_install_dirs(None, snap.programs())
         .into_iter()
-        .filter(|p| !is_protected_path_in(p, snap.roots()))
+        .filter(|p| !is_kept_folder_in(p, snap.roots()))
         .collect();
     target
 }
@@ -2080,49 +2082,48 @@ fn real_where_there(p: &Path) -> PathBuf {
 }
 
 /// Paths that are never deletable: drive roots, the Windows folder, the scan
-/// roots themselves and the user-profile tree roots.
+/// roots themselves, the folders Windows keeps for each account, and every
+/// folder that holds one of them.
 pub fn is_protected_path(p: &Path) -> bool {
     is_protected_path_in(p, &fs_roots())
 }
 
 /// `is_protected_path` with the scan roots already read.
 fn is_protected_path_in(p: &Path, roots: &[PathBuf]) -> bool {
+    guarded(p, roots, guards::Kept::is_protected)
+}
+
+/// Is `p` itself a folder Windows or Oxidize keeps, a scan root or a whole
+/// drive? One of these recorded as an install folder says nothing of what is
+/// in it. A folder that only holds one is not among them: it stays, and what
+/// another program records there is still that program's.
+pub fn is_kept_folder(p: &Path) -> bool {
+    is_kept_folder_in(p, &fs_roots())
+}
+
+/// `is_kept_folder` with the scan roots already read.
+fn is_kept_folder_in(p: &Path, roots: &[PathBuf]) -> bool {
+    guarded(p, roots, guards::Kept::is_kept)
+}
+
+fn guarded(
+    p: &Path,
+    roots: &[PathBuf],
+    rule: impl Fn(&guards::Kept, &str, &[String]) -> bool,
+) -> bool {
     // A share root is known from how it is written, before a lookup reaches the network for it.
-    if share_root(&guard_form(p)) {
+    if guards::share_root(&guard_form(p)) {
         return true;
     }
-    protected_form(&resolve_for_guard(p), roots)
-}
-
-/// Is `s`, in the form `resolve_for_guard` gives, a share root `\\server\share`?
-fn share_root(s: &str) -> bool {
-    s.strip_prefix("\\\\")
-        .is_some_and(|r| r.split('\\').filter(|part| !part.is_empty()).count() <= 2)
-}
-
-/// `is_protected_path_in` for a path already resolved by `resolve_for_guard`.
-fn protected_form(s: &str, roots: &[PathBuf]) -> bool {
-    // A drive root, or a share root `\\server\share`.
-    if s.len() <= 3 || share_root(s) {
-        return true;
-    }
-    let guards = guard_paths();
-    let inside = |g: &str| s == g || s.starts_with(&format!("{g}\\"));
-    if guards.trees.iter().any(|g| inside(g)) {
-        return true;
-    }
-    if guards.exact.iter().any(|g| s == g) {
-        return true;
-    }
-    roots
-        .iter()
-        .any(|root| root_forms(root).iter().any(|g| s == g))
+    let read = guards_now();
+    let roots: Vec<String> = roots.iter().flat_map(|r| read.forms_of(r)).collect();
+    rule(&read.kept, &resolve_for_guard(p), &roots)
 }
 
 /// Is `p` inside Downloads or a desktop, where the folders are the user's
 /// own? A removal that empties one of them leaves it standing.
 pub fn in_user_files(p: &Path) -> bool {
-    within_any(p, system::user_file_folders())
+    within_any(p, &system::user_file_folders())
 }
 
 /// Is `p` one of `folders` or inside one, both read the way Windows reads
@@ -2131,80 +2132,139 @@ pub fn within_any(p: &Path, folders: &[PathBuf]) -> bool {
     let s = resolve_for_guard(p);
     folders
         .iter()
-        .flat_map(|f| root_forms(f))
+        .flat_map(|f| guard_forms(f))
         .any(|g| g.len() > 3 && (s == g || s.starts_with(&format!("{g}\\"))))
-}
-
-/// [`guard_forms`] of a scan root, worked out once per root: a scan asks
-/// about hundreds of folders against the same dozen roots.
-fn root_forms(root: &Path) -> Vec<String> {
-    static SEEN: OnceLock<std::sync::Mutex<HashMap<PathBuf, Vec<String>>>> = OnceLock::new();
-    let seen = SEEN.get_or_init(Default::default);
-    if let Some(forms) = seen.lock().ok().and_then(|m| m.get(root).cloned()) {
-        return forms;
-    }
-    let forms = guard_forms(root);
-    if let Ok(mut m) = seen.lock() {
-        m.insert(root.to_path_buf(), forms.clone());
-    }
-    forms
 }
 
 /// What [`is_protected_path`] compares against, in both the written and the
 /// resolved form. A guard read only as written misses a profile or AppData
 /// that a junction moved to another drive, since the path checked is
 /// resolved.
-struct Guards {
-    /// Nothing in or below these: the Windows folder and Oxidize's own.
-    trees: Vec<String>,
-    /// These folders themselves: the profile, the folders Windows keeps for
-    /// the user and the machine, and the one holding every Store app's data.
-    exact: Vec<String>,
+struct GuardsRead {
+    kept: guards::Kept,
+    /// [`guard_forms`] of the scan roots, worked out once per root: a scan
+    /// asks about hundreds of folders against the same dozen roots.
+    roots: Mutex<HashMap<PathBuf, Vec<String>>>,
 }
 
-fn guard_paths() -> &'static Guards {
-    static GUARDS: OnceLock<Guards> = OnceLock::new();
-    GUARDS.get_or_init(|| {
-        let forms = |paths: Vec<Option<PathBuf>>| -> Vec<String> {
-            let mut out: Vec<String> = Vec::new();
-            for g in paths.into_iter().flatten().flat_map(|p| guard_forms(&p)) {
-                if g.len() > 3 && !out.contains(&g) {
-                    out.push(g);
-                }
-            }
-            out
-        };
-        // Oxidize's own folder holds the backups every undo depends on and
-        // the protected list; no product's name, however close, may reach
-        // into it.
-        let trees = forms(vec![
-            Some(env_dir("windir").unwrap_or_else(system::windows_dir)),
-            Some(system::windows_dir()),
-            env_dir("LOCALAPPDATA").map(|p| p.join("Oxidize")),
-        ]);
-        let mut exact = vec![
-            env_dir("USERPROFILE"),
-            env_dir("PUBLIC"),
-            env_dir("USERPROFILE").and_then(|p| p.parent().map(Path::to_path_buf)),
-            env_dir("USERPROFILE").map(|p| p.join("Documents")),
-            env_dir("USERPROFILE").map(|p| p.join("Downloads")),
-            // Many programs share it; the empty-parent cleanup stops here.
-            env_dir("USERPROFILE").map(|p| p.join(".config")),
-            env_dir("APPDATA").and_then(|p| p.parent().map(Path::to_path_buf)),
-            env_dir("LOCALAPPDATA").and_then(|p| p.parent().map(|a| a.join("LocalLow"))),
-            env_dir("TEMP"),
-            env_dir("TMP"),
-            // Every Store app keeps its data one level below this folder;
-            // the empty-parent cleanup after a data-folder leftover must
-            // stop here.
-            env_dir("LOCALAPPDATA").map(|p| p.join("Packages")),
-        ];
-        exact.extend(system::known_folders().iter().cloned().map(Some));
-        Guards {
-            trees,
-            exact: forms(exact),
+impl GuardsRead {
+    fn forms_of(&self, root: &Path) -> Vec<String> {
+        if let Some(forms) = self.roots.lock().ok().and_then(|m| m.get(root).cloned()) {
+            return forms;
         }
+        let forms = guard_forms(root);
+        if let Ok(mut m) = self.roots.lock() {
+            m.insert(root.to_path_buf(), forms.clone());
+        }
+        forms
+    }
+}
+
+/// The guards as last read.
+static GUARDS: Mutex<Option<Arc<GuardsRead>>> = Mutex::new(None);
+
+/// Read the protected folders anew at the next question. Every scan and every
+/// removal starts with it: the window and the tool server run for days, and a
+/// folder can move meanwhile.
+pub fn forget_guards() {
+    *GUARDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn guards_now() -> Arc<GuardsRead> {
+    let mut held = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    held.get_or_insert_with(|| {
+        Arc::new(GuardsRead {
+            kept: read_guards(),
+            roots: Mutex::default(),
+        })
     })
+    .clone()
+}
+
+/// A folder that counts as one Windows keeps while a test runs.
+#[cfg(test)]
+pub(crate) struct KeptInTest(PathBuf);
+
+#[cfg(test)]
+static KEPT_IN_TESTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+impl KeptInTest {
+    pub(crate) fn add(p: &Path) -> Self {
+        KEPT_IN_TESTS.lock().unwrap().push(p.to_path_buf());
+        Self(p.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+impl Drop for KeptInTest {
+    fn drop(&mut self) {
+        if let Ok(mut kept) = KEPT_IN_TESTS.lock() {
+            kept.retain(|p| *p != self.0);
+        }
+        forget_guards();
+    }
+}
+
+fn read_guards() -> guards::Kept {
+    let forms = |paths: Vec<Option<PathBuf>>| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for g in paths.into_iter().flatten().flat_map(|p| guard_forms(&p)) {
+            if g.len() > 3 && !out.contains(&g) {
+                out.push(g);
+            }
+        }
+        out
+    };
+    let accounts = system::account_profiles();
+    // Oxidize's own folder holds the backups every undo depends on and
+    // the protected list; no product's name, however close, may reach
+    // into it.
+    let mut trees = vec![
+        Some(env_dir("windir").unwrap_or_else(system::windows_dir)),
+        Some(system::windows_dir()),
+        env_dir("LOCALAPPDATA").map(|p| p.join("Oxidize")),
+    ];
+    trees.extend(
+        accounts
+            .iter()
+            .map(|a| Some(a.profile.join(guards::OWN_FOLDER))),
+    );
+    let mut exact = vec![
+        env_dir("USERPROFILE"),
+        env_dir("PUBLIC"),
+        env_dir("USERPROFILE").and_then(|p| p.parent().map(Path::to_path_buf)),
+        env_dir("USERPROFILE").map(|p| p.join("Documents")),
+        env_dir("USERPROFILE").map(|p| p.join("Downloads")),
+        // Many programs share it; the empty-parent cleanup stops here.
+        env_dir("USERPROFILE").map(|p| p.join(".config")),
+        env_dir("APPDATA").and_then(|p| p.parent().map(Path::to_path_buf)),
+        env_dir("LOCALAPPDATA").and_then(|p| p.parent().map(|a| a.join("LocalLow"))),
+        env_dir("TEMP"),
+        env_dir("TMP"),
+        // Every Store app keeps its data one level below this folder;
+        // the empty-parent cleanup after a data-folder leftover must
+        // stop here.
+        env_dir("LOCALAPPDATA").map(|p| p.join("Packages")),
+    ];
+    exact.extend(system::known_folders().into_iter().map(Some));
+    #[cfg(test)]
+    exact.extend(KEPT_IN_TESTS.lock().unwrap().iter().cloned().map(Some));
+    let others = accounts
+        .into_iter()
+        .flat_map(|a| {
+            guards::profile_folders(&a.profile.to_string_lossy())
+                .into_iter()
+                .map(PathBuf::from)
+                .chain(a.moved)
+        })
+        .map(Some)
+        .collect();
+    guards::Kept {
+        trees: forms(trees),
+        exact: forms(exact),
+        others: forms(others),
+    }
 }
 
 /// A guard as written and as resolved, each normalised like the path it is
@@ -3783,7 +3843,7 @@ pub fn scan_with(target: &ScanTarget, installed: bool, snap: &Snapshot) -> ScanR
     // A drive or a shared root recorded as an install folder says nothing about what is in it.
     let installs: Vec<PathBuf> = others
         .iter()
-        .filter(|o| !is_protected_path_in(o, snap.roots()))
+        .filter(|o| !is_kept_folder_in(o, snap.roots()))
         .cloned()
         .collect();
     no_proof_inside_others(&mut items, target, &installs);
@@ -5200,7 +5260,7 @@ mod tests {
             assert!(is_protected_path(Path::new(root)), "{root}");
         }
         // Below a share root the guard looks the path up, so the rule is asked for the form it then reads.
-        assert!(!protected_form(
+        assert!(!read_guards().is_protected(
             &guard_form(Path::new(r"\\fileserver.invalid\apps\Foo Editor")),
             &[]
         ));
@@ -5347,12 +5407,12 @@ mod tests {
         // Windows answers for these on every machine.
         assert!(known.len() >= 20, "{known:?}");
         for folder in known {
-            assert!(is_protected_path(folder), "{}", folder.display());
+            assert!(is_protected_path(&folder), "{}", folder.display());
             // A folder inside one is not the folder itself, except in the
             // Windows folder, where nothing is.
             assert_eq!(
                 is_protected_path(&folder.join("Example Vendor Leftover")),
-                system::in_windows_dir(folder),
+                system::in_windows_dir(&folder),
                 "{}",
                 folder.display()
             );
@@ -5365,6 +5425,90 @@ mod tests {
         assert!(is_protected_path(&local.parent().unwrap().join("LocalLow")));
         assert!(is_protected_path(local.parent().unwrap()));
         assert!(is_protected_path(&std::env::temp_dir()));
+    }
+
+    #[test]
+    fn a_kept_folder_that_moves_into_the_install_folder_is_seen_by_the_next_scan() {
+        let base = crate::backup::TestDir::new("oxidize_moved_documents_test");
+        let lumen = base.join("Lumen");
+        let documents = lumen.join("Documents");
+        fs::create_dir_all(&documents).unwrap();
+        let entry = registered("Lumen", Some(&lumen.to_string_lossy()), None, None);
+        // Each round is a scan of its own in the same process.
+        let offered = || {
+            let snap = installed(vec![entry.clone()]).with_roots(Vec::new());
+            let target = build_target_with(&entry, &snap);
+            scan_filesystem(&target, &snap)
+                .iter()
+                .any(|l| Path::new(&l.path) == lumen)
+        };
+        assert!(offered());
+        let kept = KeptInTest::add(&documents);
+        assert!(!offered());
+        drop(kept);
+        assert!(offered());
+    }
+
+    #[test]
+    fn a_kept_folder_behind_a_junction_protects_what_holds_it() {
+        let base = crate::backup::TestDir::new("oxidize_holds_junction_test");
+        let junction = |link: &Path, to: &Path| {
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(to)
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+        };
+        // The kept folder is a junction in the install folder, its files lie elsewhere.
+        let (lumen, away) = (base.join("Lumen"), base.join("Away").join("Files"));
+        fs::create_dir_all(&lumen).unwrap();
+        fs::create_dir_all(&away).unwrap();
+        junction(&lumen.join("Documents"), &away);
+        let _first = KeptInTest::add(&lumen.join("Documents"));
+        // The install folder is known by a junction to where it is.
+        let (real, link) = (base.join("Foo Editor"), base.join("Foo Link"));
+        fs::create_dir_all(real.join("Pictures")).unwrap();
+        junction(&link, &real);
+        let _second = KeptInTest::add(&real.join("Pictures"));
+        forget_guards();
+        for p in [&lumen, &base.join("Away"), &real, &link] {
+            assert!(is_protected_path(p), "{}", p.display());
+            assert!(!is_kept_folder(p), "{}", p.display());
+        }
+        assert!(!is_protected_path(&base.join("Other")));
+    }
+
+    #[test]
+    fn every_accounts_profile_is_protected_and_so_are_its_folders() {
+        let accounts = system::account_profiles();
+        let own = env_dir("USERPROFILE").unwrap();
+        assert!(
+            accounts
+                .iter()
+                .any(|a| system::path_under(&own, &a.profile)),
+            "this account is not in the list"
+        );
+        for a in accounts {
+            for p in [
+                a.profile.clone(),
+                a.profile.join("Documents"),
+                a.profile.join("Desktop"),
+                a.profile.join(guards::OWN_FOLDER).join("backups"),
+            ] {
+                assert!(is_protected_path(&p), "{}", p.display());
+            }
+        }
+    }
+
+    #[test]
+    fn a_root_of_windows_on_another_drive_is_no_install_folder() {
+        for root in [r"D:\Program Files", r"D:\Program Files (x86)", r"D:\Users"] {
+            let entry = registered("Lumen", Some(root), None, None);
+            assert!(is_protected_path(Path::new(root)), "{root}");
+            assert_eq!(built(&entry).install_location, None, "{root}");
+        }
     }
 
     #[test]
@@ -5389,7 +5533,7 @@ mod tests {
     #[test]
     fn downloads_and_the_desktop_hold_the_users_own_folders() {
         for folder in system::user_file_folders() {
-            assert!(in_user_files(folder), "{}", folder.display());
+            assert!(in_user_files(&folder), "{}", folder.display());
             assert!(in_user_files(&folder.join("Installers")));
         }
         let profile = env_dir("USERPROFILE").unwrap();

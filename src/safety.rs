@@ -441,6 +441,7 @@ pub fn remove_leftovers_into(
     if items.is_empty() {
         return Ok(outcome);
     }
+    scanner::forget_guards();
 
     if ctx.dry_run {
         outcome.dry_run = true;
@@ -451,7 +452,7 @@ pub fn remove_leftovers_into(
             .map(|l| ItemOutcome {
                 path: l.path.clone(),
                 kind: l.kind,
-                status: match protected_reason(l) {
+                status: match kept_reason(l) {
                     Some(why) => ItemStatus::Failed(why),
                     None => ItemStatus::WouldRemove,
                 },
@@ -573,7 +574,7 @@ pub fn would_empty(items: &[Leftover], keep_emptied_parents: bool) -> (Vec<PathB
     let folders = if keep_emptied_parents {
         Vec::new()
     } else {
-        would_empty_folders(items, system::user_file_folders())
+        would_empty_folders(items, &system::user_file_folders())
     };
     (folders, would_empty_keys(items))
 }
@@ -649,7 +650,7 @@ fn would_empty_keys(items: &[Leftover]) -> Vec<String> {
 /// the user made. An installer that was the only file in Downloads leaves
 /// Downloads standing.
 fn may_remove_emptied(parent: &Path) -> bool {
-    may_remove_emptied_beside(parent, system::user_file_folders())
+    may_remove_emptied_beside(parent, &system::user_file_folders())
 }
 
 /// [`may_remove_emptied`] with the user's own folders given.
@@ -687,6 +688,15 @@ pub fn protected_reason(item: &Leftover) -> Option<String> {
         return None;
     }
     clean::protect::refusal(path, false)
+}
+
+/// Why no removal takes a file or folder item, whoever hands it in: Windows or Oxidize keeps it or something in it, or the protected list names it.
+fn kept_reason(item: &Leftover) -> Option<String> {
+    let is_path = matches!(item.kind, LeftoverKind::File | LeftoverKind::Directory);
+    if is_path && scanner::is_protected_path(Path::new(&item.path)) {
+        return Some("Windows or Oxidize keeps this folder or one inside it".to_string());
+    }
+    protected_reason(item)
 }
 
 /// Take back what the backup recorded for an item whose removal did not happen.
@@ -754,11 +764,8 @@ fn remove_one(
             if !path.exists() {
                 return Ok(ItemStatus::AlreadyGone);
             }
-            if scanner::is_protected_path(&path) {
-                bail!("protected path");
-            }
-            // The user's protected list, read now, right before the removal.
-            if let Some(why) = clean::protect::refusal(&path, false) {
+            // The user's protected list too, read now, right before the removal.
+            if let Some(why) = kept_reason(item) {
                 bail!(why);
             }
             match session {
@@ -920,6 +927,38 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_holds_a_kept_folder_is_refused() {
+        let base = crate::backup::TestDir::new("oxidize_holds_kept_test");
+        let lumen = base.join("Lumen");
+        let documents = lumen.join("data").join("Documents");
+        std::fs::create_dir_all(&documents).unwrap();
+        std::fs::write(documents.join("letter.txt"), "x").unwrap();
+        let _kept = scanner::KeptInTest::add(&documents);
+        let item = Leftover::fs(
+            LeftoverKind::Directory,
+            lumen.clone(),
+            Confidence::High,
+            "test",
+            None,
+            false,
+        );
+        for dry_run in [true, false] {
+            let out = remove_leftovers(
+                std::slice::from_ref(&item),
+                "Lumen",
+                &removal(dry_run, false),
+            )
+            .unwrap();
+            assert!(
+                matches!(&out.items[0].status, ItemStatus::Failed(why) if why.contains("keeps this folder")),
+                "{:?}",
+                out.items[0].status
+            );
+        }
+        assert!(documents.join("letter.txt").exists());
+    }
+
+    #[test]
     fn a_vendor_key_that_still_holds_something_is_kept() {
         // The test's vendor key goes when the test ends, also when it fails.
         struct Vendor(String);
@@ -965,7 +1004,7 @@ mod tests {
         // Never the folders Windows keeps, empty or not, nor temp itself.
         assert!(!may_remove_emptied(&std::env::temp_dir()));
         for folder in system::known_folders() {
-            assert!(!may_remove_emptied(folder), "{}", folder.display());
+            assert!(!may_remove_emptied(&folder), "{}", folder.display());
         }
 
         // The whole removal: the product goes, its empty vendor folder too.

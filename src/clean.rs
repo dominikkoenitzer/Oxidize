@@ -738,7 +738,7 @@ impl Places {
         Places {
             user_temp: Some(std::env::temp_dir()),
             windows_temp: Some(windir.join("Temp")),
-            temp_check: TempCheck::this_pc().clone(),
+            temp_check: TempCheck::this_pc(),
             user_dumps,
             machine_dumps,
             recycle_bins: recycle::current_sid()

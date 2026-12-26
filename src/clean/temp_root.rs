@@ -31,43 +31,39 @@ pub struct TempCheck {
 impl TempCheck {
     /// The check for this PC, asking Windows where its folders are and
     /// taking the environment's word only as well, never instead.
-    pub fn this_pc() -> &'static TempCheck {
-        static CHECK: std::sync::OnceLock<TempCheck> = std::sync::OnceLock::new();
-        CHECK.get_or_init(|| {
-            let windows = system::windows_dir();
-            let local =
-                system::known_folder(Known::LocalAppData).or_else(|| env_dir("LOCALAPPDATA"));
-            let profile = system::known_folder(Known::Profile).or_else(|| env_dir("USERPROFILE"));
-            let mut kept: Vec<PathBuf> = system::known_folders().to_vec();
-            for var in [
-                "USERPROFILE",
-                "PUBLIC",
-                "LOCALAPPDATA",
-                "APPDATA",
-                "ProgramData",
-                "ProgramFiles",
-                "ProgramFiles(x86)",
-                "ProgramW6432",
-            ] {
-                kept.extend(env_dir(var));
-            }
-            kept.push(windows.clone());
-            kept.extend(
-                profile
-                    .iter()
-                    .filter_map(|p| p.parent().map(Path::to_path_buf)),
-            );
-            // Oxidize's own folder holds every backup and the protected list.
-            kept.extend(local.iter().map(|l| l.join("Oxidize")));
-            kept.extend(env_dir("LOCALAPPDATA").map(|l| l.join("Oxidize")));
-            let mut homes = vec![windows.join("Temp"), windows.join("SystemTemp")];
-            homes.extend(local.iter().map(|l| l.join("Temp")));
-            TempCheck {
-                kept,
-                homes,
-                profile,
-            }
-        })
+    pub fn this_pc() -> TempCheck {
+        let windows = system::windows_dir();
+        let local = system::known_folder(Known::LocalAppData).or_else(|| env_dir("LOCALAPPDATA"));
+        let profile = system::known_folder(Known::Profile).or_else(|| env_dir("USERPROFILE"));
+        let mut kept: Vec<PathBuf> = system::known_folders();
+        for var in [
+            "USERPROFILE",
+            "PUBLIC",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "ProgramData",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+        ] {
+            kept.extend(env_dir(var));
+        }
+        kept.push(windows.clone());
+        kept.extend(
+            profile
+                .iter()
+                .filter_map(|p| p.parent().map(Path::to_path_buf)),
+        );
+        // Oxidize's own folder holds every backup and the protected list.
+        kept.extend(local.iter().map(|l| l.join("Oxidize")));
+        kept.extend(env_dir("LOCALAPPDATA").map(|l| l.join("Oxidize")));
+        let mut homes = vec![windows.join("Temp"), windows.join("SystemTemp")];
+        homes.extend(local.iter().map(|l| l.join("Temp")));
+        TempCheck {
+            kept,
+            homes,
+            profile,
+        }
     }
 
     /// Why `root` is not a temp folder, or None when it is one. A folder
@@ -237,7 +233,7 @@ mod tests {
         let local = system::known_folder(Known::LocalAppData).unwrap();
         assert!(check.refusal(&local).is_some());
         assert!(check.refusal(local.parent().unwrap()).is_some());
-        for folder in system::known_folders() {
+        for folder in &system::known_folders() {
             if folder.exists() {
                 assert!(check.refusal(folder).is_some(), "{}", folder.display());
             }

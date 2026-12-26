@@ -165,7 +165,7 @@ fn rank(
             .map(PathBuf::from)
             // An entry that records a drive or `Program Files` as its folder
             // would own every executable on it.
-            .filter(|p| p.is_absolute() && !crate::scanner::is_protected_path(p));
+            .filter(|p| p.is_absolute() && !crate::scanner::is_kept_folder(p));
 
         // Path signals are weighted an order of magnitude above the name/icon
         // bonuses below, so a genuine "exe lives in this install folder" match

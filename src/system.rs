@@ -157,17 +157,80 @@ pub fn path_under(p: &Path, dir: &Path) -> bool {
 /// Games, the cloud folder, the Start menu, Program Files and the rest), where
 /// Windows says they are. A redirected Documents or a Desktop moved to a cloud
 /// folder is found where it really is, which the profile path plus a name
-/// would miss. Read once per process.
-pub fn known_folders() -> &'static [PathBuf] {
-    static FOLDERS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
-    FOLDERS.get_or_init(|| read_known_folders(KnownSet::All))
+/// would miss. Read anew each time: a folder can move while this runs.
+pub fn known_folders() -> Vec<PathBuf> {
+    read_known_folders(KnownSet::All)
 }
 
 /// The folders whose contents the user arranges by hand: Downloads and the
 /// desktops. A folder in there that a removal leaves empty is the user's.
-pub fn user_file_folders() -> &'static [PathBuf] {
-    static FOLDERS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
-    FOLDERS.get_or_init(|| read_known_folders(KnownSet::UserFiles))
+pub fn user_file_folders() -> Vec<PathBuf> {
+    read_known_folders(KnownSet::UserFiles)
+}
+
+/// An account of this PC, by its profile folder.
+pub struct Account {
+    pub profile: PathBuf,
+    /// Where its own settings put the folders Windows keeps for it. Empty while they are not loaded or may not be read.
+    pub moved: Vec<PathBuf>,
+}
+
+/// Every account with a profile on this PC. When Windows does not give the list, each folder beside this account's profile counts as one.
+pub fn account_profiles() -> Vec<Account> {
+    use crate::model::Hive;
+    const LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+    let listed: Vec<Account> = crate::registry::enum_subkeys(Hive::LocalMachine, LIST)
+        .into_iter()
+        .filter_map(|sid| {
+            let key = format!(r"{LIST}\{sid}");
+            let raw = crate::registry::read_string(Hive::LocalMachine, &key, "ProfileImagePath")?;
+            let profile = PathBuf::from(util::expand_env_vars(&raw));
+            profile.is_absolute().then(|| Account {
+                moved: moved_folders(&sid, &profile),
+                profile,
+            })
+        })
+        .collect();
+    if !listed.is_empty() {
+        return listed;
+    }
+    known_folder(Known::Profile)
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(|users| fs::read_dir(users).ok())
+        .into_iter()
+        .flat_map(|entries| entries.flatten())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| Account {
+            profile: e.path(),
+            moved: Vec::new(),
+        })
+        .collect()
+}
+
+/// The folders the account `sid` moved, from its settings while they are loaded.
+fn moved_folders(sid: &str, profile: &Path) -> Vec<PathBuf> {
+    let read = |key: &str| {
+        winreg::RegKey::predef(winreg::enums::HKEY_USERS).open_subkey(format!(r"{sid}\{key}"))
+    };
+    let shell = read(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
+        .map(|key| {
+            key.enum_values()
+                .filter_map(Result::ok)
+                .filter_map(|(_, value)| crate::registry::as_text(&value))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let cloud = read(r"Software\Microsoft\OneDrive")
+        .and_then(|key| key.get_value::<String, _>("UserFolder"))
+        .ok();
+    shell
+        .into_iter()
+        .chain(cloud)
+        .filter_map(|text| crate::scanner::guards::in_profile(&text, &profile.to_string_lossy()))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .collect()
 }
 
 #[derive(Clone, Copy)]
