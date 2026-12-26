@@ -347,27 +347,35 @@ fn app_id_records(hive: Hive, places: &AppIdPlaces, target: &ScanTarget) -> Vec<
     } else {
         Confidence::High
     };
+    // An id whose product words are another installed program's name is that program's as much.
+    let sure_for = |id: &str| {
+        if app_id_names_another(id, target) {
+            Confidence::Medium
+        } else {
+            sure
+        }
+    };
     for (base, reason) in &places.keys {
         for id in registry::enum_subkeys(hive, base) {
             if app_id_is_programs(&id, target) {
                 out.push(Leftover::reg_key(
                     hive,
                     format!(r"{base}\{id}"),
-                    sure,
+                    sure_for(&id),
                     *reason,
                 ));
             }
         }
     }
     for sub in registry::enum_subkeys(hive, &places.tiles) {
-        if sub
+        if let Some(id) = sub
             .strip_prefix("W~")
-            .is_some_and(|id| app_id_is_programs(id, target))
+            .filter(|id| app_id_is_programs(id, target))
         {
             out.push(Leftover::reg_key(
                 hive,
                 format!(r"{}\{sub}", places.tiles),
-                sure,
+                sure_for(id),
                 "Start menu records of the program",
             ));
         }
@@ -375,17 +383,44 @@ fn app_id_records(hive: Hive, places: &AppIdPlaces, target: &ScanTarget) -> Vec<
     for base in &places.usage {
         for name in registry::enum_value_names(hive, base) {
             if app_id_is_programs(&name, target) {
+                let conf = sure_for(&name);
                 out.push(Leftover::reg_value(
                     hive,
                     base.clone(),
                     name,
-                    sure,
+                    conf,
                     "taskbar usage record of the program",
                 ));
             }
         }
     }
     out
+}
+
+/// Are the words of an app id, the vendor's and the noise left out, another
+/// installed program's name, or the program's own while a twin is installed
+/// (see `rules::shared_name`)?
+fn app_id_names_another(id: &str, target: &ScanTarget) -> bool {
+    let own = id_words(&target.display_name);
+    let words: Vec<String> = id_words(id)
+        .into_iter()
+        .filter(|w| !target.publisher_tokens.contains(w))
+        .filter(|w| !crate::util::is_stopword(w) || own.contains(w))
+        .filter(|w| !super::rules::is_version(w) || own.contains(w))
+        .collect();
+    super::rules::shared_name(
+        &words.join(" "),
+        &target.display_name,
+        target.twin_installed,
+        &target.namesakes,
+    )
+}
+
+fn id_words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// An app id such as `com.brightway.lumen.windows`: dotted words, one of

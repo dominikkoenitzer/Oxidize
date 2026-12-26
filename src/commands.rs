@@ -3359,8 +3359,10 @@ fn resolve_target<'a>(
 /// Programs and Store apps side by side: an exact id (a program's registry
 /// id; an app's family, full or identity name), then an exact name, then a
 /// unique part of a name. A name both kinds answer to equally well is
-/// ambiguous; neither wins. Store apps signed as part of Windows and programs
-/// hidden from the list answer only to their exact id or name.
+/// ambiguous; neither wins. So is an id several entries have, in two hives or
+/// both views: its hive and view before it pick one (see `qualified_id`).
+/// Store apps signed as part of Windows and programs hidden from the list
+/// answer only to their exact id or name.
 pub(crate) fn resolve_any<'a>(
     programs: &'a [Program],
     packages: &'a [Package],
@@ -3372,19 +3374,22 @@ pub(crate) fn resolve_any<'a>(
             "give a name; an empty one would match everything".to_string(),
         ));
     }
-    let program_id = programs
+    let program_ids: Vec<&Program> = programs
         .iter()
-        .find(|p| p.id().eq_ignore_ascii_case(target));
+        .filter(|p| {
+            p.id().eq_ignore_ascii_case(target) || qualified_id(p).eq_ignore_ascii_case(target)
+        })
+        .collect();
     let app_id = packages.iter().find(|a| {
         [&a.family_name, &a.full_name, &a.name]
             .iter()
             .any(|id| id.eq_ignore_ascii_case(target))
     });
-    match (program_id, app_id) {
-        (Some(p), None) => return Ok(Resolved::Program(p)),
-        (None, Some(a)) => return Ok(Resolved::Store(a)),
-        (Some(p), Some(a)) => return Err(ambiguous(target, &[p], &[a])),
-        (None, None) => {}
+    match (program_ids.as_slice(), app_id) {
+        ([p], None) => return Ok(Resolved::Program(p)),
+        ([], Some(a)) => return Ok(Resolved::Store(a)),
+        ([], None) => {}
+        (ps, a) => return Err(ambiguous(target, programs, ps, a.as_slice())),
     }
 
     let exact: Vec<&Program> = programs
@@ -3398,7 +3403,9 @@ pub(crate) fn resolve_any<'a>(
     match (exact.as_slice(), exact_apps.as_slice()) {
         ([p], []) => return Ok(Resolved::Program(p)),
         ([], [a]) => return Ok(Resolved::Store(a)),
-        _ => {}
+        ([], []) => {}
+        // Two that answer to the exact name: a part of the name must not pick a third.
+        (ps, apps) => return Err(ambiguous(target, programs, ps, apps)),
     }
 
     let needle = target.to_lowercase();
@@ -3419,16 +3426,47 @@ pub(crate) fn resolve_any<'a>(
         ([], []) => Err(Resolve::NotFound),
         ([p], []) => Ok(Resolved::Program(p)),
         ([], [a]) => Ok(Resolved::Store(a)),
-        _ => Err(ambiguous(target, &subs, &sub_apps)),
+        _ => Err(ambiguous(target, programs, &subs, &sub_apps)),
     }
 }
 
-/// Every candidate for a name, each with the id that picks it.
-fn ambiguous(target: &str, programs: &[&Program], apps: &[&Package]) -> Resolve {
+/// A program's id with its hive and view before it, the form that picks one
+/// of several entries with the same id: `HKCU\Lumen_is1`, `HKLM\Lumen_is1`,
+/// `HKLM\WOW6432Node\Lumen_is1` for the 32-bit view.
+pub(crate) fn qualified_id(p: &Program) -> String {
+    let view = match p.source.view {
+        crate::model::RegistryView::Native64 => "",
+        crate::model::RegistryView::Wow6432 => "WOW6432Node\\",
+    };
+    format!("{}\\{view}{}", p.source.hive.short_name(), p.id())
+}
+
+/// The id that picks exactly this program among `programs`: its registry id,
+/// or `qualified_id` where another entry has the same one.
+pub(crate) fn picking_id<'a>(
+    p: &Program,
+    programs: impl IntoIterator<Item = &'a Program>,
+) -> String {
+    let same = programs
+        .into_iter()
+        .filter(|o| o.id().eq_ignore_ascii_case(p.id()))
+        .count();
+    if same > 1 {
+        qualified_id(p)
+    } else {
+        p.id().to_string()
+    }
+}
+
+/// Every candidate for a name, each with the id that picks it among `all`.
+fn ambiguous(target: &str, all: &[Program], programs: &[&Program], apps: &[&Package]) -> Resolve {
     let n = programs.len() + apps.len();
     let listing = programs
         .iter()
-        .map(|p| format!("  {}  {}", p.display_name, term::dim_err(p.id())))
+        .map(|p| {
+            let id = picking_id(p, all);
+            format!("  {}  {}", p.display_name, term::dim_err(&id))
+        })
         .chain(apps.iter().map(|a| {
             format!(
                 "  {} (Store app)  {}",
@@ -3991,6 +4029,71 @@ mod tests {
             Err(Resolve::NotFound) => panic!("{target} matched nothing"),
             Err(Resolve::Ambiguous(msg)) => panic!("{msg}"),
         }
+    }
+
+    #[test]
+    fn an_id_in_two_places_is_ambiguous_until_its_hive_and_view_say_which() {
+        let at = |hive, view| {
+            let mut p = program("Lumen", "Lumen_is1", None);
+            p.source = RegistrySource::new(hive, view);
+            p
+        };
+        let programs = vec![
+            at(Hive::LocalMachine, RegistryView::Native64),
+            at(Hive::CurrentUser, RegistryView::Native64),
+            at(Hive::LocalMachine, RegistryView::Wow6432),
+        ];
+        let Err(Resolve::Ambiguous(msg)) = resolve_any(&programs, &[], "Lumen_is1") else {
+            panic!("an id in three places picked one");
+        };
+        for id in [
+            r"HKLM\Lumen_is1",
+            r"HKCU\Lumen_is1",
+            r"HKLM\WOW6432Node\Lumen_is1",
+        ] {
+            assert!(msg.contains(id), "{msg}");
+        }
+        for (typed, hive, view) in [
+            (r"hkcu\lumen_is1", Hive::CurrentUser, RegistryView::Native64),
+            (
+                r"HKLM\Lumen_is1",
+                Hive::LocalMachine,
+                RegistryView::Native64,
+            ),
+            (
+                r"HKLM\WOW6432Node\Lumen_is1",
+                Hive::LocalMachine,
+                RegistryView::Wow6432,
+            ),
+        ] {
+            match resolve_any(&programs, &[], typed) {
+                Ok(Resolved::Program(p)) => {
+                    assert_eq!(p.source, RegistrySource::new(hive, view), "{typed}")
+                }
+                _ => panic!("{typed} did not pick one"),
+            }
+        }
+        // An id only one entry has still picks it, and its own id is enough to name it.
+        let one = vec![at(Hive::CurrentUser, RegistryView::Native64)];
+        assert!(matches!(
+            resolve_any(&one, &[], "Lumen_is1"),
+            Ok(Resolved::Program(_))
+        ));
+        assert_eq!(picking_id(&one[0], &one), "Lumen_is1");
+        assert_eq!(picking_id(&programs[1], &programs), r"HKCU\Lumen_is1");
+        // Two with the exact name do not let a part of it pick a third.
+        let mut helpers = vec![
+            program("Lumen Helper", "helper-a", None),
+            program("Lumen Helper", "helper-b", None),
+            program("Lumen Helper Tools", "helper-tools", None),
+        ];
+        for p in &mut helpers[..2] {
+            p.is_system_component = true;
+        }
+        assert!(matches!(
+            resolve_any(&helpers, &[], "Lumen Helper"),
+            Err(Resolve::Ambiguous(_))
+        ));
     }
 
     #[test]

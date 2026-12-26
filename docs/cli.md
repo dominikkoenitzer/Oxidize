@@ -41,7 +41,11 @@ always runs the program's own uninstaller, `--keep` removes no leftovers, and
 `oxidize uninstall "Example Player" "Example Editor"` uninstalls several
 programs one after another. Every name has to match exactly one program before
 anything runs; otherwise nothing runs and the unclear names are listed with
-their candidates. The plan is shown once, each program then gets its own
+their candidates. An id two entries share, one per user and one per machine
+or one in each registry view, is unclear too: put its hive, and `WOW6432Node`
+for the 32-bit view, before it to pick one, as the candidates show it:
+`oxidize uninstall "HKCU\Lumen_is1"` or `"HKLM\WOW6432Node\Lumen_is1"`.
+The plan is shown once, each program then gets its own
 leftover scan and removal, and its own backup with `--backup`, and a summary
 follows. If any program
 failed, the batch exits with the code of the first one that did.

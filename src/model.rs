@@ -542,6 +542,15 @@ pub struct ScanTarget {
     /// Another installed program carries the product's name, another version
     /// of it among them, so the name alone says less whose a key or folder is.
     pub name_in_use: bool,
+    /// The names of the other installed programs that carry the product's
+    /// name. A name made of their words alone is theirs as much as this one's.
+    pub namesakes: Vec<String>,
+    /// One of them has the program's name, versions and architectures aside:
+    /// a second copy, per user beside per machine. It caps the name at Medium.
+    pub twin_installed: bool,
+    /// The folders other installed programs record: install folders and the
+    /// folders of their uninstallers and icons. A file in one is theirs.
+    pub other_installs: Vec<PathBuf>,
     /// The publisher was guessed from the first word of a typed name, so a
     /// folder or key named after it proves nothing.
     pub publisher_guessed: bool,

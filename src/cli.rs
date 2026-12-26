@@ -121,7 +121,8 @@ pub struct ListArgs {
 pub struct UninstallArgs {
     /// Program or Store app name, a unique part of it, or its id (registry
     /// id or package family name). Several run one after another, and only
-    /// once every name matches exactly one program or app.
+    /// once every name matches exactly one program or app. An id two entries
+    /// share takes its hive first: HKCU\ID, HKLM\ID or HKLM\WOW6432Node\ID.
     #[arg(value_name = "PROGRAM", required = true, num_args = 1.., value_parser = named)]
     pub targets: Vec<String>,
 
@@ -147,7 +148,8 @@ pub struct UninstallArgs {
 #[command(mut_group("LevelOpts", |g| g.requires("remove")))]
 pub struct ScanArgs {
     /// Program name, a unique part of it, or its registry id. A program that
-    /// is no longer installed is scanned by name.
+    /// is no longer installed is scanned by name. An id two entries share
+    /// takes its hive first: HKCU\ID, HKLM\ID or HKLM\WOW6432Node\ID.
     #[arg(value_name = "PROGRAM", value_parser = named)]
     pub target: String,
 

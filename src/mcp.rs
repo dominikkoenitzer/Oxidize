@@ -135,7 +135,8 @@ impl From<Sort> for SortKey {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScanParams {
     /// Program name, a unique part of it, or its registry id. A program that
-    /// is no longer installed is scanned by name.
+    /// is no longer installed is scanned by name. An id two entries share
+    /// takes its hive first: HKCU\ID, HKLM\ID or HKLM\WOW6432Node\ID.
     pub program: String,
     /// Publisher, to tell vendor folders apart when scanning by name.
     #[serde(default)]
@@ -152,7 +153,8 @@ pub struct TraceParams {
 pub struct PlanParams {
     /// Programs or Store apps to remove: a name, a unique part of it, or an
     /// id, in the order they should go. A name nothing installed answers to
-    /// plans the removal of its leftovers.
+    /// plans the removal of its leftovers. An id two entries share takes its
+    /// hive first: HKCU\ID, HKLM\ID or HKLM\WOW6432Node\ID.
     pub programs: Vec<String>,
     /// Use each program's unattended uninstall switches where it has them.
     #[serde(default)]
@@ -515,10 +517,10 @@ fn cli_name(step: &PlanStep, programs: &[Program], packages: &[Package]) -> Stri
         _ => false,
     };
     let arg = match step {
-        _ if same => name,
-        PlanStep::Program { program, .. } => program.id(),
-        PlanStep::Store { app, .. } => &app.family_name,
-        PlanStep::Leftovers { name, .. } => name,
+        _ if same => name.to_string(),
+        PlanStep::Program { program, .. } => commands::picking_id(program, programs),
+        PlanStep::Store { app, .. } => app.family_name.clone(),
+        PlanStep::Leftovers { name, .. } => name.to_string(),
     };
     format!("\"{arg}\"")
 }

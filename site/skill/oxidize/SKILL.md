@@ -43,7 +43,7 @@ Follow these on every run.
 - `-y` answers yes to every question of that run. For `uninstall` that is the removal and then the leftover removal. With `-y` or `--json`, `uninstall` also uses the program's unattended uninstall switches, as `--silent` does.
 - A dry run asks nothing and lists every item. Each item in `removal.items` has `"status": "would_remove"`. `uninstall` lists the items again in `would_remove`, with their kind, confidence and reason, and the processes it would close in `would_close`.
 - The global flags `--dry-run`, `-y`, `--json`, `--no-color`, `--backup` and `--elevate` work before or after the command. `--no-backup` is still accepted and changes nothing.
-- Names can be partial. If a name matches several programs, Oxidize stops with the code `ambiguous` and lists the candidates with their ids. Pass the `registry_key` from `oxidize list --json` to pick one exactly.
+- Names can be partial. If a name matches several programs, Oxidize stops with the code `ambiguous` and lists the candidates with their ids. Pass the `registry_key` from `oxidize list --json` to pick one exactly; where two entries share it (`source` in HKLM and HKCU, or both views), put the hive and, for the 32-bit view, `WOW6432Node` before it: `HKCU\Lumen_is1`, `HKLM\WOW6432Node\Lumen_is1`.
 
 ### Exit codes
 

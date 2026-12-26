@@ -264,13 +264,9 @@ struct Allowed {
 
 /// Is a link type named after the program, and how sure: the vendor's word
 /// with nothing else of theirs installed is High, the product's name alone
-/// Medium.
+/// Medium. The word has to name the publisher (see `proving_brand`).
 fn scheme_names_program(scheme: &str, target: &ScanTarget) -> Option<Confidence> {
-    let brand = target
-        .brand
-        .as_deref()
-        .filter(|_| target.brand_alone)
-        .is_some_and(|brand| carries_brand(scheme, brand));
+    let brand = super::proving_brand(target).is_some_and(|brand| carries_brand(scheme, brand));
     if brand {
         Some(Confidence::High)
     } else {
@@ -689,6 +685,27 @@ pub(super) fn scan_stale_uninstall_entries(target: &ScanTarget, snap: &Snapshot)
 mod tests {
     use super::*;
     use crate::scanner::name_target;
+
+    #[test]
+    fn a_word_of_the_programs_name_is_no_brand_for_a_link_type() {
+        for publisher in ["Nordlicht Labs", "Nordlicht Backup GmbH", "Backupland GmbH"] {
+            let mut t = name_target("Backup Wizard", Some(publisher));
+            t.brand = Some("backup".to_string());
+            t.brand_alone = true;
+            assert_ne!(
+                scheme_names_program("backup", &t),
+                Some(Confidence::High),
+                "{publisher}"
+            );
+        }
+        let mut t = name_target("Backup Wizard", Some("Nordlicht Labs"));
+        t.brand = Some("nordlicht".to_string());
+        t.brand_alone = true;
+        assert_eq!(
+            scheme_names_program("nordlicht", &t),
+            Some(Confidence::High)
+        );
+    }
 
     const HOME: &str = r"C:\Program Files\Quillmark";
 

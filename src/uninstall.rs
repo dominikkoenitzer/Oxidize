@@ -19,11 +19,20 @@ use crate::{registry, system, util};
 pub const NEEDS_ADMIN: &str =
     "the uninstaller needs administrator rights. Add --elevate or use an elevated terminal.";
 pub const UNINSTALLER_MISSING: &str = "the uninstaller file is missing";
+/// A quoted program that is there, but no kind of file Oxidize starts.
+pub const NOT_STARTED: &str = "the uninstall entry names a file Oxidize does not start";
+/// A line whose program cannot be told; the whole line follows it.
+pub const UNREADABLE: &str =
+    "The uninstall command could not be read with certainty, so nothing was started.";
+
+mod launch;
 
 #[derive(Debug, Clone)]
 pub struct UninstallPlan {
     /// `argv[0]` is the executable.
     pub argv: Vec<String>,
+    /// The line put its program in quotes, so it is named without doubt.
+    pub quoted: bool,
     pub is_msi: bool,
     /// Where the command came from.
     pub source: String,
@@ -71,6 +80,7 @@ pub fn plan(program: &Program, silent: bool) -> Result<UninstallPlan> {
         }
         return Ok(UninstallPlan {
             argv,
+            quoted: true,
             is_msi: true,
             source: "MSI product code".to_string(),
             unattended: silent,
@@ -103,7 +113,9 @@ pub fn plan(program: &Program, silent: bool) -> Result<UninstallPlan> {
         (u, "UninstallString".to_string())
     };
 
-    let mut argv = util::split_uninstall_command(&util::expand_env_vars(&raw));
+    let expanded = util::expand_env_vars(&raw);
+    let quoted = expanded.trim_start().starts_with('"');
+    let mut argv = util::split_uninstall_command(&expanded);
     if argv.first().is_none_or(|exe| exe.trim().is_empty()) {
         bail!("uninstall command parsed to nothing: {raw}");
     }
@@ -119,6 +131,7 @@ pub fn plan(program: &Program, silent: bool) -> Result<UninstallPlan> {
         silent && (program.quiet_uninstall_string.is_some() || unins_uninstaller(&raw) || stamped);
     Ok(UninstallPlan {
         argv,
+        quoted,
         is_msi: false,
         source,
         unattended,
@@ -188,17 +201,28 @@ pub fn run_with(plan: &UninstallPlan, stdin: Stdio, stdout: Stdio) -> Result<Exi
         .map_err(|e| launch_error(e, exe))
 }
 
-/// The launch error a gone program file would give, known before anything runs; bare names are left to the search path.
+/// Why the uninstaller is not started, known before anything runs: its file
+/// is really not there, it is no kind of file Oxidize starts, or where its
+/// program ends cannot be told (`launch::launch`). Bare names are left to the
+/// search path.
 pub fn missing_program(plan: &UninstallPlan) -> Option<String> {
     let exe = plan.argv.first()?;
-    let path = Path::new(exe);
-    let gone = |p: &Path| matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-    // Windows adds .exe to a program path that has no extension.
-    let gone = path.is_absolute()
-        && ((gone(path) && (path.extension().is_some() || gone(Path::new(&format!("{exe}.exe")))))
-            // A line whose program cannot be told is never started, so it is missing too.
-            || util::program_prefix_end(exe) != Some(exe.len()));
-    gone.then(|| format!("{UNINSTALLER_MISSING}: {exe}"))
+    if !Path::new(exe).is_absolute() {
+        return None;
+    }
+    let disk = |p: &str| match std::fs::metadata(p) {
+        Ok(m) if m.is_dir() => launch::Disk::Folder,
+        Ok(_) => launch::Disk::File,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => launch::Disk::Gone,
+        Err(_) => launch::Disk::Unknown,
+    };
+    let read_whole = util::program_prefix_end(exe) == Some(exe.len());
+    match launch::launch(exe, plan.quoted, read_whole, disk) {
+        launch::Launch::Start => None,
+        launch::Launch::Missing => Some(format!("{UNINSTALLER_MISSING}: {exe}")),
+        launch::Launch::OtherKind => Some(format!("{NOT_STARTED}: {exe}")),
+        launch::Launch::Unreadable => Some(format!("{UNREADABLE} {}", plan.argv.join(" "))),
+    }
 }
 
 fn launch_error(e: std::io::Error, exe: &str) -> anyhow::Error {
@@ -423,9 +447,41 @@ mod tests {
     }
 
     #[test]
+    fn a_line_is_started_refused_or_missing_as_it_is() {
+        let root = crate::backup::TestDir::new("oxidize_launch_test");
+        let odd = root.join("uninst -x64 S.exe");
+        let txt = root.join("readme.txt");
+        let python = root.join("python.exe");
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        for f in [
+            &odd,
+            &txt,
+            &python,
+            &root.join("scripts").join("uninstall.py"),
+        ] {
+            std::fs::write(f, b"").unwrap();
+        }
+        let planned = |line: String| plan(&program(&line, None), false).unwrap();
+        // A quoted existing .exe with an odd name starts.
+        assert_eq!(
+            missing_program(&planned(format!("\"{}\" /S", odd.display()))),
+            None
+        );
+        // A quoted .txt is refused with the first sentence.
+        let refused = missing_program(&planned(format!("\"{}\"", txt.display()))).unwrap();
+        assert!(refused.starts_with(NOT_STARTED), "{refused}");
+        // The Python line is refused with the second, the whole line shown.
+        let line = format!(r"{} scripts\uninstall.py", python.display());
+        let refused = missing_program(&planned(line.clone())).unwrap();
+        assert_eq!(refused, format!("{UNREADABLE} {line}"));
+        assert!(!refused.contains(UNINSTALLER_MISSING));
+    }
+
+    #[test]
     fn a_missing_program_file_is_known_before_the_launch() {
         let plan_for = |exe: &str| UninstallPlan {
             argv: vec![exe.to_string(), "/S".to_string()],
+            quoted: false,
             is_msi: false,
             source: "UninstallString".to_string(),
             unattended: false,

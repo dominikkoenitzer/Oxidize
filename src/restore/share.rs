@@ -5,7 +5,9 @@ use std::net::IpAddr;
 
 /// `\\host\x$\...` with `host` this machine, or a drive's or `ADMIN$` share on
 /// any host, however the path is spelled: forward slashes, any case, empty or
-/// `.` parts, a trailing dot or blank, `\\?\UNC\`, `\\.\UNC\` or `\??\UNC\`.
+/// `.` parts, a trailing dot or blank, `\\?\UNC\`, `\\.\UNC\` or `\??\UNC\`, with any
+/// number of `Global` parts before the `UNC`, a redirector's `;` part after it,
+/// or `..` parts where Windows reads them.
 pub(crate) fn is_admin_share(path: &str, computer: &str, own: &[IpAddr]) -> bool {
     let s = path.to_lowercase().replace('/', "\\");
     let device = [r"\\?\", r"\\.\", r"\??\"]
@@ -21,14 +23,32 @@ pub(crate) fn is_admin_share(path: &str, computer: &str, own: &[IpAddr]) -> bool
         .map(|p| p.trim_end_matches(['.', ' ']))
         .filter(|p| !p.is_empty())
         .collect();
-    let mut rest = parts.as_slice();
+    // Only the exact `\\?\` and `\??\` keep `..` as a name; elsewhere it takes the part before.
+    let literal = path.starts_with(r"\\?\") || path.starts_with(r"\??\");
+    let climbs = !literal && s.split('\\').any(|p| p.trim_end_matches(' ') == "..");
+    let mut walked: Vec<&str> = Vec::new();
+    for part in s.split('\\').map(|p| p.trim_end_matches(' ')) {
+        if part == ".." {
+            walked.pop();
+        } else if !part.trim_end_matches('.').is_empty() {
+            walked.push(part.trim_end_matches('.'));
+        }
+    }
+    admin_parts(&parts, device, computer, own)
+        || (climbs && admin_parts(&walked, device, computer, own))
+}
+
+/// `is_admin_share` for a path already cut into its parts.
+fn admin_parts(parts: &[&str], device: bool, computer: &str, own: &[IpAddr]) -> bool {
+    let mut rest = parts;
     if device {
         // `GLOBALROOT` reaches any device, the redirectors behind `UNC` among them.
         if parts.contains(&"globalroot") {
             return true;
         }
+        // `Global` in a session's device folder and in `\GLOBAL??` leads back to `\GLOBAL??`.
         while let [first, tail @ ..] = rest {
-            if matches!(*first, "?" | "??" | "global??") {
+            if matches!(*first, "?" | "??" | "global??" | "global") {
                 rest = tail;
             } else {
                 break;
@@ -38,6 +58,14 @@ pub(crate) fn is_admin_share(path: &str, computer: &str, own: &[IpAddr]) -> bool
         match rest {
             ["unc", tail @ ..] => rest = tail,
             _ => return false,
+        }
+    }
+    // MUP hands a `;name` part to that redirector, and a mapped drive adds one more.
+    while let [first, tail @ ..] = rest {
+        if first.starts_with(';') {
+            rest = tail;
+        } else {
+            break;
         }
     }
     let (host, share) = match rest {
@@ -162,6 +190,60 @@ mod tests {
         ] {
             assert!(refused(p), "{p}");
         }
+    }
+
+    #[test]
+    fn every_name_that_leads_back_to_the_device_folder_is_refused() {
+        for p in [
+            // `Global` in each session's device folder and in `\GLOBAL??` leads to `\GLOBAL??`.
+            r"\\.\Global\UNC\localhost\c$\Windows\x.dll",
+            r"\\?\Global\UNC\localhost\c$\Windows\x.dll",
+            r"\??\Global\UNC\localhost\c$\Windows\x.dll",
+            r"\\.\GLOBAL\UNC\localhost\c$\Windows\x.dll",
+            r"\\?\gLoBaL\UNC\localhost\c$\Windows\x.dll",
+            r"\\.\Global\Global\UNC\localhost\c$\Windows\x.dll",
+            r"\\?\Global\global\GLOBAL\UNC\localhost\c$\Windows\x.dll",
+            r"\\?\Global.\UNC\localhost\c$\Windows\x.dll",
+            r"//./Global/UNC/localhost/c$/Windows/x.dll",
+            r"\\?\Global\GLOBAL??\UNC\localhost\c$\Windows\x.dll",
+            r"\\?\GLOBAL??\Global\UNC\localhost\c$\Windows\x.dll",
+            r"\\.\Global\UNC\192.0.2.7\admin$\x.dll",
+            r"\\.\Global\UNC\fileserver.invalid\c$\x.dll",
+            // `GLOBALROOT` leads to the root, from where `\??`, `\DosDevices`, `\GLOBAL??`, a
+            // session's device folder and the redirectors are all reached.
+            r"\\?\Global\GLOBALROOT\Device\Mup\localhost\c$\x.dll",
+            r"\\?\GLOBALROOT\DosDevices\UNC\localhost\c$\x.dll",
+            r"\\?\GLOBALROOT\GLOBAL??\UNC\localhost\c$\x.dll",
+            r"\\?\GLOBALROOT\GLOBAL??\Global\UNC\localhost\c$\x.dll",
+            r"\\?\GLOBALROOT\Sessions\0\DosDevices\00000000-000003e7\Global\UNC\localhost\c$\x",
+            r"\\?\GLOBALROOT\Device\LanmanRedirector\localhost\c$\x.dll",
+        ] {
+            assert!(refused(p), "{p}");
+        }
+        // A redirector named after the UNC point, as MUP reads it, and a mapped drive's part.
+        for p in [
+            r"\\;LanmanRedirector\localhost\c$\Windows\x.dll",
+            r"\\?\UNC\;LanmanRedirector\localhost\c$\Windows\x.dll",
+            r"\\.\Global\UNC\;LanmanRedirector\localhost\c$\Windows\x.dll",
+            r"\\;LanmanRedirector\;Z:0000000000012345\localhost\c$\x.dll",
+            r"\\;LanmanRedirector\fileserver.invalid\admin$\x.dll",
+            r"\\;WebDavRedirector\localhost\print$\x.dll",
+        ] {
+            assert!(refused(p), "{p}");
+        }
+        // `..` is read where Windows reads it: in every form but the exact `\\?\` and `\??\`.
+        for p in [
+            r"\\.\UNC\localhost\x\..\c$\Windows\x.dll",
+            r"\\.\x\..\UNC\localhost\c$\Windows\x.dll",
+            "//?/UNC/localhost/x/../c$/Windows/x.dll",
+            r"\\localhost\x\..\c$\Windows\x.dll",
+        ] {
+            assert!(refused(p), "{p}");
+        }
+        assert!(!refused(r"\\?\UNC\fileserver.invalid\apps\..\x.dll"));
+        // A drive or a share on another host through `Global` is what it was before.
+        assert!(!refused(r"\\.\Global\C:\Program Files\Example\x.dll"));
+        assert!(!refused(r"\\?\Global\UNC\fileserver.invalid\apps\x.dll"));
     }
 
     #[test]

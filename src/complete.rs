@@ -469,6 +469,17 @@ pub fn remove_completely(
     let dirs = owned_dirs(target, &footprint.items);
     let picked = processes_in(&pc.running(), &dirs, std::process::id());
 
+    // An uninstaller that would not start stops the dry run as it stops the run: nothing is listed to go.
+    if let Some(e) = (opts.dry_run && out.vendor.runs())
+        .then(|| pc.uninstaller_missing(plan))
+        .flatten()
+    {
+        out.error = Some(e);
+        out.verdict.still_installed = pc.still_installed(program);
+        out.seconds = start.elapsed().as_secs_f64();
+        return out;
+    }
+
     if opts.dry_run {
         // Everything the removal would take: the footprint as leftovers.
         let listed = pc.may_end();
@@ -1204,6 +1215,22 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_whose_uninstaller_would_not_start_lists_nothing_to_go() {
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.uninstaller_gone = true;
+        let p = program(Hive::CurrentUser);
+        let opts = Options {
+            dry_run: true,
+            use_uninstaller: true,
+            ..opts(Confidence::High)
+        };
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &opts);
+        assert!(out.error.is_some(), "{out:?}");
+        assert!(out.selected.is_empty(), "{out:?}");
+        assert!(out.verdict.still_installed, "{out:?}");
+    }
+
+    #[test]
     fn a_dry_run_names_what_would_be_ended_and_ends_nothing() {
         let mut pc = FakePc::new(per_user_footprint());
         pc.windowless = vec![100];
@@ -1610,6 +1637,7 @@ mod tests {
     fn plan(is_msi: bool) -> UninstallPlan {
         UninstallPlan {
             argv: vec![r"C:\Users\me\AppData\Local\ExamplePlayer\uninstall.exe".to_string()],
+            quoted: false,
             is_msi,
             source: "UninstallString".to_string(),
             unattended: is_msi,

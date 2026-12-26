@@ -392,9 +392,20 @@ fn build_target_from(
     target.registry = Some(own.clone());
     target.exe_names = own_exe_names(program, install_location.as_deref(), other_installs);
     target.install_location = install_location;
+    target.other_installs = other_installs.to_vec();
     target.vendor_is_shared = vendor_is_shared(&target, snap);
     target.shorter_namesakes = shorter_namesakes(&target, snap.programs());
-    target.name_in_use = name_in_use(&target, snap.programs());
+    // By the name alone: the install folder's words would hide a second copy.
+    let mut by_name = name_target(&program.display_name, program.publisher.as_deref());
+    by_name.registry = target.registry.clone();
+    target.namesakes = namesakes(&target, snap.programs());
+    for n in namesakes(&by_name, snap.programs()) {
+        if !target.namesakes.contains(&n) {
+            target.namesakes.push(n);
+        }
+    }
+    target.name_in_use = !target.namesakes.is_empty();
+    target.twin_installed = rules::twin_installed(&target.display_name, &target.namesakes);
 
     let roots = install_roots();
     target.brand = derive_brand(program, target.install_location.as_deref(), &roots);
@@ -627,7 +638,8 @@ fn derive_brand(
 }
 
 /// Does any other registered program carry the brand: in its name,
-/// publisher, uninstall key, install folder, uninstaller or icon?
+/// publisher, uninstall key, install folder, uninstaller or icon? Words
+/// written apart count joined: "Bright Way Software" carries `brightway`.
 fn others_carry(brand: &str, own: Option<&(String, RegistrySource)>, programs: &[Program]) -> bool {
     programs
         .iter()
@@ -646,12 +658,12 @@ fn others_carry(brand: &str, own: Option<&(String, RegistrySource)>, programs: &
             ]
             .into_iter()
             .flatten()
-            .any(|s| carries_brand(s, brand))
+            .any(|s| rules::carries_joined(&words(s), brand))
         })
 }
 
 /// Does a Store app carry the brand: in its name, identity, publisher or
-/// install folder?
+/// install folder? Words written apart count joined, as in `others_carry`.
 fn app_carries(app: &Package, brand: &str) -> bool {
     [
         Some(&app.display_name),
@@ -661,7 +673,7 @@ fn app_carries(app: &Package, brand: &str) -> bool {
     ]
     .into_iter()
     .flatten()
-    .any(|s| carries_brand(s, brand))
+    .any(|s| rules::carries_joined(&words(s), brand))
 }
 
 /// The install folders, uninstallers and icons of every other program.
@@ -710,14 +722,24 @@ fn is_brand_name(name: &str, target: &ScanTarget) -> bool {
 }
 
 /// The brand, when it can prove anything: nothing else installed carries it
-/// and the publisher's name does, written apart or together ("Bright Way").
+/// and it is the publisher's whole name, written apart or together ("Bright
+/// Way"), or its leading word (see `rules::brand_names_publisher`).
 fn proving_brand(target: &ScanTarget) -> Option<&str> {
-    let brand = target.brand.as_deref().filter(|_| target.brand_alone)?;
-    target
-        .publisher
+    // Another installed program with the name may be the vendor's too, whatever its entry says.
+    let brand = target
+        .brand
         .as_deref()
-        .is_some_and(|p| carries_brand(p, brand) || without_company_form(p).starts_with(brand))
-        .then_some(brand)
+        .filter(|_| target.brand_alone && !target.name_in_use)?;
+    // The words as written, and split where a capital starts one: "BrightWay".
+    let names = |p: &str| {
+        let split: Vec<String> = words(p)
+            .into_iter()
+            .filter(|w| !COMPANY_FORMS.contains(&w.as_str()))
+            .collect();
+        rules::brand_names_publisher(brand, &company_words(p))
+            || rules::brand_names_publisher(brand, &split)
+    };
+    (!target.publisher_guessed && target.publisher.as_deref().is_some_and(names)).then_some(brand)
 }
 
 /// Does the vendor's folder at `dir` hold a folder named for another of the
@@ -755,7 +777,8 @@ fn holds_other_product(dir: &Path, target: &ScanTarget) -> bool {
             let words = significant_tokens(&name);
             !words.is_empty()
                 && !words.iter().all(is_own)
-                && (carries_brand(&name, brand) || score_product(&name, target).is_some())
+                && (rules::carries_joined(&self::words(&name), brand)
+                    || score_product(&name, target).is_some())
         })
 }
 
@@ -817,16 +840,23 @@ fn vendor_dir_of(
 /// Does another registered program carry the product's name? Then a folder
 /// that holds a longer namesake can hold that program's version too.
 fn name_in_use(target: &ScanTarget, programs: &[Program]) -> bool {
+    !namesakes(target, programs).is_empty()
+}
+
+/// The names of the other registered programs that carry the product's name.
+/// A hidden entry is a part of an install, a bundle's own package.
+fn namesakes(target: &ScanTarget, programs: &[Program]) -> Vec<String> {
     let joined: String = target.name_tokens.concat();
     programs
         .iter()
+        .filter(|p| !p.is_system_component)
         .filter(|p| {
             target
                 .registry
                 .as_ref()
                 .is_none_or(|(key, source)| !(p.registry_key == *key && p.source == *source))
         })
-        .any(|p| {
+        .filter(|p| {
             let mut tokens = significant_tokens(&p.display_name);
             tokens.extend(
                 p.publisher
@@ -838,6 +868,8 @@ fn name_in_use(target: &ScanTarget, programs: &[Program]) -> bool {
                 && target.name_tokens.iter().all(|t| tokens.contains(t)))
                 || (joined.len() >= 4 && normalize(&p.display_name).contains(&joined))
         })
+        .map(|p| p.display_name.clone())
+        .collect()
 }
 
 /// The names of the other registered programs whose words, their vendor's
@@ -1083,11 +1115,22 @@ pub fn removed_program_target(name: &str, publisher: Option<&str>) -> ScanTarget
 
 /// `name_only_target` reading the installed programs through `snap`.
 pub fn name_only_target_with(name: &str, publisher: Option<&str>, snap: &Snapshot) -> ScanTarget {
+    let mut target = name_only_target_from(name, publisher, snap);
+    target.other_installs = other_program_install_dirs(None, snap.programs())
+        .into_iter()
+        .filter(|p| !is_protected_path_in(p, snap.roots()))
+        .collect();
+    target
+}
+
+fn name_only_target_from(name: &str, publisher: Option<&str>, snap: &Snapshot) -> ScanTarget {
     if publisher.is_some() {
         let mut target = name_target(name, publisher);
         target.vendor_is_shared = vendor_is_shared(&target, snap);
         target.shorter_namesakes = shorter_namesakes(&target, snap.programs());
-        target.name_in_use = name_in_use(&target, snap.programs());
+        target.namesakes = namesakes(&target, snap.programs());
+        target.name_in_use = !target.namesakes.is_empty();
+        target.twin_installed = rules::twin_installed(&target.display_name, &target.namesakes);
         return target;
     }
     let tokens = significant_tokens(name);
@@ -1103,7 +1146,9 @@ pub fn name_only_target_with(name: &str, publisher: Option<&str>, snap: &Snapsho
         name_target(name, None)
     };
     target.shorter_namesakes = shorter_namesakes(&target, snap.programs());
-    target.name_in_use = name_in_use(&target, snap.programs());
+    target.namesakes = namesakes(&target, snap.programs());
+    target.name_in_use = !target.namesakes.is_empty();
+    target.twin_installed = rules::twin_installed(&target.display_name, &target.namesakes);
     target
 }
 
@@ -1144,6 +1189,9 @@ pub fn name_target(name: &str, publisher: Option<&str>) -> ScanTarget {
         vendor_dir: None,
         shorter_namesakes: Vec::new(),
         name_in_use: false,
+        namesakes: Vec::new(),
+        twin_installed: false,
+        other_installs: Vec::new(),
         publisher_guessed: false,
     };
     // "Python Launcher" by the Python Software Foundation boils down to
@@ -1197,7 +1245,11 @@ fn product_tokens_for(name: &str, publisher_tokens: &[String], account: &[String
 /// nothing else installed is a different matter: `AppData\Roaming\discord` is
 /// Discord's, whatever else the word may mean.
 fn vendor_is_shared(target: &ScanTarget, snap: &Snapshot) -> bool {
-    if target.publisher_tokens.is_empty() || target.name_tokens != target.publisher_tokens {
+    // Words written apart count joined: "Brightway" by "Bright Way Software".
+    let joined = |t: &[String]| t.concat();
+    if target.publisher_tokens.is_empty()
+        || joined(&target.name_tokens) != joined(&target.publisher_tokens)
+    {
         return false;
     }
     snap.programs()
@@ -1212,14 +1264,14 @@ fn vendor_is_shared(target: &ScanTarget, snap: &Snapshot) -> bool {
         .any(|p| {
             p.publisher
                 .as_deref()
-                .map(|pubr| significant_tokens(pubr) == target.publisher_tokens)
+                .map(|pubr| joined(&significant_tokens(pubr)) == joined(&target.publisher_tokens))
                 .unwrap_or(false)
         })
         || snap.store_apps().is_none_or(|apps| {
             other_store_apps(target, apps).any(|a| {
-                a.publisher
-                    .as_deref()
-                    .is_some_and(|pubr| significant_tokens(pubr) == target.publisher_tokens)
+                a.publisher.as_deref().is_some_and(|pubr| {
+                    joined(&significant_tokens(pubr)) == joined(&target.publisher_tokens)
+                })
             })
         })
 }
@@ -1301,7 +1353,13 @@ pub(crate) fn is_product_name(name: &str, target: &ScanTarget) -> bool {
 /// the program's own names another program, and while another installed
 /// program shares the name only the program's own version says it is this one.
 fn is_exact_with_version(name: &str, target: &ScanTarget) -> bool {
-    if !rules::version_is_own(name, &target.display_name, target.name_in_use) {
+    if !rules::version_is_own(
+        name,
+        &target.display_name,
+        target.name_in_use,
+        target.twin_installed,
+        &target.namesakes,
+    ) {
         return false;
     }
     if is_exact_product(name, target) {
@@ -1832,22 +1890,81 @@ fn holds_install(dir: &str, install: &str) -> bool {
 }
 
 /// Install folders of every other program, so a shared parent folder is never
-/// proposed for deletion.
+/// proposed for deletion. The folders of their uninstallers and icons count
+/// too: a program may record nothing else (see `rules::file_tells_folder`).
 fn other_program_install_dirs(
     own: Option<&(String, RegistrySource)>,
     programs: &[Program],
 ) -> Vec<PathBuf> {
+    let is_own = |p: &Program| {
+        own.is_some_and(|(key, source)| p.registry_key == *key && p.source == *source)
+    };
+    let own_files: Vec<String> = programs
+        .iter()
+        .filter(|p| is_own(p))
+        .flat_map(recorded_files)
+        .map(|f| norm_path_key(&f))
+        .collect();
     programs
         .iter()
-        .filter(|p| {
-            own.map(|(key, source)| !(p.registry_key == *key && p.source == *source))
-                .unwrap_or(true)
+        .filter(|p| !is_own(p))
+        .flat_map(|p| {
+            let install = p
+                .install_location
+                .as_deref()
+                .map(util::expand_env_vars)
+                .map(|s| PathBuf::from(s.trim().trim_matches('"')))
+                .filter(|p| p.is_absolute());
+            let dirs = recorded_files(p).into_iter().filter_map(|f| {
+                rules::file_tells_folder(&norm_path_key(&f), &own_files, system::in_windows_dir(&f))
+                    .then(|| f.parent().map(Path::to_path_buf))
+                    .flatten()
+            });
+            install.into_iter().chain(dirs).collect::<Vec<_>>()
         })
-        .filter_map(|p| p.install_location.as_deref())
-        .map(util::expand_env_vars)
-        .map(|s| s.trim().trim_matches('"').to_string())
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+        .collect()
+}
+
+/// The uninstallers and the icon a program records, as full paths, with the
+/// files a host program is handed (`rundll32 "...\x.dll",Uninstall`). An icon
+/// counts only for a program that records no install folder: launchers keep
+/// their games' icons. A file that is really gone tells nothing.
+fn recorded_files(p: &Program) -> Vec<PathBuf> {
+    // A quoted icon path may hold a comma; the index follows the quotes.
+    let icon_path = |i: &str| {
+        let i = util::expand_env_vars(i);
+        let i = i.trim();
+        match i.strip_prefix('"').and_then(|rest| rest.split_once('"')) {
+            Some((path, _)) => PathBuf::from(path),
+            None => PathBuf::from(i.split(',').next().unwrap_or(i).trim()),
+        }
+    };
+    let commands: Vec<&str> = [
+        p.uninstall_string.as_deref(),
+        p.quiet_uninstall_string.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let handed = commands.iter().flat_map(|c| {
+        util::split_command_line(&util::expand_env_vars(c))
+            .into_iter()
+            .skip(1)
+            .map(|a| PathBuf::from(a.split(',').next().unwrap_or(&a).trim_matches('"')))
+            .collect::<Vec<_>>()
+    });
+    p.display_icon
+        .as_deref()
+        .filter(|_| {
+            p.install_location
+                .as_deref()
+                .is_none_or(|l| l.trim().is_empty())
+        })
+        .map(icon_path)
+        .into_iter()
+        .chain(commands.iter().flat_map(|c| system::command_programs(c)))
+        .chain(handed)
+        .filter(|f| f.is_absolute() && f.try_exists().ok() != Some(false))
         .collect()
 }
 
@@ -2540,7 +2657,7 @@ fn scan_filesystem(target: &ScanTarget, snap: &Snapshot) -> Vec<Leftover> {
                     roots,
                 );
             } else {
-                let (conf, reason) = install_folder_score(leaf, target);
+                let (conf, reason) = install_folder_score(loc, target);
                 push_dir_leftover(&mut out, loc.clone(), conf, reason, roots);
             }
         }
@@ -2590,20 +2707,65 @@ pub fn own_install_folder(target: &ScanTarget) -> Option<&Path> {
     }
     let leaf = loc.file_name()?.to_str()?;
     let vendors = matches_publisher(leaf, target) && !is_exact_product(leaf, target);
-    (!vendors && install_folder_named(leaf, target)).then_some(loc)
+    (!vendors && install_folder_named(loc, target)).then_some(loc)
 }
 
 /// Does the recorded install folder's name carry the program's whole name?
-/// One shared word does not: `Photo` is not "Halvern Photo Studio"'s own.
-fn install_folder_named(leaf: &str, target: &ScanTarget) -> bool {
+/// One shared word does not: `Photo` is not "Halvern Photo Studio"'s own. Nor
+/// is the name cut down to one word without the publisher's folder above it.
+fn install_folder_named(loc: &Path, target: &ScanTarget) -> bool {
+    let Some(leaf) = loc.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
     let mut own_name = name_target(&target.display_name, target.publisher.as_deref());
     own_name.vendor_is_shared = target.vendor_is_shared;
     // The exact name is the program's own even where the vendor is shared.
-    is_product_name(leaf, &own_name) || is_exact_product(leaf, &own_name)
+    let named = is_product_name(leaf, &own_name) || is_exact_product(leaf, &own_name);
+    let cut = rules::cut_to_one_word(
+        &plain_words(leaf),
+        &plain_words(&target.display_name),
+        &own_name.name_tokens,
+    );
+    let in_publishers = system::long_path(loc)
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .is_some_and(|parent| names_publishers_folder(parent, target));
+    named && (!cut || in_publishers)
 }
 
-fn install_folder_score(leaf: &str, target: &ScanTarget) -> (Confidence, String) {
-    if install_folder_named(leaf, target) {
+/// The words of a name in lower case, short ones too, without versions,
+/// architectures and noise.
+fn plain_words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| !w.is_empty() && !util::is_noise_word(w))
+        .filter(|w| !rules::is_version(w) && !rules::is_arch(w))
+        .collect()
+}
+
+/// Is a folder named for the publisher, as `publisher_proves` reads it, or
+/// with the publisher's whole name when that is short or starts with "The"?
+fn names_publishers_folder(name: &str, target: &ScanTarget) -> bool {
+    if publisher_proves(name, target) {
+        return true;
+    }
+    let Some(publisher) = target
+        .publisher
+        .as_deref()
+        .filter(|_| !target.publisher_guessed)
+    else {
+        return false;
+    };
+    let mut words = company_words(publisher);
+    if words.first().is_some_and(|w| w == "the") {
+        words.remove(0);
+    }
+    !words.is_empty() && (normalize(name) == words.concat() || rules::names_publisher(name, &words))
+}
+
+fn install_folder_score(loc: &Path, target: &ScanTarget) -> (Confidence, String) {
+    if install_folder_named(loc, target) {
         (Confidence::High, "install folder".to_string())
     } else {
         (
@@ -2829,7 +2991,8 @@ const VENDOR_WALK_KEYS: usize = 5000;
 /// program. One that does not, another product's settings or a slot where
 /// other programs registered, keeps the key, installed or not, file or no
 /// file: then only the subkeys that go with the program go, and a subkey
-/// that holds both is narrowed the same way.
+/// that holds both is narrowed the same way. So it is while another installed
+/// program carries the program's name.
 fn take_vendor_key(
     hive: Hive,
     path: &str,
@@ -2837,7 +3000,9 @@ fn take_vendor_key(
     target: &ScanTarget,
     out: &mut Vec<Leftover>,
 ) {
-    let whole = !names_others_file(hive, path, target)
+    // While another installed program shares the name, the key may be its too: each subkey goes on its own proof.
+    let whole = !target.name_in_use
+        && !names_others_file(hive, path, target)
         && registry::enum_subkeys(hive, path).iter().all(|name| {
             let sub = format!("{path}\\{name}");
             !reg_denied(name)
@@ -2852,6 +3017,14 @@ fn take_vendor_key(
             "the vendor's key, everything in it goes with the program",
         ));
         return;
+    }
+    if target.name_in_use {
+        out.push(Leftover::reg_key(
+            hive,
+            path,
+            Confidence::Medium,
+            "the vendor's key, another installed program has the name",
+        ));
     }
     take_own_subkeys(hive, path, vendor, target, 1, out);
 }
@@ -2895,29 +3068,58 @@ fn value_path(data: &str) -> Option<PathBuf> {
 }
 
 /// Does the path belong to the program: inside its folders, or named after it?
+/// Never inside another installed program's folder, whatever its name.
 fn path_goes_with_program(p: &Path, target: &ScanTarget) -> bool {
-    owned_folders(target)
-        .into_iter()
-        .any(|dir| system::path_under(p, dir))
-        || path_names_product(p, target)
+    !in_other_install(p, target)
+        && (owned_folders(target)
+            .into_iter()
+            .any(|dir| system::path_under(p, dir))
+            || path_names_product(p, target))
 }
 
 /// Is the path a second proof: in the program's own folders, or named for
-/// it where that is sure?
+/// it where that is sure? Never inside another installed program's folder.
 fn path_proves_program(p: &Path, target: &ScanTarget) -> bool {
-    owned_folders(target)
+    !in_other_install(p, target)
+        && (owned_folders(target)
+            .into_iter()
+            .any(|dir| system::path_under(p, dir))
+            || (path_names_product(p, target)
+                && named_path_confidence(p, target) == Confidence::High))
+}
+
+/// Is `p` in a folder another installed program records, its install folder or
+/// its uninstaller's, and not in a folder of the program's own inside that?
+fn in_other_install(p: &Path, target: &ScanTarget) -> bool {
+    if target.other_installs.is_empty() {
+        return false;
+    }
+    let own: Vec<String> = owned_folders(target)
         .into_iter()
-        .any(|dir| system::path_under(p, dir))
-        || (path_names_product(p, target) && named_path_confidence(p, target) == Confidence::High)
+        .chain(target.install_location.as_deref())
+        .map(norm_path_key)
+        .collect();
+    let others: Vec<String> = target
+        .other_installs
+        .iter()
+        .map(|o| norm_path_key(o))
+        .collect();
+    rules::inside_other_install(&norm_path_key(p), &own, &others)
 }
 
 /// Does a value of the key itself name a file that is there and is not the
-/// program's?
+/// program's, or any path, a folder too, inside another installed program's?
 fn names_others_file(hive: Hive, path: &str, target: &ScanTarget) -> bool {
     registry::enum_string_values(hive, path)
         .iter()
-        .filter_map(|(_, data)| value_path(data))
-        .any(|p| p.exists() && !path_goes_with_program(&p, target))
+        .any(|(_, data)| {
+            let folder = PathBuf::from(util::expand_env_vars(data).trim().trim_matches('"'));
+            (folder.is_absolute() && in_other_install(&folder, target))
+                || value_path(data).is_some_and(|p| {
+                    in_other_install(&p, target)
+                        || (p.exists() && !path_goes_with_program(&p, target))
+                })
+        })
 }
 
 /// Does the key or anything below it belong to another program? It does when
@@ -4416,10 +4618,16 @@ mod tests {
         };
         // A general folder recorded as the install location stays Medium.
         let t = built(&program(r"D:\Games"));
-        assert_eq!(install_folder_score("Games", &t).0, Confidence::Medium);
+        assert_eq!(
+            install_folder_score(Path::new(r"D:\Games"), &t).0,
+            Confidence::Medium
+        );
         // A folder that names the product is still the product's.
         let t = built(&program(r"D:\Apps\Foo Editor"));
-        assert_eq!(install_folder_score("Foo Editor", &t).0, Confidence::High);
+        assert_eq!(
+            install_folder_score(Path::new(r"D:\Apps\Foo Editor"), &t).0,
+            Confidence::High
+        );
     }
 
     fn registered(
@@ -6638,6 +6846,115 @@ mod tests {
     }
 
     #[test]
+    fn the_bare_name_beside_another_installed_program_is_no_proof() {
+        for (own, stays, theirs) in [
+            ("Lumen Pro", "Lumen", vec!["Lumen"]),
+            ("Lumen (x64)", "Lumen (x86)", vec!["Lumen", "Lumen x86"]),
+            ("Lumen 3", "Lumen 3.5", vec!["Lumen 3.5"]),
+            ("Lumen 2023 Pro", "Lumen 2023", vec!["Lumen 2023"]),
+        ] {
+            let stays = listed(stays, "stays", Some("Brightway"));
+            let t = name_only_target_with(own, Some("Brightway"), &installed(vec![stays]));
+            assert!(t.name_in_use, "{own}");
+            assert!(is_exact_with_version(own, &t), "{own}");
+            for name in theirs {
+                assert!(!is_exact_with_version(name, &t), "{own}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_inside_another_programs_folder_keeps_the_key() {
+        let root = crate::backup::TestDir::new("oxidize_others_file_test");
+        let studio_dir = root.join("Lumen Studio");
+        fs::create_dir_all(&studio_dir).unwrap();
+        let studio_exe = studio_dir.join("studio.exe");
+        fs::write(&studio_exe, b"").unwrap();
+        let keys = TestKey(format!(r"Software\OxidizeOthersFile{}", std::process::id()));
+        let lumen_key = format!(r"{}\Brightway\Lumen", keys.0);
+        let studio_key = format!(r"{lumen_key}\Studio");
+        set_test_value(&studio_key, "Path", &studio_exe.display().to_string());
+        let mut studio = listed("Lumen Studio", "lumen-studio", Some("Brightway"));
+        studio.install_location = Some(studio_dir.display().to_string());
+        let mut t = name_only_target_with("Lumen", Some("Brightway"), &installed(vec![studio]));
+        t.other_installs = vec![studio_dir.clone()];
+        // `Lumen Studio` carries the name, but the file is the installed program's.
+        assert!(names_others_file(Hive::CurrentUser, &studio_key, &t));
+        // So is its folder written as a plain value, and a file of it that is gone.
+        let dir_key = format!(r"{lumen_key}\Dir");
+        set_test_value(
+            &dir_key,
+            "InstallDir",
+            &format!(r"{}\", studio_dir.display()),
+        );
+        assert!(names_others_file(Hive::CurrentUser, &dir_key, &t));
+        let gone_key = format!(r"{lumen_key}\Gone");
+        let gone = studio_dir.join("app-1.4.0").join("studio.exe");
+        set_test_value(&gone_key, "Path", &format!("\"{}\"", gone.display()));
+        assert!(names_others_file(Hive::CurrentUser, &gone_key, &t));
+        assert!(holds_others(Hive::CurrentUser, &lumen_key, &t));
+        assert!(key_proof(Hive::CurrentUser, &studio_key, &t).is_none());
+    }
+
+    #[test]
+    fn a_second_copy_of_the_program_keeps_its_key() {
+        let keys = TestKey(format!(r"Software\OxidizeTwin{}", std::process::id()));
+        for leaf in ["Lumen", "Lumen 2023"] {
+            set_test_value(&format!(r"{}\Brightway\{leaf}", keys.0), "theme", "dark");
+        }
+        let conf = |out: &[Leftover], leaf: &str| {
+            let want = format!(r"{}\Brightway\{leaf}", keys.0);
+            out.iter()
+                .find(|l| {
+                    l.subpath
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&want))
+                })
+                .map(|l| l.confidence)
+        };
+        // One copy per user, one per machine.
+        let mut machine = listed("Lumen", "lumen", Some("Brightway"));
+        machine.source = RegistrySource::new(Hive::LocalMachine, RegistryView::Native64);
+        let t = name_only_target_with("Lumen", Some("Brightway"), &installed(vec![machine]));
+        assert!(t.twin_installed);
+        assert!(!is_exact_with_version("Lumen", &t));
+        let mut out = Vec::new();
+        scan_software_root(Hive::CurrentUser, &keys.0, &t, false, &mut out);
+        assert_ne!(conf(&out, "Lumen"), Some(Confidence::High), "{out:?}");
+        // Lumen 2023 removed, Lumen 2024 installed: its own version still proves.
+        let newer = listed("Lumen 2024", "lumen-2024", Some("Brightway"));
+        let t = name_only_target_with("Lumen 2023", Some("Brightway"), &installed(vec![newer]));
+        assert!(is_exact_with_version("Lumen 2023", &t));
+        let mut out = Vec::new();
+        scan_software_root(Hive::CurrentUser, &keys.0, &t, false, &mut out);
+        assert_eq!(conf(&out, "Lumen 2023"), Some(Confidence::High), "{out:?}");
+    }
+
+    #[test]
+    fn the_vendors_key_is_not_taken_whole_while_another_program_has_the_name() {
+        let keys = TestKey(format!(r"Software\OxidizeNameInUse{}", std::process::id()));
+        set_test_value(&format!(r"{}\Brightway\Lumen", keys.0), "theme", "dark");
+        // The program that stays records no publisher.
+        let stays = listed("Lumen", "stays", None);
+        let t = name_only_target_with("Lumen Pro", Some("Brightway"), &installed(vec![stays]));
+        assert!(t.name_in_use);
+        let mut out = Vec::new();
+        scan_software_root(Hive::CurrentUser, &keys.0, &t, true, &mut out);
+        let vendor = format!(r"{}\Brightway", keys.0);
+        assert!(
+            !out.iter().any(|l| l
+                .subpath
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&vendor))),
+            "{out:?}"
+        );
+        assert!(
+            out.iter().all(|l| l.confidence != Confidence::High),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn another_version_of_the_program_is_another_program() {
         let root = crate::backup::TestDir::new("oxidize_other_version_test");
         let keys = TestKey(format!(
@@ -6725,16 +7042,141 @@ mod tests {
     fn one_shared_word_does_not_make_the_install_folder_the_programs_own() {
         let mut t = name_target("Halvern Photo Studio", Some("Halvern"));
         t.install_location = Some(PathBuf::from(r"D:\Photo"));
-        assert!(!install_folder_named("Photo", &t));
-        assert_eq!(install_folder_score("Photo", &t).0, Confidence::Medium);
+        assert!(!install_folder_named(Path::new(r"D:\Photo"), &t));
+        assert_eq!(
+            install_folder_score(Path::new(r"D:\Photo"), &t).0,
+            Confidence::Medium
+        );
         assert_eq!(own_install_folder(&t), None);
         for own in ["Halvern Photo Studio", "Photo Studio", "PhotoStudio"] {
-            assert!(install_folder_named(own, &t), "{own}");
+            assert!(install_folder_named(Path::new(own), &t), "{own}");
         }
         // The exact name stays the program's own where the vendor is shared.
         let mut corvane = name_target("Corvane", Some("Corvane Inc."));
         corvane.vendor_is_shared = true;
-        assert!(install_folder_named("Corvane", &corvane));
+        assert!(install_folder_named(Path::new("Corvane"), &corvane));
+    }
+
+    #[test]
+    fn a_folder_name_cut_down_to_one_word_needs_the_publishers_folder_above() {
+        for (name, publisher, alone, under) in [
+            (
+                "Halvern Photo Studio",
+                "Halvern Studio",
+                r"D:\Photo",
+                r"D:\Halvern\Photo",
+            ),
+            ("Halvern Photo", "Halvern", r"D:\Photo", r"D:\Halvern\Photo"),
+            ("Example Games", "Example", r"D:\Games", r"D:\Example\Games"),
+        ] {
+            let t = name_target(name, Some(publisher));
+            assert_eq!(
+                install_folder_score(Path::new(alone), &t).0,
+                Confidence::Medium,
+                "{name} at {alone}"
+            );
+            assert_eq!(
+                install_folder_score(Path::new(under), &t).0,
+                Confidence::High,
+                "{name} at {under}"
+            );
+        }
+        for (name, publisher, alone, under) in [
+            (
+                "Example Games",
+                "Example",
+                r"D:\Old Games",
+                r"D:\Example\Old Games",
+            ),
+            ("XY Games", "XY", r"D:\Games", r"D:\XY\Games"),
+            (
+                "Halvern Photo",
+                "The Halvern Company",
+                r"D:\Photo",
+                r"D:\Halvern\Photo",
+            ),
+        ] {
+            let t = name_target(name, Some(publisher));
+            assert!(
+                !install_folder_named(Path::new(alone), &t),
+                "{name} at {alone}"
+            );
+            assert!(
+                install_folder_named(Path::new(under), &t),
+                "{name} at {under}"
+            );
+        }
+        // A program named in one word keeps its folder anywhere.
+        let lumen = name_target("Lumen", Some("Brightway"));
+        assert!(install_folder_named(Path::new(r"D:\Lumen"), &lumen));
+    }
+
+    #[test]
+    fn a_program_that_records_only_its_uninstaller_shares_the_folder() {
+        let root = crate::backup::TestDir::new("oxidize_uninstaller_only_test");
+        let lumen_dir = root.join("Lumen");
+        let quill_dir = lumen_dir.join("plugins").join("quill");
+        fs::create_dir_all(&quill_dir).unwrap();
+        fs::write(quill_dir.join("uninst.exe"), b"").unwrap();
+        fs::write(lumen_dir.join("uninst.exe"), b"").unwrap();
+        let quoted = |p: PathBuf| format!("\"{}\"", p.display());
+        let mut lumen = listed("Lumen", "lumen", Some("Brightway"));
+        lumen.install_location = Some(lumen_dir.display().to_string());
+        lumen.uninstall_string = Some(quoted(lumen_dir.join("uninst.exe")));
+        let own = (lumen.registry_key.clone(), lumen.source);
+        let t = name_target("Lumen", Some("Brightway"));
+        let mut quill = listed("Quill", "quill", None);
+        quill.uninstall_string = Some(quoted(quill_dir.join("uninst.exe")));
+        let others = other_program_install_dirs(Some(&own), &[lumen.clone(), quill]);
+        assert!(shared_install_folder(&lumen_dir, &t, &others, &[]));
+        // Lumen's own uninstaller repeated by another entry, and msiexec, say nothing.
+        let mut through_host = listed("Quill Extra", "quill-extra", None);
+        through_host.uninstall_string = lumen.uninstall_string.clone();
+        let mut msi = listed("Glide", "glide", None);
+        msi.uninstall_string = Some("MsiExec.exe /X{00000000-0000-0000-0000-000000000000}".into());
+        let others = other_program_install_dirs(Some(&own), &[lumen, through_host, msi]);
+        assert!(!shared_install_folder(&lumen_dir, &t, &others, &[]));
+    }
+
+    #[test]
+    fn a_publisher_written_apart_carries_the_brand() {
+        let notes = listed(
+            "Halvern Notes",
+            "halvern-notes",
+            Some("Bright Way Software"),
+        );
+        assert!(others_carry(
+            "brightway",
+            None,
+            std::slice::from_ref(&notes)
+        ));
+        let other = listed("Halvern Notes", "halvern-notes", Some("Halvern"));
+        assert!(!others_carry("brightway", None, &[other]));
+    }
+
+    #[test]
+    fn a_piece_of_the_publishers_name_proves_no_brand() {
+        for publisher in ["Nordlicht Labs", "Nordlicht Backup GmbH", "Backupland GmbH"] {
+            let mut t = name_target("Backup Wizard", Some(publisher));
+            t.brand = Some("backup".to_string());
+            t.brand_alone = true;
+            assert_eq!(proving_brand(&t), None, "{publisher}");
+        }
+        let mut t = name_target("Brightway Player", Some("Bright Way Software"));
+        t.brand = Some("brightway".to_string());
+        t.brand_alone = true;
+        assert_eq!(proving_brand(&t), Some("brightway"));
+        for (publisher, brand) in [
+            ("Bright Way B.V.", "brightway"),
+            ("BrightWay Software", "bright"),
+            ("ExampleSoft", "example"),
+            ("The Nordlicht Company", "nordlicht"),
+        ] {
+            let mut t = name_target("Player", Some(publisher));
+            t.brand = Some(brand.to_string());
+            t.brand_alone = true;
+            assert_eq!(proving_brand(&t), Some(brand), "{publisher}");
+        }
     }
 
     #[test]
