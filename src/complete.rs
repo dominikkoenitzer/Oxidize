@@ -352,6 +352,8 @@ pub trait Pc {
     }
     /// Wait until the uninstaller is done: its entry gone and nothing that looks like it running. `Ran::gone` takes the answer and looks at the protected list again.
     fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan, started: &Started) -> Done;
+    /// Does `remove` only list what would go? A dry run asks before it calls it.
+    fn only_lists(&self) -> bool;
     /// Remove the items, with a backup unless told otherwise.
     fn remove(&self, items: &[Leftover], label: &str) -> anyhow::Result<DeletionOutcome>;
     /// Remove items found only after `earlier`, into its backup when it
@@ -421,6 +423,9 @@ impl Outcome {
         self.vendor.runs() && self.verdict.still_installed && self.error.is_none()
     }
 }
+
+/// Why a dry run stops when the removal under it would really remove.
+const NOT_A_DRY_RUN: &str = "Nothing was removed: this dry run was set up to remove for real.";
 
 /// Remove `program` completely: scan its footprint, close its processes,
 /// run its uninstaller only when needed, remove everything at `opts.level`
@@ -506,7 +511,11 @@ pub fn remove_completely(
             .flatten();
         out.report = full.unwrap_or_default();
         out.selected = at_level(&out.report, opts.level);
-        out.removal = pc.remove(&out.selected, &program.display_name).ok();
+        if pc.only_lists() {
+            out.removal = pc.remove(&out.selected, &program.display_name).ok();
+        } else {
+            out.error = Some(NOT_A_DRY_RUN.to_string());
+        }
         out.seconds = start.elapsed().as_secs_f64();
         return out;
     }
@@ -744,6 +753,10 @@ pub struct ThisPc {
 }
 
 impl Pc for ThisPc {
+    fn only_lists(&self) -> bool {
+        self.safety.dry_run
+    }
+
     fn scan(&self, target: &ScanTarget, installed: bool) -> ScanReport {
         scanner::scan(target, installed)
     }
@@ -886,6 +899,8 @@ mod tests {
         no_backup: bool,
         /// The removal fails with an access-denied system error under a context.
         denied: bool,
+        /// `remove` only lists.
+        dry_run: bool,
         /// Backups made so far.
         backups: RefCell<usize>,
         calls: RefCell<Vec<String>>,
@@ -910,6 +925,7 @@ mod tests {
                 shows_once_gone: RefCell::new(Vec::new()),
                 no_backup: false,
                 denied: false,
+                dry_run: false,
                 backups: RefCell::new(0),
                 calls: RefCell::new(Vec::new()),
             }
@@ -949,6 +965,10 @@ mod tests {
     }
 
     impl Pc for FakePc {
+        fn only_lists(&self) -> bool {
+            self.dry_run
+        }
+
         fn scan(&self, target: &ScanTarget, installed: bool) -> ScanReport {
             self.calls.borrow_mut().push(format!("scan {installed}"));
             // A scan of an installed program leaves its own entry out.
@@ -1071,6 +1091,13 @@ mod tests {
             self.calls
                 .borrow_mut()
                 .push(format!("remove {}", items.len()));
+            if self.dry_run {
+                return Ok(DeletionOutcome {
+                    attempted: items.len(),
+                    dry_run: true,
+                    ..DeletionOutcome::default()
+                });
+            }
             if self.no_backup {
                 return Err(anyhow::Error::new(BackupRefused {
                     reason: "Access is denied. (os error 5)".to_string(),
@@ -1314,6 +1341,7 @@ mod tests {
         let mut pc = FakePc::new(per_user_footprint());
         pc.windowless = vec![100];
         pc.may_end = vec![helper()];
+        pc.dry_run = true;
         let p = program(Hive::CurrentUser);
         let opts = Options {
             dry_run: true,
@@ -1633,7 +1661,8 @@ mod tests {
         let mut o = opts(Confidence::High);
         let real = remove_completely(&pc, &p, &target(), &plan(false), &o).vendor;
         o.dry_run = true;
-        let pc = FakePc::new(per_user_footprint());
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.dry_run = true;
         *pc.installed.borrow_mut() = false;
         let dry = remove_completely(&pc, &p, &target(), &plan(false), &o).vendor;
         assert_eq!(dry, real);
@@ -1749,6 +1778,7 @@ mod tests {
         let stop = "The uninstaller was not started: C:\\Apps\\Example holds or lies in C:\\Apps\\Example\\Keep, which is on the protected list, and the uninstaller could delete it. What happens to C:\\Apps\\Example\\Keep is the user's decision.";
         let mut pc = FakePc::new(per_user_footprint());
         pc.stop = Some(stop.to_string());
+        pc.dry_run = true;
         let p = program(Hive::CurrentUser);
         let mut o = opts(Confidence::High);
         o.use_uninstaller = true;
@@ -1761,6 +1791,7 @@ mod tests {
         skip.dry_run = true;
         let pc2 = FakePc {
             stop: Some(stop.to_string()),
+            dry_run: true,
             ..FakePc::new(per_user_footprint())
         };
         let out = remove_completely(
@@ -1772,12 +1803,8 @@ mod tests {
         );
         assert_eq!(out.would_stop.is_some(), out.vendor.runs());
         // The real run does not take the dry run's word: it starts the uninstaller, which looks itself.
-        // On a PC of its own, since the stand-in's dry run takes the items away.
         o.dry_run = false;
-        let pc = FakePc {
-            stop: Some(stop.to_string()),
-            ..FakePc::new(per_user_footprint())
-        };
+        pc.dry_run = false;
         let out = remove_completely(&pc, &p, &target(), &plan(false), &o);
         assert!(pc.calls().contains(&"uninstall".to_string()));
         assert!(out.would_stop.is_none());
@@ -1816,8 +1843,34 @@ mod tests {
     }
 
     #[test]
-    fn a_dry_run_lists_every_item_and_changes_nothing() {
+    fn a_dry_run_over_a_removal_that_is_not_one_removes_nothing() {
         let pc = FakePc::new(per_user_footprint());
+        let p = program(Hive::CurrentUser);
+        let mut o = opts(Confidence::High);
+        o.dry_run = true;
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &o);
+        assert_eq!(out.error.as_deref(), Some(NOT_A_DRY_RUN));
+        assert!(out.removal.is_none(), "{out:?}");
+        assert!(!pc.calls().iter().any(|c| c.starts_with("remove")));
+        assert_eq!(pc.items.borrow().len(), 3);
+        // The real one says what its safety settings say.
+        for dry_run in [true, false] {
+            let pc = ThisPc {
+                safety: SafetyContext {
+                    dry_run,
+                    make_backups: false,
+                    keep_emptied_parents: false,
+                },
+                quiet: true,
+            };
+            assert_eq!(pc.only_lists(), dry_run);
+        }
+    }
+
+    #[test]
+    fn a_dry_run_lists_every_item_and_changes_nothing() {
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.dry_run = true;
         let p = program(Hive::CurrentUser);
         let mut o = opts(Confidence::Medium);
         o.dry_run = true;
@@ -1826,6 +1879,8 @@ mod tests {
         // The fake's remove is the dry-run path of the real one; nothing
         // was closed and no uninstaller ran.
         assert_eq!(pc.calls(), ["scan false", "remove 3"]);
+        assert_eq!(pc.items.borrow().len(), 3);
+        assert!(*pc.installed.borrow());
         let pids: Vec<u32> = out.would_close.iter().map(|p| p.pid).collect();
         assert_eq!(pids, [100]);
         assert!(!out.complete());

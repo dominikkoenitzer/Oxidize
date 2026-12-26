@@ -3115,14 +3115,6 @@ fn take_vendor_key(
         ));
         return;
     }
-    if target.name_in_use {
-        out.push(Leftover::reg_key(
-            hive,
-            path,
-            Confidence::Medium,
-            "the vendor's key, another installed program has the name",
-        ));
-    }
     take_own_subkeys(hive, path, vendor, target, 1, out);
 }
 
@@ -7246,6 +7238,30 @@ mod tests {
             out.iter().all(|l| l.confidence != Confidence::High),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn another_products_subkey_stays_when_a_program_with_the_name_is_installed() {
+        let keys = TestKey(format!(
+            r"Software\OxidizeSharedVendor{}",
+            std::process::id()
+        ));
+        let vendor = format!(r"{}\Brightway", keys.0);
+        for product in ["Lumen", "Quillmark"] {
+            set_test_value(&format!(r"{vendor}\{product}"), "theme", "dark");
+        }
+        let stays = listed("Lumen", "stays", None);
+        let t = name_only_target_with("Lumen Pro", Some("Brightway"), &installed(vec![stays]));
+        let mut out = Vec::new();
+        take_vendor_key(Hive::CurrentUser, &vendor, "Brightway", &t, &mut out);
+        // Whatever level is chosen, neither the vendor's key nor the other product's is on the list.
+        for kept in [vendor.clone(), format!(r"{vendor}\Quillmark")] {
+            assert!(
+                out.iter()
+                    .all(|l| l.subpath.as_deref() != Some(kept.as_str())),
+                "{kept}: {out:?}"
+            );
+        }
     }
 
     #[test]

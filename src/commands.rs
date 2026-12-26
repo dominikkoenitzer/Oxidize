@@ -1539,6 +1539,10 @@ struct CliPc<'a> {
 }
 
 impl complete::Pc for CliPc<'_> {
+    fn only_lists(&self) -> bool {
+        self.g.dry_run
+    }
+
     fn scan(&self, target: &ScanTarget, installed: bool) -> ScanReport {
         match self.first.borrow_mut().take() {
             Some(snap) => scanner::scan_with(target, installed, &snap),

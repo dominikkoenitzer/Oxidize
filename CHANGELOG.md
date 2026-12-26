@@ -3,6 +3,10 @@
 ## Unreleased
 
 - A folder `%APPDATA%\<name>` whose publisher differs now waits for the user.
+- A vendor's registry key is no longer offered whole while another installed
+  program has the name of the one that goes. Only the subkeys that go with
+  the program are listed, each on its own proof. Before, `--medium` took the
+  key with the other program's settings in it.
 
 ## 0.2.23, 2026-12-09
 
