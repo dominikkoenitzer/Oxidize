@@ -20,7 +20,7 @@ use crate::registry;
 use crate::system;
 use crate::util::{self, normalize, significant_tokens};
 
-mod content;
+pub(crate) mod content;
 pub(crate) mod guards;
 mod links;
 mod records;
@@ -362,7 +362,10 @@ pub fn build_target_with(program: &Program, snap: &Snapshot) -> ScanTarget {
     } else {
         Vec::new()
     };
-    build_target_from(program, install_location, &other_installs, &runs, snap)
+    let target = build_target_from(program, install_location, &other_installs, &runs, snap);
+    // Looked into now, while the program is as it was: its uninstaller may run before the next scan.
+    install_look(&target);
+    target
 }
 
 /// `build_target` with what it reads from the system passed in: the install
@@ -393,6 +396,11 @@ fn build_target_from(
     }
     let own = (program.registry_key.clone(), program.source);
     target.registry = Some(own.clone());
+    target.version = program.display_version.clone();
+    target.entry_folders = recorded_files(program)
+        .iter()
+        .filter_map(|f| f.parent().map(Path::to_path_buf))
+        .collect();
     target.exe_names = own_exe_names(program, install_location.as_deref(), other_installs);
     target.install_location = install_location;
     target.other_installs = other_installs.to_vec();
@@ -435,6 +443,7 @@ fn build_target_from(
 
 /// Look into the vendor's folders the target counts as the program's: one that holds something nobody vouches for is asked about from now on, and nothing is proven by lying in it. An answer never turns back.
 fn as_it_is_now(target: &mut ScanTarget) {
+    target.look = OnceLock::new();
     if let Some(dir) = target.vendor_dir.take() {
         if vendor_folder_strangers(&dir, target).is_empty() {
             target.vendor_dir = Some(dir);
@@ -953,6 +962,154 @@ fn brand_is_whole(target: &ScanTarget) -> bool {
         || content::brand_is_whole_name(brand, &split)
 }
 
+/// How many files and folders of an install folder are looked at. One that holds more is asked about.
+const LOOK_ENTRIES: usize = 100_000;
+
+/// What the install folder holds that may be a person's: this scan's look and the first one together.
+fn install_look(target: &ScanTarget) -> Arc<content::InstallLook> {
+    target
+        .look
+        .get_or_init(|| {
+            let Some(loc) = target.install_location.as_deref() else {
+                return Arc::default();
+            };
+            let earlier = target.first_look.get();
+            let look = look_into(
+                loc,
+                target,
+                earlier,
+                &system::persons_folders(),
+                LOOK_ENTRIES,
+            );
+            let look = match earlier {
+                Some(earlier) => look.with_earlier(earlier),
+                None => look,
+            };
+            Arc::new(
+                target
+                    .first_look
+                    .get_or_init(|| look.clone())
+                    .clone()
+                    .with_earlier(&look),
+            )
+        })
+        .clone()
+}
+
+/// The look itself. `persons` are the folders whose content a person arranges, `most` how many entries are looked at. No link is followed: a removal takes the link alone.
+fn look_into(
+    loc: &Path,
+    target: &ScanTarget,
+    earlier: Option<&content::InstallLook>,
+    persons: &[PathBuf],
+    most: usize,
+) -> content::InstallLook {
+    let open = |why: &str| content::InstallLook {
+        stays_open: Some(why.to_string()),
+        ..content::InstallLook::default()
+    };
+    if !loc.is_dir() {
+        return content::InstallLook::default();
+    }
+    if within_any(loc, persons) {
+        return open("the install folder lies among your own files");
+    }
+    let mut files = Vec::new();
+    let mut folders = Vec::new();
+    let mut seen = 0;
+    let mut stack = vec![(loc.to_path_buf(), String::new())];
+    while let Some((dir, above)) = stack.pop() {
+        let unread = || open("the install folder holds something that cannot be read");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return unread();
+        };
+        for entry in entries {
+            seen += 1;
+            if seen > most {
+                return open("the install folder holds too many files to look through");
+            }
+            let Ok(entry) = entry else { return unread() };
+            let Ok(ft) = entry.file_type() else {
+                return unread();
+            };
+            let path = format!("{above}{}", entry.file_name().to_string_lossy());
+            if ft.is_dir() {
+                stack.push((entry.path(), format!("{path}\\")));
+                folders.push(path);
+            } else if ft.is_file() {
+                let md = entry.metadata().ok();
+                files.push(content::FileSeen {
+                    path,
+                    size: md.as_ref().map_or(0, |m| m.len()),
+                    created: md.as_ref().and_then(|m| m.created().ok()),
+                    modified: md.as_ref().and_then(|m| m.modified().ok()),
+                });
+            }
+        }
+    }
+    let own = own_folders_below(loc, target, &folders);
+    let named = |stem: &str| is_exact_with_version(stem, target);
+    let none = content::Shipped::new();
+    let shipped = earlier.map_or(&none, |e| &e.shipped);
+    content::persons_files(&files, &own, named, shipped)
+}
+
+/// The folders below the install folder that the program's entry names, itself among them as "": where the uninstaller and the icon lie, and the folders of its versions.
+fn own_folders_below(loc: &Path, target: &ScanTarget, folders: &[String]) -> BTreeSet<String> {
+    let key = norm_path_key(loc);
+    let mut own: BTreeSet<String> = target
+        .entry_folders
+        .iter()
+        .map(|f| norm_path_key(f))
+        .filter_map(|f| f.strip_prefix(&format!("{key}\\")).map(str::to_string))
+        .collect();
+    own.insert(String::new());
+    let version = target.version.as_deref().unwrap_or_default();
+    let first: Vec<String> = folders
+        .iter()
+        .filter(|f| !f.contains('\\'))
+        .cloned()
+        .collect();
+    own.extend(
+        first
+            .iter()
+            .filter(|f| content::version_folder(f, version, &first))
+            .map(|f| f.to_lowercase()),
+    );
+    own
+}
+
+/// An install folder that may hold a person's files is asked about, and so is each folder that holds it, whatever found them.
+fn ask_about_install_folder(items: &mut [Leftover], target: &ScanTarget) {
+    let Some(loc) = target.install_location.as_deref().map(norm_path_key) else {
+        return;
+    };
+    let mut around = items
+        .iter_mut()
+        .filter(|l| l.kind == LeftoverKind::Directory)
+        .map(|l| (norm_path_key(Path::new(&l.path)), l))
+        .filter(|(key, _)| holds_install(key, &loc))
+        .peekable();
+    if around.peek().is_none() {
+        return;
+    }
+    let look = install_look(target);
+    let mut names = look.persons.clone();
+    names.extend(look.stays_open.clone());
+    for (key, item) in around {
+        let asked = item.held.as_ref().is_some_and(|h| h.asks());
+        let known = item.held.iter().flat_map(|h| h.names.iter().cloned());
+        item.held = Some(Arc::new(Held {
+            names: known.chain(names.iter().cloned()).collect(),
+        }));
+        let Some(why) = look.reason() else { continue };
+        if item.confidence == Confidence::High || (key == loc && !asked) {
+            item.confidence = item.confidence.max(Confidence::Medium);
+            item.reason = why;
+        }
+    }
+}
+
 /// Is the recorded install folder the program's own? Its path has to be
 /// below an install root, nothing another program records may be in it, and
 /// it or a folder on the way down has to carry the brand: `Vendor\Versions\
@@ -1407,6 +1564,10 @@ pub fn name_target(name: &str, publisher: Option<&str>) -> ScanTarget {
         install_vouched: false,
         vendor_dir: None,
         vendor_dir_asked: None,
+        version: None,
+        entry_folders: Vec::new(),
+        first_look: Arc::default(),
+        look: OnceLock::new(),
         shorter_namesakes: Vec::new(),
         name_in_use: false,
         namesakes: Vec::new(),
@@ -2581,6 +2742,20 @@ fn lower_what_is_asked_about(items: &mut [Leftover]) {
     }
 }
 
+/// Does the scan ask about the folder `dir`, for what is in it, and take no surer look at it? Then what leads into it may lead to something that stays.
+pub fn is_asked_about(dir: &Path, items: &[Leftover]) -> bool {
+    let key = norm_path_key(dir);
+    let mut sure = false;
+    let mut asked = false;
+    for item in items.iter().filter(|l| l.kind == LeftoverKind::Directory) {
+        if holds_install(&norm_path_key(Path::new(&item.path)), &key) {
+            sure |= item.confidence == Confidence::High;
+            asked |= item.held.as_ref().is_some_and(|h| h.asks());
+        }
+    }
+    asked && !sure
+}
+
 /// Flag product-matching children of `parent`, never `parent` itself. A
 /// child counts by the key rule, so the folders of the vendor's other
 /// channels and test builds stay, and a child that is or holds another
@@ -3038,6 +3213,7 @@ fn scan_filesystem(target: &ScanTarget, snap: &Snapshot) -> Vec<Leftover> {
     }
     let mut out: Vec<Leftover> = run_all(jobs).into_iter().flatten().collect();
     demote_vendor_folders_in_use(&mut out, snap);
+    ask_about_install_folder(&mut out, target);
     lower_what_is_asked_about(&mut out);
 
     dedupe_by_path(&mut out);
@@ -4086,6 +4262,7 @@ pub fn scan_with(target: &ScanTarget, installed: bool, snap: &Snapshot) -> ScanR
         .cloned()
         .collect();
     no_proof_inside_others(&mut items, target, &installs);
+    ask_about_install_folder(&mut items, target);
     lower_what_is_asked_about(&mut items);
 
     // Link types and shortcuts that lead into a folder this scan removes
@@ -4094,7 +4271,12 @@ pub fn scan_with(target: &ScanTarget, installed: bool, snap: &Snapshot) -> ScanR
         .iter()
         .filter(|l| l.kind == LeftoverKind::Directory && l.confidence == Confidence::High)
         .map(|l| PathBuf::from(&l.path))
-        .chain(owned_folders(target).into_iter().map(Path::to_path_buf))
+        .chain(
+            owned_folders(target)
+                .into_iter()
+                .filter(|dir| !is_asked_about(dir, &items))
+                .map(Path::to_path_buf),
+        )
         .collect();
     if !removed.is_empty() {
         handlers.append(&mut shortcuts);
@@ -6320,6 +6502,182 @@ mod tests {
         let conf: Vec<_> = items.iter().map(|l| l.confidence).collect();
         use Confidence::{High, Medium};
         assert_eq!(conf, [Medium, Medium, Medium, High]);
+    }
+
+    /// A program Quillmark installed in a folder of its own, its files changed on one day.
+    struct Quillmark {
+        base: crate::backup::TestDir,
+        target: ScanTarget,
+    }
+
+    impl Quillmark {
+        fn new(tag: &str, files: &[&str]) -> Quillmark {
+            let base = crate::backup::TestDir::new(&format!("oxidize_install_look_{tag}"));
+            let mut target = name_target("Quillmark", Some("Example Studio"));
+            target.install_location = Some(base.join("Example Studio").join("Quillmark"));
+            let q = Quillmark { base, target };
+            q.write("quillmark.exe", 10);
+            for file in files {
+                q.write(file, 10);
+            }
+            q
+        }
+
+        fn path(&self, file: &str) -> PathBuf {
+            let loc = self.target.install_location.clone().unwrap();
+            file.split('\\').fold(loc, |dir, part| dir.join(part))
+        }
+
+        /// Write a file that was changed `days` before a fixed day.
+        fn write(&self, file: &str, days: u64) {
+            let path = self.path(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "x").unwrap();
+            let at = std::time::Duration::from_secs(1_700_000_000 - days * 86_400);
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + at).unwrap();
+        }
+
+        /// The next scan of the same target: the folders it lists, how sure and why.
+        fn scan(&mut self) -> Vec<Leftover> {
+            as_it_is_now(&mut self.target);
+            let snap = installed_under(vec![self.base.to_path_buf()], Vec::new());
+            scan_filesystem(&self.target, &snap)
+        }
+
+        fn install_folder(&mut self) -> (Confidence, String) {
+            let loc = self.path("");
+            let found = self.scan();
+            let item = found
+                .iter()
+                .find(|l| system::path_under(&loc, Path::new(&l.path)));
+            let item = item.unwrap_or_else(|| panic!("{found:?}"));
+            (item.confidence, item.reason.clone())
+        }
+    }
+
+    #[test]
+    fn an_install_folder_with_a_persons_files_is_asked_about() {
+        let mut q = Quillmark::new("plan", &[r"help\index.html"]);
+        assert_eq!(q.install_folder().0, Confidence::High);
+        q.write(r"My Projects\plan.odt", 1);
+        let (conf, why) = q.install_folder();
+        assert_eq!(conf, Confidence::Medium);
+        assert!(why.contains(r"My Projects\plan.odt"), "{why}");
+        q.write("drawing.qmk", 1);
+        assert!(q.install_folder().1.contains("and 1 more"));
+    }
+
+    #[test]
+    fn logs_and_settings_do_not_make_the_install_folder_a_question() {
+        let mut q = Quillmark::new("logs", &[]);
+        for file in ["quillmark.log", "quillmark.ini", "settings.json"] {
+            q.write(file, 1);
+        }
+        assert_eq!(q.install_folder().0, Confidence::High);
+    }
+
+    #[test]
+    fn no_other_proof_lifts_an_install_folder_with_a_persons_files() {
+        let mut q = Quillmark::new("proofs", &[]);
+        q.write("notes.txt", 1);
+        q.target.install_vouched = true;
+        q.target.vendor_dir = Some(q.base.join("Example Studio"));
+        let found = q.scan();
+        assert!(!found.is_empty());
+        for item in &found {
+            assert_eq!(item.confidence, Confidence::Medium, "{item:?}");
+        }
+        let own = own_install_folder(&q.target).unwrap();
+        assert!(is_asked_about(own, &found));
+        // With nothing of a person's in it, it goes, and nothing asks.
+        let mut q = Quillmark::new("proofs_clean", &[]);
+        q.target.install_vouched = true;
+        let found = q.scan();
+        assert!(!is_asked_about(
+            own_install_folder(&q.target).unwrap(),
+            &found
+        ));
+    }
+
+    #[test]
+    fn after_the_uninstaller_only_what_was_known_as_shipped_goes() {
+        let mut q = Quillmark::new("after_help", &[r"help\index.html"]);
+        assert_eq!(q.install_folder().0, Confidence::High);
+        fs::remove_file(q.path("quillmark.exe")).unwrap();
+        assert_eq!(q.install_folder().0, Confidence::High);
+        // A target that never saw the program there knows nothing as shipped.
+        let mut late = q.target.clone();
+        late.first_look = Arc::default();
+        as_it_is_now(&mut late);
+        assert!(install_look(&late).reason().is_some());
+
+        let mut q = Quillmark::new("after_projects", &[]);
+        q.write(r"My Projects\drawing.qmk", 1);
+        assert_eq!(q.install_folder().0, Confidence::Medium);
+        fs::remove_file(q.path("quillmark.exe")).unwrap();
+        assert_eq!(q.install_folder().0, Confidence::Medium);
+        // The first look holds even when the file is gone since.
+        fs::remove_file(q.path(r"My Projects\drawing.qmk")).unwrap();
+        assert_eq!(q.install_folder().0, Confidence::Medium);
+    }
+
+    #[test]
+    fn an_install_folder_among_a_persons_files_or_too_big_to_read_is_asked_about() {
+        let q = Quillmark::new("among", &[r"help\index.html"]);
+        let loc = q.path("");
+        let look = |persons: &[PathBuf], most| look_into(&loc, &q.target, None, persons, most);
+        assert_eq!(look(&[], 100).reason(), None);
+        assert!(look(&[q.base.to_path_buf()], 100).reason().is_some());
+        assert_eq!(look(&[q.base.join("Else")], 100).reason(), None);
+        assert!(look(&[], 2).reason().unwrap().contains("too many"));
+        let gone = look_into(&loc.join("gone"), &q.target, None, &[], 100);
+        assert_eq!(gone.reason(), None);
+    }
+
+    #[test]
+    fn the_folders_a_person_keeps_files_in_are_known() {
+        let profile = env_dir("USERPROFILE").unwrap();
+        let folders = system::persons_folders();
+        for name in guards::PERSONS_FOLDERS {
+            let folder = profile.join(name).join("Quillmark");
+            assert!(within_any(&folder, &folders), "{name}");
+        }
+        assert!(!within_any(
+            &profile.join("AppData").join("Quillmark"),
+            &folders
+        ));
+    }
+
+    #[test]
+    fn a_folder_in_the_install_folder_that_cannot_be_read_is_asked_about() {
+        let q = Quillmark::new("unreadable", &[r"help\index.html"]);
+        let help = q.path("help");
+        let user = std::env::var("USERNAME").unwrap();
+        let rights = |args: [&str; 2]| {
+            let done = std::process::Command::new("icacls")
+                .arg(&help)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+        };
+        rights(["/deny", &format!("{user}:(RD)")]);
+        let look = look_into(&q.path(""), &q.target, None, &[], 100);
+        rights(["/remove:d", &user]);
+        assert!(look.reason().unwrap().contains("cannot be read"));
+    }
+
+    #[test]
+    fn the_folders_of_the_programs_entry_are_its_own() {
+        let mut q = Quillmark::new("entry", &[]);
+        q.target.version = Some("1.0.9".to_string());
+        q.target.entry_folders = vec![q.path("bin"), q.base.join("Else")];
+        let folders = ["bin", "app-1.0.9", "app-1.0.8", "My Tools"].map(String::from);
+        let own: Vec<String> = own_folders_below(&q.path(""), &q.target, &folders)
+            .into_iter()
+            .collect();
+        assert_eq!(own, ["", "app-1.0.8", "app-1.0.9", "bin"]);
     }
 
     /// A test's own folder right below `%LOCALAPPDATA%`, where programs keep

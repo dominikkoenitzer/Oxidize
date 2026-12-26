@@ -233,10 +233,23 @@ fn moved_folders(sid: &str, profile: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The folders a person keeps files in, of every account of this PC: Documents, the desktop, Downloads, pictures, music, films and the cloud folders.
+pub fn persons_folders() -> Vec<PathBuf> {
+    let mut out = read_known_folders(KnownSet::Persons);
+    let cloud = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"];
+    out.extend(cloud.iter().filter_map(|v| crate::scanner::env_dir(v)));
+    for account in account_profiles() {
+        let named = crate::scanner::guards::PERSONS_FOLDERS;
+        out.extend(named.iter().map(|name| account.profile.join(name)));
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 enum KnownSet {
     All,
     UserFiles,
+    Persons,
 }
 
 #[cfg(windows)]
@@ -296,7 +309,19 @@ fn read_known_folders(set: KnownSet) -> Vec<PathBuf> {
         FOLDERID_System,
         FOLDERID_SystemX86,
     ];
+    let persons = [
+        FOLDERID_Documents,
+        FOLDERID_Music,
+        FOLDERID_Pictures,
+        FOLDERID_Videos,
+        FOLDERID_SkyDrive,
+        FOLDERID_PublicDocuments,
+        FOLDERID_PublicMusic,
+        FOLDERID_PublicPictures,
+        FOLDERID_PublicVideos,
+    ];
     let ids: Vec<windows::core::GUID> = match set {
+        KnownSet::Persons => user_files.iter().chain(persons.iter()).copied().collect(),
         KnownSet::UserFiles => user_files.to_vec(),
         KnownSet::All => user_files.iter().chain(others.iter()).copied().collect(),
     };

@@ -220,7 +220,9 @@ pub fn vendor_step(
         .or_else(|| scanner::recorded_install_folder(program));
     let has_folder = match recorded.as_deref() {
         Some(loc) => {
-            scanner::own_install_folder(target).is_some()
+            // One that may hold a person's files stays until it is asked about.
+            scanner::own_install_folder(target)
+                .is_some_and(|own| !scanner::is_asked_about(own, footprint))
                 || high_dirs.any(|l| system::path_under(loc, Path::new(&l.path)))
         }
         None => high_dirs.next().is_some(),
@@ -2085,6 +2087,54 @@ mod tests {
             &machine(),
         );
         assert!(!step.runs(), "{step:?}");
+    }
+
+    /// The program's own folder with a person's file in it, as the scan lists it.
+    fn asked(path: &str) -> Leftover {
+        let mut item = dir(path, Confidence::Medium);
+        item.held = Some(std::sync::Arc::new(crate::model::Held {
+            names: ["plan.odt".to_string()].into(),
+        }));
+        item
+    }
+
+    #[test]
+    fn an_install_folder_with_a_persons_files_keeps_the_uninstaller() {
+        let p = program(Hive::CurrentUser);
+        let base = std::env::temp_dir().join("oxidize_no_such_folder");
+        let own = base.join("ExamplePlayer");
+        let mut t = target();
+        t.install_location = Some(own.clone());
+        let step = |item: Leftover| {
+            let items = [item];
+            vendor_step(&p, &plan(false), &t, &items, &machine())
+        };
+        assert!(!step(dir(&own.to_string_lossy(), Confidence::High)).runs());
+        assert!(step(asked(&own.to_string_lossy())).runs());
+        // Also when only the vendor's folder around it is listed.
+        assert!(step(asked(&base.to_string_lossy())).runs());
+    }
+
+    #[test]
+    fn a_folder_either_scan_asks_about_is_never_raised() {
+        let path = r"D:\Quillmark";
+        let report = |item: Leftover| ScanReport {
+            program_name: "Quillmark".to_string(),
+            installed: false,
+            items: vec![item],
+        };
+        for (before, after) in [
+            (dir(path, Confidence::High), asked(path)),
+            (asked(path), dir(path, Confidence::High)),
+            (asked(path), dir(path, Confidence::Medium)),
+        ] {
+            let mut rescan = report(after);
+            keep_proven(&mut rescan, &report(before));
+            assert_eq!(rescan.items[0].confidence, Confidence::Medium);
+        }
+        let mut rescan = report(dir(path, Confidence::Medium));
+        keep_proven(&mut rescan, &report(dir(path, Confidence::High)));
+        assert_eq!(rescan.items[0].confidence, Confidence::High);
     }
 
     #[test]

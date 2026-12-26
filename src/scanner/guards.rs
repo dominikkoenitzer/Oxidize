@@ -34,6 +34,17 @@ const PROFILE_FOLDERS: &[&str] = &[
     r"AppData\Local\Programs",
 ];
 
+/// Those of them a person keeps files in.
+pub(crate) const PERSONS_FOLDERS: &[&str] = &[
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Pictures",
+    "Music",
+    "Videos",
+    "OneDrive",
+];
+
 /// The folder in an account's profile where Oxidize keeps the backups.
 pub(super) const OWN_FOLDER: &str = r"AppData\Local\Oxidize";
 

@@ -3,9 +3,11 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
+
+use crate::scanner::content::InstallLook;
 
 /// Which registry hive an entry came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -562,6 +564,14 @@ pub struct ScanTarget {
     pub vendor_dir: Option<PathBuf>,
     /// The vendor's folder the install folder sits in, when something in it is not known to be the program's: it is asked about.
     pub vendor_dir_asked: Option<PathBuf>,
+    /// The version the uninstall entry records.
+    pub version: Option<String>,
+    /// The folders of the uninstaller and the icon the uninstall entry records.
+    pub entry_folders: Vec<PathBuf>,
+    /// The first look into the install folder, before anything ran, for every copy of this target.
+    pub(crate) first_look: Arc<OnceLock<InstallLook>>,
+    /// The look of the scan at hand.
+    pub(crate) look: OnceLock<Arc<InstallLook>>,
     /// The names of other installed programs made of only some of this
     /// program's words, sorted: the stable build's when this is its Beta. A
     /// folder or key named exactly so is theirs.
