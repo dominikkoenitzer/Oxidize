@@ -238,6 +238,12 @@ pub(crate) fn is_a_persons(sid: &str) -> bool {
     sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")
 }
 
+/// Is `listed` this account's number `own`, or the second entry Windows keeps for it after its profile failed to load once?
+fn is_own_number(listed: &str, own: &str) -> bool {
+    let listed = listed.to_ascii_lowercase();
+    listed.strip_suffix(".bak").unwrap_or(&listed) == own.to_ascii_lowercase()
+}
+
 /// What Windows' own setup leaves behind has the profile of a person and is nobody's.
 fn is_a_setup_profile(profile: &std::path::Path) -> bool {
     let name = profile
@@ -253,7 +259,7 @@ pub fn other_accounts(own: Option<&str>) -> OtherAccounts {
     const LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
     let others = enum_subkeys(Hive::LocalMachine, LIST)
         .into_iter()
-        .filter(|sid| is_a_persons(sid) && !own.is_some_and(|own| own.eq_ignore_ascii_case(sid)))
+        .filter(|sid| is_a_persons(sid) && !own.is_some_and(|own| is_own_number(sid, own)))
         .filter(|sid| {
             let key = format!(r"{LIST}\{sid}");
             read_string(Hive::LocalMachine, &key, "ProfileImagePath")
@@ -502,6 +508,9 @@ mod tests {
 
     #[test]
     fn only_the_account_of_a_person_counts_as_somebody() {
+        let own = "S-1-5-21-1-2-3-1001";
+        assert!(is_own_number(own, own) && is_own_number("S-1-5-21-1-2-3-1001.bak", own));
+        assert!(!is_own_number("S-1-5-21-1-2-3-1002.bak", own));
         for (sid, person) in [
             ("S-1-5-21-1-2-3-1001", true),
             ("S-1-12-1-1-2-3-4", true),

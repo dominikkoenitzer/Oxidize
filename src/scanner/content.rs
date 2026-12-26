@@ -188,6 +188,23 @@ pub(crate) fn persons_files(
     let newest = programs.iter().filter_map(|f| f.modified).max();
     let mut made: Vec<SystemTime> = programs.iter().filter_map(|f| f.created).collect();
     made.sort();
+    // An installer that writes for longer leaves no gap between its first and its last program file.
+    let mut all: Vec<SystemTime> = files.iter().filter_map(|f| f.created).collect();
+    all.sort();
+    let without_a_gap = |from: SystemTime, to: SystemTime| {
+        let (a, b) = (
+            all.partition_point(|t| *t < from),
+            all.partition_point(|t| *t <= to),
+        );
+        all[a..b]
+            .windows(2)
+            .all(|w| w[1].duration_since(w[0]).is_ok_and(|gap| gap <= ONE_GO))
+    };
+    let runs: Vec<(SystemTime, SystemTime)> = made
+        .windows(2)
+        .map(|w| (w[0], w[1]))
+        .filter(|(from, to)| without_a_gap(*from, *to))
+        .collect();
     let in_one_go = |at: SystemTime| {
         let i = made.partition_point(|m| *m < at);
         let near = |m: &SystemTime| {
@@ -195,14 +212,22 @@ pub(crate) fn persons_files(
                 .or_else(|e| Ok::<_, ()>(e.duration()))
                 .is_ok_and(|apart| apart <= ONE_GO)
         };
-        made.get(i).is_some_and(near) || (i > 0 && near(&made[i - 1]))
+        made.get(i).is_some_and(near)
+            || (i > 0 && near(&made[i - 1]))
+            || runs.iter().any(|(from, to)| (*from..=*to).contains(&at))
     };
+    let first_level: BTreeSet<String> = files
+        .iter()
+        .filter(|f| !f.path.contains('\\'))
+        .map(|f| f.path.to_lowercase())
+        .collect();
     let mut look = InstallLook::default();
     for f in files {
         let end = ending(&f.path);
         let times = f.created.zip(f.modified);
         let shipped = times.filter(|&(created, modified)| {
             earlier.get(&f.path) == Some(&(f.size, created, modified))
+                || kept_by_installer(&f.path.to_lowercase(), &first_level, own_folders)
                 || (newest.is_some_and(|n| modified <= n) && in_one_go(created))
         });
         if PERSONS_KINDS.contains(&end.as_str()) {
@@ -215,6 +240,41 @@ pub(crate) fn persons_files(
         }
     }
     look
+}
+
+/// Is `path`, in lower case, a record an installer or a runtime keeps for itself beside the program, known by its whole name and by what lies with it? `first_level` are the files right in the install folder.
+fn kept_by_installer(
+    path: &str,
+    first_level: &BTreeSet<String>,
+    own_folders: &BTreeSet<String>,
+) -> bool {
+    // The list `unins000.exe` works from, written last.
+    let uninstall_list = path
+        .strip_suffix(".dat")
+        .or_else(|| path.strip_suffix(".msg"))
+        .filter(|stem| {
+            stem.strip_prefix("unins")
+                .is_some_and(|n| n.len() == 3 && n.chars().all(|c| c.is_ascii_digit()))
+        })
+        .is_some_and(|stem| first_level.contains(&format!("{stem}.exe")));
+    // An updater that keeps each version in a folder of its own, and the packages they came from.
+    let updater = || {
+        first_level.contains("update.exe")
+            && own_folders
+                .iter()
+                .any(|f| f.starts_with("app-") && !f.contains('\\'))
+    };
+    let updaters = path == ".dead"
+        || path.strip_prefix(r"packages\").is_some_and(|name| {
+            !name.contains('\\')
+                && (matches!(name, "releases" | ".betaid") || name.ends_with(".nupkg"))
+        });
+    let compiled = path.ends_with(".pyc")
+        && folder_of(path)
+            .rsplit('\\')
+            .next()
+            .is_some_and(|f| f == "__pycache__");
+    uninstall_list || (updaters && updater()) || compiled
 }
 
 /// Is this file of a kind programs write for themselves, by its name and the folder it lies in?
@@ -375,6 +435,64 @@ mod tests {
     }
 
     const DAY: u64 = 86_400;
+
+    #[test]
+    fn the_uninstallers_own_list_is_not_a_persons() {
+        let list = file("unins000.dat", 1000, 1005);
+        let uninstaller = file("unins000.exe", 1000, 1000);
+        assert!(persons(&[program(), uninstaller.clone(), list.clone()]).is_empty());
+        // Without the uninstaller of that number, elsewhere, or by another name it is anybody's.
+        assert_eq!(persons(&[program(), list]), ["unins000.dat"]);
+        for path in [r"saves\unins000.dat", "unins1.dat", "uninstall.dat"] {
+            let f = file(path, 1000, 1005);
+            assert_eq!(persons(&[program(), uninstaller.clone(), f]), [path]);
+        }
+    }
+
+    #[test]
+    fn an_install_that_took_long_is_one_go_while_it_never_paused() {
+        let mut files = vec![program()];
+        files.extend((1..10).map(|i| file(&format!(r"data\{i}.pak"), 1000 + i * 30, 0)));
+        files.push(file(r"plugins\sea.dll", 1290, 0));
+        files.push(file("uninstall.exe", 1300, 0));
+        assert!(persons(&files).is_empty());
+        // What came after its last file, or was changed since, is not the installer's.
+        files.push(file("late.qmk", 1340, 0));
+        files.push(file(r"data\mine.qmk", 1100, 5));
+        assert_eq!(persons(&files), [r"data\mine.qmk", "late.qmk"]);
+        // A pause before the last program file, and nothing far from one is known.
+        let paused = [
+            program(),
+            file(r"data\1.pak", 1100, 0),
+            file("uninstall.exe", 1200, 0),
+        ];
+        assert_eq!(persons(&paused), [r"data\1.pak"]);
+    }
+
+    #[test]
+    fn what_an_updater_keeps_for_itself_is_not_a_persons() {
+        let late = |path| file(path, 5 * DAY, 5 * DAY);
+        let kept = [
+            late(r"packages\.betaId"),
+            late(r"packages\RELEASES"),
+            late(r"packages\quillmark-1.0.9-full.nupkg"),
+            late(".dead"),
+        ];
+        let with = |more: FileSeen, own: &[&str]| {
+            let mut files = vec![program(), file("Update.exe", 1000, 0), more];
+            files.extend(kept.iter().cloned());
+            look_with(&files, own, &Shipped::new()).persons
+        };
+        let own = ["", "app-1.0.9"];
+        assert!(with(program(), &own).is_empty());
+        assert_eq!(with(late(r"packages\plan.qmk"), &own).len(), 1);
+        // Without a folder for the version it is another kind of program.
+        assert_eq!(with(program(), &[""]).len(), 4);
+        // Compiled anew whenever a script runs.
+        assert!(persons(&[program(), late(r"lib\__pycache__\core.cpython-312.pyc")]).is_empty());
+        let script = r"lib\__pycache__\mine.py";
+        assert_eq!(persons(&[program(), late(script)]), [script]);
+    }
 
     #[test]
     fn a_persons_file_in_the_install_folder_is_found() {

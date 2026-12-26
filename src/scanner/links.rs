@@ -651,13 +651,21 @@ fn stale_uninstall_entry(
         .as_deref()
         .map(|i| as_path(i.split(',').next().unwrap_or(i)));
     let folder = entry.install_location.as_deref().map(as_path);
+    // A folder of its own that is still there: the program is installed, only its uninstaller is gone.
+    let has_its_own = folder
+        .as_deref()
+        .is_some_and(|f| f.is_absolute() && !system::path_under(f, loc) && exists(f));
     let points_in = [Some(uninstaller), icon, folder]
         .into_iter()
         .flatten()
         .any(|p| p.is_absolute() && system::path_under(&p, loc));
     points_in.then(|| {
         (
-            Confidence::High,
+            if has_its_own {
+                Confidence::Medium
+            } else {
+                Confidence::High
+            },
             "uninstall entry pointing to a missing file".to_string(),
         )
     })
@@ -1202,6 +1210,11 @@ mod tests {
             stale_uninstall_entry(&entry(Some(cached), None, Some(HOME)), loc, gone),
             want
         );
+        // Another program that is still in its own folder and only shows an icon from here.
+        let only_folder = |p: &Path| p == Path::new(r"C:\Program Files\Harbor");
+        let harbor = entry(Some(cached), Some(&icon), Some(r"C:\Program Files\Harbor"));
+        let found = stale_uninstall_entry(&harbor, loc, only_folder).unwrap();
+        assert_eq!(found.0, Confidence::Medium);
         // An uninstaller that is still there can do its job.
         assert!(stale_uninstall_entry(&entry(Some(&inside), None, None), loc, there).is_none());
         // Nothing points into the folder.

@@ -492,6 +492,20 @@ fn build_target_from(
         .iter()
         .filter_map(|f| f.parent().map(Path::to_path_buf))
         .collect();
+    // The program its icon is taken from, when that lies in the install folder.
+    target.entry_folders.extend(
+        program
+            .display_icon
+            .as_deref()
+            .map(icon_file)
+            .filter(|f| {
+                f.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"))
+                    && install_location
+                        .as_deref()
+                        .is_some_and(|loc| system::path_under(f, loc))
+            })
+            .and_then(|f| f.parent().map(Path::to_path_buf)),
+    );
     target.exe_names = own_exe_names(program, install_location.as_deref(), other_installs);
     target.install_location = install_location;
     target.other_installs = other_installs.to_vec();
@@ -507,7 +521,7 @@ fn build_target_from(
             target.namesakes.push(n);
         }
     }
-    target.name_in_use = !target.namesakes.is_empty();
+    target.name_in_use = !target.namesakes.is_empty() || store_app_has_the_name(&target, snap);
     target.kin_namesakes = kin_namesakes(&target, snap.programs());
     target.foldless_kin = foldless_kin(&target, snap.programs());
 
@@ -959,6 +973,22 @@ fn strangers_below(
             || content::own_with_helper(name, &target.display_name)
             || content::own_with_helper(name, &target.name_tokens.concat())
     };
+    // An older version an updater left beside the one that is installed, in the program's own folder.
+    let holds_versions = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|leaf| is_exact_product(leaf, target))
+        && loc
+            .and_then(|loc| loc.rsplit_once('\\'))
+            .is_some_and(|(up, _)| up == norm_path_key(dir));
+    let beside: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter(|_| holds_versions)
+        .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().to_string()))
+        .collect();
+    let version = target.version.as_deref().unwrap_or_default();
+    let older_version = |name: &str| content::version_folder(name, version, &beside);
     for entry in entries {
         let Ok(entry) = entry else {
             out.insert(format!("{above}(cannot be read)"));
@@ -985,7 +1015,10 @@ fn strangers_below(
                     strangers_below(&path, &format!("{shown}\\"), loc, target, out);
                     true
                 } else {
-                    content::made_anew(&name) || named(&name) || loc == Some(key.as_str())
+                    content::made_anew(&name)
+                        || named(&name)
+                        || loc == Some(key.as_str())
+                        || older_version(&name)
                 }
             }
             Err(_) => false,
@@ -1005,6 +1038,20 @@ fn may_be_shared(dir: &Path, target: &ScanTarget) -> bool {
     let own = ["USERPROFILE", "LOCALAPPDATA", "APPDATA"];
     let mut own = own.iter().filter_map(|v| env_dir(v));
     target.others_unread && !own.any(|profile| system::path_under(dir, &profile))
+}
+
+/// May another account have the same program for itself? Not known when its entries cannot be read, and not likely when the program was installed for everybody.
+fn another_copy_unread(target: &ScanTarget) -> bool {
+    target.others_unread
+        && target
+            .registry
+            .as_ref()
+            .is_none_or(|(_, source)| source.hive == Hive::CurrentUser)
+}
+
+/// May such a copy keep its data in the folder?
+fn another_copy_may_use(dir: &Path, target: &ScanTarget) -> bool {
+    another_copy_unread(target) && may_be_shared(dir, target)
 }
 
 /// How the scan lists the vendor's folder at `dir`, for the reason `sure` when everything in it is known and the brand proves it, and what it saw in it.
@@ -1301,6 +1348,20 @@ fn namesakes(target: &ScanTarget, programs: &[Program]) -> Vec<String> {
         })
         .map(|p| p.display_name.clone())
         .collect()
+}
+
+/// Does a Store app carry the product's name, or is it unknown which are installed? It may keep its data beside the program's.
+fn store_app_has_the_name(target: &ScanTarget, snap: &Snapshot) -> bool {
+    snap.store_apps().is_none_or(|apps| {
+        other_store_apps(target, apps).any(|a| {
+            rules::carries_name(
+                &target.name_tokens,
+                &target.display_name,
+                &a.display_name,
+                a.publisher.as_deref(),
+            )
+        })
+    })
 }
 
 /// Is another Windows Installer entry installed that records no folder at
@@ -1615,7 +1676,7 @@ fn name_only_target_from(name: &str, publisher: Option<&str>, snap: &Snapshot) -
         target.vendor_is_shared = vendor_is_shared(&target, snap);
         target.shorter_namesakes = shorter_namesakes(&target, snap.programs());
         target.namesakes = namesakes(&target, snap.programs());
-        target.name_in_use = !target.namesakes.is_empty();
+        target.name_in_use = !target.namesakes.is_empty() || store_app_has_the_name(&target, snap);
         target.kin_namesakes = kin_namesakes(&target, snap.programs());
         target.foldless_kin = foldless_kin(&target, snap.programs());
         return target;
@@ -1634,7 +1695,7 @@ fn name_only_target_from(name: &str, publisher: Option<&str>, snap: &Snapshot) -
     };
     target.shorter_namesakes = shorter_namesakes(&target, snap.programs());
     target.namesakes = namesakes(&target, snap.programs());
-    target.name_in_use = !target.namesakes.is_empty();
+    target.name_in_use = !target.namesakes.is_empty() || store_app_has_the_name(&target, snap);
     target.kin_namesakes = kin_namesakes(&target, snap.programs());
     target.foldless_kin = foldless_kin(&target, snap.programs());
     target
@@ -2466,20 +2527,21 @@ fn with_real_folders(mut dirs: Vec<PathBuf>, mine: &[PathBuf]) -> Vec<PathBuf> {
     dirs
 }
 
+/// The file an entry's icon is taken from. A quoted path may hold a comma; the index follows the quotes.
+fn icon_file(icon: &str) -> PathBuf {
+    let icon = util::expand_env_vars(icon);
+    let icon = icon.trim();
+    match icon.strip_prefix('"').and_then(|rest| rest.split_once('"')) {
+        Some((path, _)) => PathBuf::from(path),
+        None => PathBuf::from(icon.split(',').next().unwrap_or(icon).trim()),
+    }
+}
+
 /// The uninstallers and the icon a program records, as full paths, with the
 /// files a host program is handed (`rundll32 "...\x.dll",Uninstall`). An icon
 /// counts only for a program that records no install folder: launchers keep
 /// their games' icons. A file that is really gone tells nothing.
 fn recorded_files(p: &Program) -> Vec<PathBuf> {
-    // A quoted icon path may hold a comma; the index follows the quotes.
-    let icon_path = |i: &str| {
-        let i = util::expand_env_vars(i);
-        let i = i.trim();
-        match i.strip_prefix('"').and_then(|rest| rest.split_once('"')) {
-            Some((path, _)) => PathBuf::from(path),
-            None => PathBuf::from(i.split(',').next().unwrap_or(i).trim()),
-        }
-    };
     let commands: Vec<&str> = [
         p.uninstall_string.as_deref(),
         p.quiet_uninstall_string.as_deref(),
@@ -2501,7 +2563,7 @@ fn recorded_files(p: &Program) -> Vec<PathBuf> {
                 .as_deref()
                 .is_none_or(|l| l.trim().is_empty())
         })
-        .map(icon_path)
+        .map(icon_file)
         .into_iter()
         .chain(commands.iter().flat_map(|c| system::command_programs(c)))
         .chain(handed)
@@ -2938,12 +3000,14 @@ fn flag_product_children(
                 continue;
             }
             if let Some((conf, reason)) = key_names_product(&cname, target) {
-                let conf = if unproven {
+                let path = child.path();
+                let shared = another_copy_may_use(&path, target);
+                let conf = if unproven || shared {
                     conf
                 } else {
                     under_publisher(&cname, target, conf)
                 };
-                push_dir_leftover(out, child.path(), conf, format!("{reason}, {note}"), roots);
+                push_dir_leftover(out, path, conf, format!("{reason}, {note}"), roots);
             }
         }
     }
@@ -3151,6 +3215,7 @@ fn scan_children(
                 push_dir_leftover(out, path, conf, reason, roots);
             } else if matches_publisher(&name, target) {
                 let note = format!("in vendor folder {name}");
+                let before = out.len();
                 flag_product_children(
                     &path,
                     target,
@@ -3160,6 +3225,14 @@ fn scan_children(
                     &note,
                     roots,
                 );
+                if desktop {
+                    for item in &mut out[before..] {
+                        let conf = item.confidence.max(Confidence::Medium);
+                        let reason = std::mem::take(&mut item.reason);
+                        (item.confidence, item.reason) =
+                            by_name_alone(Path::new(&item.path), target, conf, reason);
+                    }
+                }
             } else if houses_other || contains_install {
                 // Another program is installed inside, and the folder is not
                 // the vendor's, so it is shared whatever its name says:
@@ -3597,7 +3670,8 @@ fn scan_software_root(
             let proves = publisher_proves(&child, target);
             for grand in registry::enum_subkeys(hive, &child_path) {
                 if let Some((conf, reason)) = key_names_product(&grand, target) {
-                    let conf = if proves {
+                    let shared = hive == Hive::LocalMachine && another_copy_unread(target);
+                    let conf = if proves && !shared {
                         under_publisher(&grand, target, conf)
                     } else {
                         conf
@@ -3789,7 +3863,11 @@ fn take_own_subkeys(
         }
         let sub = format!("{path}\\{name}");
         if let Some((conf, why)) = key_names_product(&name, target) {
-            let conf = under_publisher(&name, target, conf);
+            let conf = if hive == Hive::LocalMachine && another_copy_unread(target) {
+                conf
+            } else {
+                under_publisher(&name, target, conf)
+            };
             let why = format!("{why}, in vendor key {vendor}");
             take_product_key(hive, &sub, target, conf, &why, depth, out);
         } else if holds_others(hive, &sub, target) {
@@ -6830,6 +6908,120 @@ mod tests {
         t.vendor_dir = Some(PathBuf::from(r"C:\ProgramData\Corvane"));
         as_it_is_now(&mut t);
         assert!(t.vendor_dir.is_none() && t.vendor_dir_asked.is_some());
+    }
+
+    #[test]
+    fn a_folder_on_the_desktop_named_like_vendor_and_program_is_a_persons() {
+        let desktop = crate::backup::TestDir::new("oxidize_desktop_vendor");
+        let drafts = desktop.join("Brightway").join("Lumen");
+        fs::create_dir_all(&drafts).unwrap();
+        let mut t = name_target("Lumen", Some("Brightway Software"));
+        t.package_family = Some("none".to_string());
+        let grade = |desktop_place| {
+            let mut out = Vec::new();
+            let place = Place {
+                name_shared: false,
+                desktop: desktop_place,
+            };
+            scan_children(&desktop, &t, &[], place, &[desktop.to_path_buf()], &mut out);
+            assert_eq!(out.len(), 1, "{out:?}");
+            out[0].confidence
+        };
+        assert_eq!(grade(false), Confidence::High);
+        assert_eq!(grade(true), Confidence::Medium);
+        fs::write(drafts.join("chapter.odt"), "x").unwrap();
+        assert_eq!(grade(true), Confidence::Low);
+    }
+
+    #[test]
+    fn a_copy_another_account_may_have_counts_where_all_share() {
+        let shared = Path::new(r"C:\ProgramData\Brightway\Lumen");
+        let own = env_dir("LOCALAPPDATA").unwrap().join("Brightway");
+        let counts = |hive: Hive, unread: bool, dir: &Path| {
+            let mut t = name_target("Lumen", Some("Brightway"));
+            t.others_unread = unread;
+            let source =
+                crate::model::RegistrySource::new(hive, crate::model::RegistryView::Native64);
+            t.registry = Some(("lumen".to_string(), source));
+            another_copy_may_use(dir, &t)
+        };
+        assert!(counts(Hive::CurrentUser, true, shared));
+        assert!(!counts(Hive::CurrentUser, true, &own));
+        assert!(!counts(Hive::CurrentUser, false, shared));
+        // Installed for everybody, so nobody needs a copy of their own.
+        assert!(!counts(Hive::LocalMachine, true, shared));
+        // Of a program that is gone nobody knows for whom it was installed.
+        let mut gone = name_target("Lumen", Some("Brightway"));
+        gone.others_unread = true;
+        assert!(another_copy_may_use(shared, &gone));
+    }
+
+    #[test]
+    fn a_store_app_of_the_name_counts_as_a_program_of_the_name() {
+        let lumen = located_as("Lumen", "Brightway", r"D:\Brightway\Lumen");
+        let in_use = |apps: Vec<Package>| {
+            let snap = |programs: Vec<Program>| {
+                Snapshot::with_somebody_else(OtherAccounts::default(), Vec::new(), programs)
+                    .with_store_apps(apps.clone())
+                    .with_services(Vec::new())
+                    .with_tasks(Vec::new())
+            };
+            let gone = snap(Vec::new());
+            let by_name = name_only_target_with("Lumen", Some("Brightway"), &gone);
+            let whole = build_target_with(&lumen, &snap(vec![lumen.clone()]));
+            assert_eq!(by_name.name_in_use, whole.name_in_use);
+            whole.name_in_use
+        };
+        let app = |name: &str| {
+            let mut app = crate::packages::fake::package(&format!("Brightway.{name}"), name);
+            app.publisher = Some("Brightway".to_string());
+            app
+        };
+        assert!(!in_use(Vec::new()));
+        assert!(!in_use(vec![app("Quill")]));
+        assert!(in_use(vec![app("Lumen")]));
+        // A package that only gives the program its identity is the program.
+        let mut own = app("Lumen");
+        own.is_sparse = true;
+        assert!(!in_use(vec![own]));
+    }
+
+    #[test]
+    fn an_older_version_beside_the_installed_one_is_the_programs() {
+        let base = crate::backup::TestDir::new("oxidize_older_version");
+        let glide = base.join("Corvane").join("Glide");
+        for dir in ["2.1.0", "2.0.9"] {
+            fs::create_dir_all(glide.join(dir)).unwrap();
+        }
+        let mut t = name_target("Glide", Some("Corvane"));
+        t.version = Some("2.1.0".to_string());
+        t.install_location = Some(glide.join("2.1.0"));
+        t.install_vouched = true;
+        let strangers = || vendor_folder_strangers(&base.join("Corvane"), &t);
+        assert!(strangers().is_empty(), "{:?}", strangers());
+        fs::create_dir_all(glide.join("2024")).unwrap();
+        assert_eq!(strangers().len(), 1);
+    }
+
+    #[test]
+    fn the_folder_of_the_icon_is_one_the_entry_names() {
+        let base = crate::backup::TestDir::new("oxidize_icon_folder");
+        let loc = base.join("Tidewell");
+        fs::create_dir_all(loc.join("bin")).unwrap();
+        fs::write(loc.join("bin").join("tidewell.exe"), "x").unwrap();
+        let mut p = located_as("Tidewell", "Harbor", &loc.to_string_lossy());
+        let mut persons = |icon: Option<String>| {
+            p.display_icon = icon;
+            let snap =
+                Snapshot::with_somebody_else(OtherAccounts::default(), Vec::new(), vec![p.clone()])
+                    .with_store_apps(Vec::new())
+                    .with_services(Vec::new())
+                    .with_tasks(Vec::new());
+            install_look(&build_target_with(&p, &snap)).persons.len()
+        };
+        assert_eq!(persons(None), 1);
+        let icon = loc.join("bin").join("tidewell.exe");
+        assert_eq!(persons(Some(format!("{},0", icon.display()))), 0);
     }
 
     #[test]
