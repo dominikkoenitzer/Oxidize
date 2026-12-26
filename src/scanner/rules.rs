@@ -343,19 +343,25 @@ fn is_build_note(inner: &str) -> bool {
         .all(|w| is_language_tag(w) && (w.contains(['-', '_']) || !builds.is_empty()))
 }
 
-/// A language as an installer writes it, by its form: "de", or with its region "en-US", "pt_BR", "kab-DZ". Never "add-on", "dev" or "ai-tools", which name a product.
+/// A language as an installer writes it: "de", or with its region "en-US", "pt_BR". By its form alone "vr" or "web-UI" would be one too.
 fn is_language_tag(word: &str) -> bool {
-    let small = |s: &str| s.chars().all(|c| c.is_ascii_lowercase());
-    match word.split_once(['-', '_']) {
-        Some((language, region)) => {
-            (2..=3).contains(&language.len())
-                && small(language)
-                && region.len() == 2
-                && region.chars().all(|c| c.is_ascii_uppercase())
-        }
-        None => word.len() == 2 && small(word),
-    }
+    let (language, region) = match word.split_once(['-', '_']) {
+        Some((language, region)) => (language, Some(region)),
+        None => (word, None),
+    };
+    LANGUAGES.split(' ').any(|code| code == language)
+        && region.is_none_or(|r| r.len() == 2 && r.chars().all(|c| c.is_ascii_uppercase()))
 }
+
+/// The two-letter language codes of ISO 639-1.
+const LANGUAGES: &str = "aa ab ae af ak am an ar as av ay az ba be bg bi bm bn bo br bs ca ce ch \
+    co cr cs cu cv cy da de dv dz ee el en eo es et eu fa ff fi fj fo fr fy \
+    ga gd gl gn gu gv ha he hi ho hr ht hu hy hz ia id ie ig ii ik io is it \
+    iu ja jv ka kg ki kj kk kl km kn ko kr ks ku kv kw ky la lb lg li ln lo \
+    lt lu lv mg mh mi mk ml mn mr ms mt my na nb nd ne ng nl nn no nr nv ny \
+    oc oj om or os pa pi pl ps pt qu rm rn ro ru rw sa sc sd se sg si sk sl \
+    sm sn so sq sr ss st su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty \
+    ug uk ur uz ve vi vo wa wo xh yi yo za zh zu";
 
 /// Does `name` carry an architecture and the program's name another one?
 fn other_arch(name: &str, own: &str) -> bool {
