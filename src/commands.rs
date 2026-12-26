@@ -1370,6 +1370,7 @@ fn run_uninstall(
         level,
         dry_run: g.dry_run,
         use_uninstaller: how.use_uninstaller,
+        shown: None,
     };
     let out = complete::remove_completely(&pc, program, target, plan, &opts);
     let v = &out.verdict;
@@ -1453,6 +1454,8 @@ fn complete_json(
         json_out["remaining"] = json!(v.remaining);
         json_out["below_level"] = json!(v.below_level);
         json_out["kept"] = json!(v.kept);
+        // Found after the start only, so it was not removed; also among `remaining`.
+        json_out["unseen"] = json!(out.unseen);
         json_out["nothing_left"] = json!(out.complete());
     }
     if out.removal.is_some() {
@@ -1521,6 +1524,9 @@ fn print_complete(name: &str, out: &complete::Outcome, dry_run: bool) {
         println!("{}", term::bold("Still there"));
         print_items(&v.remaining, true);
     }
+    if let Some(line) = unseen_line(name, &out.unseen) {
+        println!("{line}");
+    }
     if v.below_level > 0 {
         println!(
             "{}",
@@ -1536,6 +1542,24 @@ fn print_complete(name: &str, out: &complete::Outcome, dry_run: bool) {
             term::dim(&format!("Undo: oxidize restore \"{backup}\""))
         );
     }
+}
+
+/// What stays because it was on no list when the removal began, and the command that removes it.
+fn unseen_line(name: &str, unseen: &[Leftover]) -> Option<String> {
+    let flag = match unseen.iter().map(|l| l.confidence).max()? {
+        Confidence::High => "",
+        Confidence::Medium => " --medium",
+        Confidence::Low => " --all",
+    };
+    let n = plural(unseen.len(), "item", "items");
+    let (was, stays, them) = if unseen.len() == 1 {
+        ("was", "stays", "it")
+    } else {
+        ("were", "stay", "them")
+    };
+    Some(format!(
+        "{n} {was} not on the list before the removal and {stays}. Remove {them}: oxidize scan \"{name}\" --remove{flag}"
+    ))
 }
 
 /// This PC for the command line: says what it does as it goes and asks
@@ -4641,6 +4665,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn what_was_on_no_list_is_named_with_the_way_to_remove_it() {
+        let key = |c| Leftover::reg_key(Hive::CurrentUser, r"Software\Example", c, "x");
+        assert_eq!(unseen_line("Example", &[]), None);
+        assert_eq!(
+            unseen_line("Example", &[key(Confidence::High)]).unwrap(),
+            "1 item was not on the list before the removal and stays. Remove it: oxidize scan \"Example\" --remove"
+        );
+        let two = [key(Confidence::High), key(Confidence::Medium)];
+        assert!(unseen_line("Example", &two)
+            .unwrap()
+            .ends_with("--remove --medium"));
+    }
+
     fn outcome(dry_run: bool) -> complete::Outcome {
         let folder = Leftover::fs(
             LeftoverKind::Directory,
@@ -4684,6 +4722,7 @@ mod tests {
             },
             selected: vec![folder],
             removal: (!dry_run).then(|| removed(1, 0, Some("2026-10-10 150000 Example Player"))),
+            unseen: Vec::new(),
             verdict: complete::Verdict {
                 nothing_left: !dry_run,
                 still_installed: dry_run,

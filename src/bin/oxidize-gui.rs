@@ -206,7 +206,8 @@ enum Tab {
 enum Confirm {
     Uninstall(Program, bool),
     Remove(Vec<Leftover>, String, SafetyContext),
-    Complete(Program, SafetyContext),
+    /// With what the scan lists: the question shows it, and nothing else goes.
+    Complete(Program, SafetyContext, ScanReport),
     /// What to clean, and the question that asks about it.
     Clean(clean::Choice, String),
     /// Clear the usage traces; the question that asks about it.
@@ -297,6 +298,8 @@ struct OxidizeApp {
     removal_for: Option<String>,
     log: Vec<String>,
     confirm: Option<Confirm>,
+    /// The program to ask about once its scan is there, since the question shows what goes.
+    ask_after_scan: Option<Program>,
 
     // Channel to receive worker results.
     tx: Sender<Msg>,
@@ -379,6 +382,7 @@ impl OxidizeApp {
             removal_for: None,
             log: Vec::new(),
             confirm: None,
+            ask_after_scan: None,
             tx,
             rx,
             restore_backup,
@@ -501,6 +505,7 @@ impl OxidizeApp {
     fn start_scan(&mut self, ctx: &egui::Context, program: Program) {
         // A newer scan says what it finds, whatever an earlier removal held.
         self.keep_status_for = None;
+        self.ask_after_scan = None;
         self.status = scanning_status(&program.display_name);
         let scan_program = self.scan_program;
         self.spawn(ctx, move || Msg::Scan {
@@ -592,6 +597,7 @@ impl OxidizeApp {
         ctx: &egui::Context,
         program: Program,
         safety_ctx: SafetyContext,
+        shown: Vec<Leftover>,
     ) {
         self.complete = None;
         let dry_run = safety_ctx.dry_run;
@@ -623,6 +629,7 @@ impl OxidizeApp {
                 level: COMPLETE_LEVEL,
                 dry_run,
                 use_uninstaller: false,
+                shown: Some(shown),
             };
             let outcome = complete::remove_completely(&pc, &program, &target, &plan, &opts);
             Msg::Completed {
@@ -995,12 +1002,17 @@ impl OxidizeApp {
                         };
                     }
                     self.say_part(report.machine_only);
+                    if let Some(p) = self.ask_after_scan.take().filter(|p| pick(p) == id) {
+                        let shown = report.clone();
+                        self.confirm = Some(Confirm::Complete(p, self.safety_ctx(), shown));
+                    }
                     self.scan_for = Some(id);
                     self.scan = Some(report);
                     self.job_done();
                 }
                 // A scan the user has already moved on from; its own status goes too.
                 Msg::Scan { report, .. } => {
+                    self.ask_after_scan = None;
                     if self.status == scanning_status(&report.program_name) {
                         self.status.clear();
                     }
@@ -1232,7 +1244,7 @@ impl OxidizeApp {
                     )
                 }
             }
-            Confirm::Complete(p, ctx) => complete_confirm_text(&p.display_name, ctx),
+            Confirm::Complete(p, ctx, _) => complete_confirm_text(&p.display_name, ctx),
             Confirm::Clean(_, text) => text.clone(),
             Confirm::Traces(text) => text.clone(),
         };
@@ -1243,7 +1255,7 @@ impl OxidizeApp {
                 format!("Remove {}", count(items.len(), "item", "items")),
                 !ctx.make_backups,
             ),
-            Confirm::Complete(_, ctx) => ("Remove completely".to_string(), !ctx.make_backups),
+            Confirm::Complete(_, ctx, _) => ("Remove completely".to_string(), !ctx.make_backups),
             Confirm::Clean(choice, _) => (
                 match &self.cleanup.analysis {
                     Some((_, a)) => format!("Clean {}", util::human_size(a.chosen_bytes(choice))),
@@ -1255,6 +1267,11 @@ impl OxidizeApp {
                     .any(|c| !c.backed_up(self.make_backups)),
             ),
             Confirm::Traces(_) => ("Clear".to_string(), true),
+        };
+
+        let goes = match self.confirm.as_ref().unwrap() {
+            Confirm::Complete(_, _, shown) => goes_completely(shown),
+            _ => Vec::new(),
         };
 
         let mut decision: Option<bool> = None;
@@ -1269,6 +1286,17 @@ impl OxidizeApp {
                 let t = Tint::for_ui(ui);
                 ui.set_width(420.0);
                 ui.add(egui::Label::new(RichText::new(message).size(15.0).color(t.text)).wrap());
+                if !goes.is_empty() {
+                    ui.add_space(10.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("confirm-list")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for line in &goes {
+                                ui.add(egui::Label::new(RichText::new(line).color(t.weak)).wrap());
+                            }
+                        });
+                }
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
                     let size = egui::vec2(0.0, 32.0);
@@ -1297,7 +1325,9 @@ impl OxidizeApp {
                 Confirm::Remove(items, label, safety) => {
                     self.start_remove(ctx, items, label, safety)
                 }
-                Confirm::Complete(p, safety) => self.start_remove_completely(ctx, p, safety),
+                Confirm::Complete(p, safety, shown) => {
+                    self.start_remove_completely(ctx, p, safety, shown.items)
+                }
                 Confirm::Clean(choice, _) => self.start_clean(ctx, choice),
                 Confirm::Traces(_) => self.start_clear_traces(ctx),
             },
@@ -1307,29 +1337,41 @@ impl OxidizeApp {
     }
 }
 
+/// What "Remove completely" takes of the scan's list, one line each. The program's own entry is on no list while it is installed.
+fn goes_completely(shown: &ScanReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if shown.installed {
+        lines.push("Its entry in the list of installed programs".to_string());
+    }
+    lines.extend(
+        shown
+            .items
+            .iter()
+            .filter(|l| l.confidence <= COMPLETE_LEVEL && l.protected.is_none())
+            .map(|l| format!("{} ({})", l.path, l.reason)),
+    );
+    lines
+}
+
 /// The question "Remove completely" asks, worded from the window's settings.
 fn complete_confirm_text(name: &str, ctx: &SafetyContext) -> String {
-    let level = match COMPLETE_LEVEL {
-        Confidence::High => "high",
-        Confidence::Medium => "medium",
-        Confidence::Low => "low",
-    };
     if ctx.dry_run {
         format!(
             "Preview removing {name} completely? Dry run is on: nothing is closed or removed, \
-             the result lists what would go at {level} confidence."
+             what is listed here would go, also data its own uninstaller offers to keep."
         )
     } else if ctx.make_backups {
         // The backup holds only what Oxidize removes itself.
         format!(
-            "Remove {name} completely? Running copies are asked to close, everything found at \
-             {level} confidence is removed, a backup is kept. What its own uninstaller removes, \
-             if it runs, is not in the backup."
+            "Remove {name} completely? Running copies are asked to close and what is listed \
+             here goes, also data its own uninstaller offers to keep. A backup is kept. What its \
+             own uninstaller removes, if it runs, is not in the backup."
         )
     } else {
         format!(
-            "Remove {name} completely? Running copies are asked to close, everything found at \
-             {level} confidence is removed permanently, no backup is kept."
+            "Remove {name} completely? Running copies are asked to close and what is listed \
+             here goes permanently, also data its own uninstaller offers to keep. No backup is \
+             kept."
         )
     }
 }
@@ -1515,6 +1557,11 @@ fn complete_status(name: &str, out: &Outcome, dry_run: bool) -> String {
         format!(
             "{name} is still registered. The uninstaller may have been cancelled or is still running."
         )
+    } else if !out.unseen.is_empty() && out.unseen.len() == out.verdict.remaining.len() {
+        format!(
+            "{name}: {} not on the list before. Scan for leftovers to remove what is still there.",
+            count(out.unseen.len(), "item was", "items were")
+        )
     } else if !out.verdict.remaining.is_empty() {
         format!(
             "{name}: {} still there.",
@@ -1522,7 +1569,11 @@ fn complete_status(name: &str, out: &Outcome, dry_run: bool) -> String {
         )
     } else if out.report.machine_only {
         oxidize::reach::MACHINE_ONLY.to_string()
-    } else if out.removal.as_ref().is_some_and(|o| o.failed == 0 && o.kept > 0) {
+    } else if out
+        .removal
+        .as_ref()
+        .is_some_and(|o| o.failed == 0 && o.kept > 0)
+    {
         format!("{name}: some items stay, as they changed since they were shown.")
     } else {
         format!("{name}: some items could not be removed.")
@@ -1768,7 +1819,20 @@ impl OxidizeApp {
                     }
                 }
                 Action::RemoveCompletely(p) if self.confirm.is_none() => {
-                    self.confirm = Some(Confirm::Complete(p, self.safety_ctx()));
+                    let id = pick(&p);
+                    match &self.scan {
+                        Some(report) if self.scan_for.as_deref() == Some(id.as_str()) => {
+                            let shown = report.clone();
+                            self.confirm = Some(Confirm::Complete(p, self.safety_ctx(), shown));
+                        }
+                        // The question shows what goes, so the scan comes first.
+                        _ => {
+                            self.complete = None;
+                            self.selected = Some(id);
+                            self.start_scan(ctx, p.clone());
+                            self.ask_after_scan = Some(p);
+                        }
+                    }
                 }
                 // A question is already on screen: let the user answer it first.
                 Action::Uninstall(_) | Action::Remove(..) | Action::RemoveCompletely(_) => {}
@@ -4885,6 +4949,7 @@ mod tests {
                 backup_name: backup.map(str::to_string),
                 ..DeletionOutcome::default()
             }),
+            unseen: Vec::new(),
             verdict: complete::Verdict {
                 nothing_left: true,
                 still_installed: false,
@@ -5096,17 +5161,65 @@ mod tests {
         };
         assert_eq!(
             complete_confirm_text("Example Player", &ctx(false, true)),
-            "Remove Example Player completely? Running copies are asked to close, everything \
-             found at high confidence is removed, a backup is kept. What its own uninstaller \
-             removes, if it runs, is not in the backup."
+            "Remove Example Player completely? Running copies are asked to close and what is \
+             listed here goes, also data its own uninstaller offers to keep. A backup is kept. \
+             What its own uninstaller removes, if it runs, is not in the backup."
         );
         assert_eq!(
             complete_confirm_text("Example Player", &ctx(false, false)),
-            "Remove Example Player completely? Running copies are asked to close, everything \
-             found at high confidence is removed permanently, no backup is kept."
+            "Remove Example Player completely? Running copies are asked to close and what is \
+             listed here goes permanently, also data its own uninstaller offers to keep. No \
+             backup is kept."
         );
         assert!(complete_confirm_text("Example Player", &ctx(true, true))
             .contains("nothing is closed or removed"));
+    }
+
+    #[test]
+    fn the_question_shows_what_goes_and_nothing_else() {
+        let key = |confidence, sub: &str| {
+            Leftover::reg_key(Hive::CurrentUser, sub, confidence, "named like it")
+        };
+        let mut kept = key(Confidence::High, r"Software\Kept");
+        kept.protected = Some("on the protected list".to_string());
+        let items = vec![
+            key(Confidence::High, r"Software\Example"),
+            key(Confidence::Medium, r"Software\Asked"),
+            kept,
+        ];
+        let mut shown = ScanReport {
+            installed: true,
+            items,
+            ..ScanReport::default()
+        };
+        let lines = goes_completely(&shown);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains(r"Software\Example"));
+        // Once it is gone there is no entry of its own left.
+        shown.installed = false;
+        assert_eq!(goes_completely(&shown).len(), 1);
+    }
+
+    #[test]
+    fn remove_completely_asks_once_the_scan_is_there() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.act(&ctx, Action::RemoveCompletely(example_program()));
+        assert!(app.confirm.is_none() && app.ask_after_scan.is_some());
+        let start = std::time::Instant::now();
+        while app.jobs > 0 && start.elapsed() < ANSWER_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            app.drain_messages(&ctx);
+        }
+        assert!(matches!(app.confirm, Some(Confirm::Complete(..))));
+        // With its scan there it asks at once, and a scan alone never asks.
+        app.confirm = None;
+        app.act(&ctx, Action::RemoveCompletely(example_program()));
+        assert!(app.confirm.is_some() && app.jobs == 0);
+        app.confirm = None;
+        app.ask_after_scan = Some(example_program());
+        app.act(&ctx, Action::Scan(example_program()));
+        assert!(app.ask_after_scan.is_none());
     }
 
     #[test]
