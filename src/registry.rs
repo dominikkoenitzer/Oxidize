@@ -153,9 +153,14 @@ fn opt_u32(key: &RegKey, name: &str) -> Option<u32> {
 /// Build a [`Program`] from one Uninstall subkey. `None` for entries without
 /// a `DisplayName` (patches, components, stubs).
 fn read_program(source: RegistrySource, key_name: String, sub: &RegKey) -> Option<Program> {
-    let display_name = opt_string(sub, "DisplayName")?;
+    Some(read_entry(source, key_name, sub)).filter(|p| !p.display_name.is_empty())
+}
 
-    Some(Program {
+/// The entry as it is, one without a `DisplayName` with an empty name.
+fn read_entry(source: RegistrySource, key_name: String, sub: &RegKey) -> Program {
+    let display_name = opt_string(sub, "DisplayName").unwrap_or_default();
+
+    Program {
         registry_key: key_name,
         source,
         display_name,
@@ -172,7 +177,99 @@ fn read_program(source: RegistrySource, key_name: String, sub: &RegKey) -> Optio
         url_info_about: opt_string(sub, "URLInfoAbout"),
         is_windows_installer: opt_u32(sub, "WindowsInstaller").unwrap_or(0) == 1,
         is_system_component: opt_u32(sub, "SystemComponent").unwrap_or(0) == 1,
-    })
+    }
+}
+
+/// The entries without a name that record a folder. They are no programs to list, but what lies in their folder is somebody's.
+pub fn nameless_entries() -> Vec<Program> {
+    let mut entries = Vec::new();
+    for source in SOURCES {
+        if let Some(root) = open_read(source.hive, source.view.uninstall_base()) {
+            entries.extend(entries_in(&root, source).filter(|p| p.display_name.is_empty()));
+        }
+    }
+    entries.retain(|p| p.install_location.is_some() || p.uninstall_string.is_some());
+    entries
+}
+
+fn entries_in(root: &RegKey, source: RegistrySource) -> impl Iterator<Item = Program> + '_ {
+    root.enum_keys()
+        .filter_map(Result::ok)
+        .filter_map(move |key_name| {
+            let sub = root
+                .open_subkey_with_flags(&key_name, KEY_READ | KEY_WOW64_64KEY)
+                .ok()?;
+            Some(read_entry(source, key_name, &sub))
+        })
+}
+
+/// The programs other people installed for their own accounts on this PC.
+#[derive(Debug, Clone, Default)]
+pub struct OtherAccounts {
+    /// Each with the number of its account before its key, so that it is never taken for one of this account.
+    pub programs: Vec<Program>,
+    /// Somebody has an account here whose programs cannot be read: Windows has them open only while that person is signed in, and shows them only to an administrator.
+    pub unread: bool,
+}
+
+/// Is this the entry of another account? Such an entry only says whose a folder is; it is never listed or removed.
+pub fn of_another_account(p: &Program) -> bool {
+    p.registry_key.contains('\\')
+}
+
+/// Is `sid` the number of a person's account, not of one Windows runs its services under?
+pub(crate) fn is_a_persons(sid: &str) -> bool {
+    let sid = sid.to_ascii_uppercase();
+    sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")
+}
+
+/// What Windows' own setup leaves behind has the profile of a person and is nobody's.
+fn is_a_setup_profile(profile: &std::path::Path) -> bool {
+    let name = profile
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase());
+    name.as_deref()
+        .and_then(|n| n.strip_prefix("defaultuser"))
+        .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Read what the other accounts have installed. `own` is this account's number.
+pub fn other_accounts(own: Option<&str>) -> OtherAccounts {
+    const LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+    let others = enum_subkeys(Hive::LocalMachine, LIST)
+        .into_iter()
+        .filter(|sid| is_a_persons(sid) && !own.is_some_and(|own| own.eq_ignore_ascii_case(sid)))
+        .filter(|sid| {
+            let key = format!(r"{LIST}\{sid}");
+            read_string(Hive::LocalMachine, &key, "ProfileImagePath")
+                .map(|p| std::path::PathBuf::from(util::expand_env_vars(&p)))
+                .is_some_and(|p| p.is_dir() && !is_a_setup_profile(&p))
+        });
+    read_accounts(&RegKey::predef(HKEY_USERS), others)
+}
+
+fn read_accounts(users: &RegKey, sids: impl Iterator<Item = String>) -> OtherAccounts {
+    let source = RegistrySource::new(Hive::CurrentUser, RegistryView::Native64);
+    let mut found = OtherAccounts::default();
+    for sid in sids {
+        let read = KEY_READ | KEY_WOW64_64KEY;
+        let Ok(settings) = users.open_subkey_with_flags(&sid, read) else {
+            found.unread = true;
+            continue;
+        };
+        match settings.open_subkey_with_flags(source.view.uninstall_base(), read) {
+            Ok(root) => {
+                let named = entries_in(&root, source).filter(|p| !p.display_name.is_empty());
+                found.programs.extend(named.map(|mut p| {
+                    p.registry_key = format!(r"{sid}\{}", p.registry_key);
+                    p
+                }));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => found.unread = true,
+        }
+    }
+    found
 }
 
 /// Every installed program across the three sources, sorted by name.
@@ -361,6 +458,48 @@ pub fn value_exists(hive: Hive, subpath: &str, value_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_other_accounts_installed_is_read_or_said_to_be_unread() {
+        let root = r"Software\OxidizeOtherAccountsTest";
+        struct Gone(&'static str);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = predef(Hive::CurrentUser).delete_subkey_all(self.0);
+            }
+        }
+        let _gone = Gone(root);
+        let hkcu = predef(Hive::CurrentUser);
+        let (users, _) = hkcu.create_subkey(root).unwrap();
+        let entry = format!(r"mara\{}\quill", RegistryView::Native64.uninstall_base());
+        let (entry, _) = users.create_subkey(entry).unwrap();
+        entry.set_value("DisplayName", &"Quill").unwrap();
+        users.create_subkey("noel").unwrap();
+        let read = |sids: &[&str]| read_accounts(&users, sids.iter().map(|s| s.to_string()));
+        let found = read(&["mara", "noel"]);
+        assert!(!found.unread);
+        assert_eq!(found.programs.len(), 1);
+        assert_eq!(found.programs[0].registry_key, r"mara\quill");
+        assert!(of_another_account(&found.programs[0]));
+        // Not signed in: its settings are not open.
+        assert!(read(&["mara", "away"]).unread);
+    }
+
+    #[test]
+    fn only_the_account_of_a_person_counts_as_somebody() {
+        for (sid, person) in [
+            ("S-1-5-21-1-2-3-1001", true),
+            ("S-1-12-1-1-2-3-4", true),
+            ("S-1-5-18", false),
+            ("S-1-5-80-1-2-3", false),
+            ("S-1-5-82-1-2-3", false),
+        ] {
+            assert_eq!(is_a_persons(sid), person, "{sid}");
+        }
+        let setup = |name: &str| is_a_setup_profile(&std::path::Path::new("Users").join(name));
+        assert!(setup("defaultuser0") && setup("defaultuser100000"));
+        assert!(!setup("mara") && !setup("defaultuserin"));
+    }
 
     #[test]
     fn a_shared_or_empty_key_is_never_deleted_whole() {

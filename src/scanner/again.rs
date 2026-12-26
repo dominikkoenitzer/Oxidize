@@ -19,8 +19,9 @@ pub struct Installed {
 impl Installed {
     /// What is installed now. An error when the programs cannot be read: then nobody can say whose an item is.
     pub fn now() -> Result<Installed> {
-        let programs = registry::read_installed_programs()
+        let mut programs = registry::read_installed_programs()
             .context("the installed programs could not be read, so nothing was removed")?;
+        programs.extend(read_other_accounts().programs);
         Ok(Installed {
             programs,
             apps: read_store_apps(),
@@ -108,7 +109,7 @@ impl Since {
         let mut since = Since {
             itself: programs.iter().any(is_own),
             vendor: now.apps.is_none() && seen.then.apps.is_some(),
-            dirs: other_program_install_dirs(None, &programs)
+            dirs: with_real_folders(other_program_install_dirs(None, &programs), &[])
                 .into_iter()
                 .chain(
                     apps.iter()

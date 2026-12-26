@@ -17,7 +17,7 @@ use crate::model::{
     ScanTarget,
 };
 use crate::reach::Reach;
-use crate::registry;
+use crate::registry::{self, OtherAccounts};
 use crate::system;
 use crate::util::{self, normalize, significant_tokens};
 
@@ -172,6 +172,8 @@ pub struct Snapshot {
     tasks: OnceLock<Vec<system::TaskInfo>>,
     roots: OnceLock<Vec<PathBuf>>,
     store_apps: OnceLock<Option<Vec<Package>>>,
+    accounts: OnceLock<OtherAccounts>,
+    nameless: OnceLock<Vec<Program>>,
 }
 
 impl Snapshot {
@@ -184,7 +186,8 @@ impl Snapshot {
     /// included.
     pub fn with_programs(programs: Vec<Program>) -> Self {
         let snap = Self::new();
-        let _ = snap.programs.set(programs);
+        let all = snap.with_other_accounts(programs);
+        let _ = snap.programs.set(all);
         snap
     }
 
@@ -222,10 +225,59 @@ impl Snapshot {
         self
     }
 
-    /// Every registered program, system components included.
+    /// Start with other accounts on the PC and the entries without a name.
+    #[cfg(test)]
+    fn with_somebody_else(
+        accounts: OtherAccounts,
+        nameless: Vec<Program>,
+        own: Vec<Program>,
+    ) -> Self {
+        let snap = Self::new();
+        let _ = snap.accounts.set(accounts);
+        let _ = snap.nameless.set(nameless);
+        let _ = snap.programs.set(snap.with_other_accounts(own));
+        snap
+    }
+
+    fn with_other_accounts(&self, mut programs: Vec<Program>) -> Vec<Program> {
+        programs.extend(self.accounts().programs.iter().cloned());
+        programs
+    }
+
+    /// Every registered program, system components included, and what other accounts installed for themselves (see `registry::of_another_account`).
     pub fn programs(&self) -> &[Program] {
         self.programs
-            .get_or_init(|| registry::enumerate_installed_programs(true))
+            .get_or_init(|| self.with_other_accounts(registry::enumerate_installed_programs(true)))
+    }
+
+    fn accounts(&self) -> &OtherAccounts {
+        self.accounts.get_or_init(read_other_accounts)
+    }
+
+    fn nameless(&self) -> &[Program] {
+        self.nameless.get_or_init(read_nameless)
+    }
+
+    /// The folders every other program records, but for those everybody shares. `own` is the program's own entry.
+    fn others_folders(&self, own: Option<&(String, RegistrySource)>) -> Vec<PathBuf> {
+        let mut dirs = other_program_install_dirs(own, self.programs());
+        let is_own = |p: &&Program| {
+            own.is_some_and(|(key, source)| p.registry_key == *key && p.source == *source)
+        };
+        let mine: Vec<PathBuf> = self
+            .programs()
+            .iter()
+            .filter(is_own)
+            .flat_map(|p| other_program_install_dirs(None, std::slice::from_ref(p)))
+            .collect();
+        // A part of the program that has an entry of its own records the program's folders again.
+        let my_keys: Vec<String> = mine.iter().map(|d| norm_path_key(d)).collect();
+        dirs.extend(
+            other_program_install_dirs(None, self.nameless())
+                .into_iter()
+                .filter(|d| !my_keys.contains(&norm_path_key(d))),
+        );
+        with_real_folders(dirs, &mine)
     }
 
     pub fn services(&self) -> &[system::ServiceInfo] {
@@ -290,6 +342,33 @@ fn read_store_apps() -> Option<Vec<Package>> {
     crate::packages::WindowsPackageStore.list().ok()
 }
 
+#[cfg(not(test))]
+pub(crate) fn read_other_accounts() -> OtherAccounts {
+    match crate::clean::recycle::current_sid() {
+        Some(own) => registry::other_accounts(Some(&own)),
+        // Without its own number this account cannot be told from the others.
+        None => OtherAccounts {
+            programs: Vec::new(),
+            unread: true,
+        },
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn read_other_accounts() -> OtherAccounts {
+    OtherAccounts::default()
+}
+
+#[cfg(not(test))]
+pub(crate) fn read_nameless() -> Vec<Program> {
+    registry::nameless_entries()
+}
+
+#[cfg(test)]
+pub(crate) fn read_nameless() -> Vec<Program> {
+    Vec::new()
+}
+
 #[cfg(test)]
 fn read_store_apps() -> Option<Vec<Package>> {
     Some(Vec::new())
@@ -351,7 +430,8 @@ pub fn build_target_with(program: &Program, snap: &Snapshot) -> ScanTarget {
 
     snap.prefetch(install_location.is_some());
     let own = (program.registry_key.clone(), program.source);
-    let other_installs: Vec<PathBuf> = other_program_install_dirs(Some(&own), snap.programs())
+    let other_installs: Vec<PathBuf> = snap
+        .others_folders(Some(&own))
         .into_iter()
         .filter(|p| !is_kept_folder_in(p, roots))
         .collect();
@@ -414,6 +494,7 @@ fn build_target_from(
     target.exe_names = own_exe_names(program, install_location.as_deref(), other_installs);
     target.install_location = install_location;
     target.other_installs = other_installs.to_vec();
+    target.others_unread = snap.accounts().unread;
     target.vendor_is_shared = vendor_is_shared(&target, snap);
     target.shorter_namesakes = shorter_namesakes(&target, snap.programs());
     // By the name alone: the install folder's words would hide a second copy.
@@ -455,7 +536,7 @@ fn build_target_from(
 fn as_it_is_now(target: &mut ScanTarget) {
     target.look = OnceLock::new();
     if let Some(dir) = target.vendor_dir.take() {
-        if vendor_folder_strangers(&dir, target).is_empty() {
+        if vendor_folder_strangers(&dir, target).is_empty() && !may_be_shared(&dir, target) {
             target.vendor_dir = Some(dir);
         } else {
             target.vendor_dir_asked = Some(dir);
@@ -474,7 +555,9 @@ fn as_it_is_now(target: &mut ScanTarget) {
                         && !is_exact_product(leaf, target)
                 })
         });
-    if vendors.is_some_and(|loc| !vendor_folder_strangers(loc, target).is_empty()) {
+    let asked =
+        |loc: &Path| may_be_shared(loc, target) || !vendor_folder_strangers(loc, target).is_empty();
+    if vendors.is_some_and(asked) {
         target.install_vouched = false;
     }
 }
@@ -912,6 +995,17 @@ fn strangers_below(
     }
 }
 
+/// Why a place all accounts share is asked about when only nobody else of the vendor speaks for it.
+const OTHERS_UNREAD: &str =
+    "the vendor's, and what other accounts of this PC have of theirs cannot be read";
+
+/// May another account's program of this vendor use the folder? Not when it lies in this account's profile.
+fn may_be_shared(dir: &Path, target: &ScanTarget) -> bool {
+    let own = ["USERPROFILE", "LOCALAPPDATA", "APPDATA"];
+    let mut own = own.iter().filter_map(|v| env_dir(v));
+    target.others_unread && !own.any(|profile| system::path_under(dir, &profile))
+}
+
 /// How the scan lists the vendor's folder at `dir`, for the reason `sure` when everything in it is known and the brand proves it, and what it saw in it.
 fn vendor_folder_grade(
     dir: &Path,
@@ -921,6 +1015,8 @@ fn vendor_folder_grade(
     let names = vendor_folder_strangers(dir, target);
     let (conf, reason) = if !names.is_empty() {
         (Confidence::Medium, asked_about(&names))
+    } else if may_be_shared(dir, target) {
+        (Confidence::Medium, OTHERS_UNREAD.to_string())
     } else if proven_by_brand(dir, target) {
         (Confidence::High, sure.to_string())
     } else {
@@ -1503,7 +1599,9 @@ pub fn removed_program_target(name: &str, publisher: Option<&str>) -> ScanTarget
 /// `name_only_target` reading the installed programs through `snap`.
 pub fn name_only_target_with(name: &str, publisher: Option<&str>, snap: &Snapshot) -> ScanTarget {
     let mut target = name_only_target_from(name, publisher, snap);
-    target.other_installs = other_program_install_dirs(None, snap.programs())
+    target.others_unread = snap.accounts().unread;
+    target.other_installs = snap
+        .others_folders(None)
         .into_iter()
         .filter(|p| !is_kept_folder_in(p, snap.roots()))
         .collect();
@@ -1577,6 +1675,7 @@ pub fn name_target(name: &str, publisher: Option<&str>) -> ScanTarget {
         install_vouched: false,
         vendor_dir: None,
         vendor_dir_asked: None,
+        others_unread: false,
         version: None,
         entry_folders: Vec::new(),
         first_look: Arc::default(),
@@ -2328,6 +2427,33 @@ fn other_program_install_dirs(
         .collect()
 }
 
+/// `dirs` with the folders they lead to when a link is on the way, and with the way through a link in one of `mine`: whatever a folder is called, what is installed in it is found in it.
+fn with_real_folders(mut dirs: Vec<PathBuf>, mine: &[PathBuf]) -> Vec<PathBuf> {
+    let real = |d: &Path| fs::canonicalize(d).ok().map(|r| norm_path_key(&r));
+    let through: Vec<(&PathBuf, String)> = mine
+        .iter()
+        .filter_map(|m| Some((m, real(m)?)))
+        .filter(|(m, r)| norm_path_key(m) != *r)
+        .collect();
+    let mut found = Vec::new();
+    for dir in &dirs {
+        let Some(led_to) = real(dir) else { continue };
+        for (mine, mine_real) in &through {
+            if let Some(rest) = led_to.strip_prefix(&format!("{mine_real}\\")) {
+                found.push(
+                    rest.split('\\')
+                        .fold(mine.to_path_buf(), |p, part| p.join(part)),
+                );
+            }
+        }
+        if led_to != norm_path_key(dir) {
+            found.push(PathBuf::from(led_to));
+        }
+    }
+    dirs.extend(found);
+    dirs
+}
+
 /// The uninstallers and the icon a program records, as full paths, with the
 /// files a host program is handed (`rundll32 "...\x.dll",Uninstall`). An icon
 /// counts only for a program that records no install folder: launchers keep
@@ -2826,12 +2952,13 @@ fn under_publisher(name: &str, target: &ScanTarget, found: Confidence) -> Confid
 /// How many entries of a folder are looked at for a second proof, and how
 /// many shortcuts of at most what size are read.
 const PROOF_ENTRIES: usize = 64;
-const PROOF_LINKS: usize = 4;
+const PROOF_LINKS: usize = 16;
 const PROOF_LINK_BYTES: u64 = 64 * 1024;
 
 /// A second proof that a folder found by its name is the program's: it lies
 /// in the program's own folders, or a shortcut at its first level leads into
-/// them. Only names and shortcut targets are read, and no link is followed.
+/// them and none leads to another program. Only names and shortcut targets are
+/// read, and no link is followed.
 fn folder_proof(dir: &Path, target: &ScanTarget) -> Option<&'static str> {
     let own = owned_folders(target);
     if own.is_empty() {
@@ -2840,21 +2967,40 @@ fn folder_proof(dir: &Path, target: &ScanTarget) -> Option<&'static str> {
     if own.iter().any(|o| system::path_under(dir, o)) {
         return Some("inside the install folder");
     }
-    let entries = fs::read_dir(dir).ok()?;
-    entries
-        .flatten()
-        .take(PROOF_ENTRIES)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter(|e| {
-            Path::new(&e.file_name())
-                .extension()
-                .is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
-        })
-        .filter(|e| e.metadata().is_ok_and(|m| m.len() <= PROOF_LINK_BYTES))
-        .take(PROOF_LINKS)
-        .filter_map(|e| lnk::target_of(&e.path()))
-        .any(|to| to.is_absolute() && own.iter().any(|o| system::path_under(&to, o)))
-        .then_some("a shortcut in it leads into the install folder")
+    // Another program of that name may have made it.
+    if target.name_in_use {
+        return None;
+    }
+    let mut leads_in = false;
+    let mut links = 0;
+    for (n, entry) in fs::read_dir(dir).ok()?.enumerate() {
+        let entry = entry.ok()?;
+        if n >= PROOF_ENTRIES {
+            return None;
+        }
+        let name = entry.file_name();
+        let is_link = Path::new(&name)
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("lnk"));
+        if !is_link || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        links += 1;
+        let small = entry.metadata().is_ok_and(|m| m.len() <= PROOF_LINK_BYTES);
+        if !small || links > PROOF_LINKS {
+            return None;
+        }
+        let Some(to) = lnk::target_of(&entry.path()).filter(|to| to.is_absolute()) else {
+            continue;
+        };
+        if own.iter().any(|o| system::path_under(&to, o)) {
+            leads_in = true;
+        } else if !system::in_windows_dir(&to) && !system::is_missing(&to) {
+            // It opens another program that is there.
+            return None;
+        }
+    }
+    leads_in.then_some("a shortcut in it leads into the install folder")
 }
 
 /// Why a folder named after the vendor is a leftover.
@@ -3136,7 +3282,7 @@ fn scan_user_folder(
 }
 
 fn scan_filesystem(target: &ScanTarget, snap: &Snapshot) -> Vec<Leftover> {
-    let other_installs = other_program_install_dirs(target.registry.as_ref(), snap.programs());
+    let other_installs = snap.others_folders(target.registry.as_ref());
     let other_installs = other_installs.as_slice();
     let roots = snap.roots();
     let name_shared = target.name_in_use || name_in_use(target, snap.programs());
@@ -3554,13 +3700,7 @@ fn take_vendor_key(
                 && !holds_others(hive, &sub, target)
                 && subkey_goes_with_program(hive, &sub, name, target).is_some()
         });
-    let doubt = if target.foldless_kin {
-        Some("the vendor's key; an installer entry of theirs that records no folder is installed")
-    } else if !brand_proves_name(vendor, target) {
-        Some("a key named with the first word of the publisher's name")
-    } else {
-        None
-    };
+    let doubt = vendor_key_doubt(hive, vendor, target);
     if let Some(why) = doubt.filter(|_| whole) {
         // Each subkey still goes on its own proof, as when another program has the name.
         out.push(Leftover::reg_key(hive, path, Confidence::Medium, why));
@@ -3577,6 +3717,19 @@ fn take_vendor_key(
         return;
     }
     take_own_subkeys(hive, path, vendor, target, 1, out);
+}
+
+/// Why the vendor's key is asked about although everything in it goes with the program.
+fn vendor_key_doubt(hive: Hive, vendor: &str, target: &ScanTarget) -> Option<&'static str> {
+    if target.foldless_kin {
+        Some("the vendor's key; an installer entry of theirs that records no folder is installed")
+    } else if !brand_proves_name(vendor, target) {
+        Some("a key named with the first word of the publisher's name")
+    } else if hive == Hive::LocalMachine && target.others_unread {
+        Some(OTHERS_UNREAD)
+    } else {
+        None
+    }
 }
 
 fn take_own_subkeys(
@@ -3751,11 +3904,14 @@ fn key_names_program_file(
 }
 
 /// A second proof that a key is the program's: a value in it or below it
-/// holds a path in the program's own folders.
+/// holds a path in the program's own folders. None while another installed
+/// program carries the name, or when something in it belongs to another.
 fn key_proof(hive: Hive, path: &str, target: &ScanTarget) -> Option<&'static str> {
     let mut seen = 0;
-    names_program_file(hive, path, target, true, 0, &mut seen)
-        .then_some("names a file of the program")
+    (!target.name_in_use
+        && names_program_file(hive, path, target, true, 0, &mut seen)
+        && !holds_others(hive, path, target))
+    .then_some("names a file of the program")
 }
 
 /// `proof`: count only a path that proves the program, not one named like it.
@@ -4268,7 +4424,7 @@ pub fn scan_with(target: &ScanTarget, installed: bool, snap: &Snapshot) -> ScanR
         Box::new(move || links::scan_stale_uninstall_entries(target, snap)),
     ];
     let mut items: Vec<Leftover> = run_all(phases).into_iter().flatten().collect();
-    let others = other_program_install_dirs(target.registry.as_ref(), snap.programs());
+    let others = snap.others_folders(target.registry.as_ref());
     // A drive or a shared root recorded as an install folder says nothing about what is in it.
     let installs: Vec<PathBuf> = others
         .iter()
@@ -6590,6 +6746,183 @@ mod tests {
         assert!(why.contains(r"My Projects\plan.odt"), "{why}");
         q.write("drawing.qmk", 1);
         assert!(q.install_folder().1.contains("and 1 more"));
+    }
+
+    fn located_as(name: &str, publisher: &str, folder: &str) -> Program {
+        let key = name.to_lowercase().replace(' ', "-");
+        let mut p = listed(name, &key, Some(publisher));
+        p.install_location = Some(folder.to_string());
+        p
+    }
+
+    /// A folder link as `mklink /J` makes it.
+    fn link_folder(link: &Path, to: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+    }
+
+    #[test]
+    fn a_vendor_of_whom_other_accounts_cannot_be_read_is_asked_about_where_all_share() {
+        let base = crate::backup::TestDir::new("oxidize_others_unread");
+        let shared = base.join("Corvane");
+        fs::create_dir_all(shared.join("Glide")).unwrap();
+        let mut t = name_target("Corvane Glide", Some("Corvane"));
+        t.brand = Some("corvane".to_string());
+        t.brand_alone = true;
+        let sure = "nothing else of theirs is installed";
+        // A folder of this account's own profile is nobody else's.
+        let own = env_dir("LOCALAPPDATA").unwrap().join("OxidizeNoSuchVendor");
+        for (unread, conf) in [(false, Confidence::High), (true, Confidence::Medium)] {
+            t.others_unread = unread;
+            let place = PathBuf::from(r"C:\ProgramData\Corvane");
+            assert_eq!(vendor_folder_grade(&place, &t, sure).0, conf);
+            assert_eq!(vendor_folder_grade(&own, &t, sure).0, Confidence::High);
+            let asked = |hive| vendor_key_doubt(hive, "Corvane", &t).is_some();
+            assert_eq!(asked(Hive::LocalMachine), unread);
+            assert!(!asked(Hive::CurrentUser));
+        }
+        // Nothing is proven by lying in such a folder either.
+        t.vendor_dir = Some(PathBuf::from(r"C:\ProgramData\Corvane"));
+        as_it_is_now(&mut t);
+        assert!(t.vendor_dir.is_none() && t.vendor_dir_asked.is_some());
+    }
+
+    #[test]
+    fn what_another_account_installed_counts_and_is_never_listed() {
+        let glide = located_as("Corvane Glide", "Corvane", r"D:\Corvane\Glide");
+        let mut quill = located_as("Corvane Quill", "Corvane", r"D:\Corvane\Quill");
+        quill.registry_key = format!(r"S-1-5-21-1-2-3-1002\{}", quill.registry_key);
+        let accounts = OtherAccounts {
+            programs: vec![quill.clone()],
+            unread: false,
+        };
+        let look = |accounts| {
+            let snap = Snapshot::with_somebody_else(accounts, Vec::new(), vec![glide.clone()])
+                .with_store_apps(Vec::new())
+                .with_services(Vec::new())
+                .with_tasks(Vec::new());
+            build_target_with(&glide, &snap)
+        };
+        assert!(look(OtherAccounts::default()).other_installs.is_empty());
+        let with = look(accounts);
+        assert_eq!(with.other_installs, [PathBuf::from(r"D:\Corvane\Quill")]);
+        assert!(!with.brand_alone && with.vendor_dir.is_none());
+        assert!(registry::of_another_account(&quill) && !registry::of_another_account(&glide));
+    }
+
+    #[test]
+    fn the_folder_of_an_entry_without_a_name_is_somebodys() {
+        let glide = located_as("Corvane Glide", "Corvane", r"D:\Corvane\Glide");
+        let folders = |folder: &str| {
+            let mut part = located_as("", "Corvane", folder);
+            part.registry_key = "part".to_string();
+            let own = vec![glide.clone()];
+            let snap = Snapshot::with_somebody_else(OtherAccounts::default(), vec![part], own);
+            snap.others_folders(Some(&(glide.registry_key.clone(), glide.source)))
+        };
+        let inner = r"D:\Corvane\Glide\Quill";
+        assert_eq!(folders(inner), [PathBuf::from(inner)]);
+        // A part of the program that records the same folder is the program.
+        assert!(folders(r"d:\corvane\glide\").is_empty());
+    }
+
+    #[test]
+    fn a_link_does_not_hide_who_is_installed_inside() {
+        let base = crate::backup::TestDir::new("oxidize_linked_inside");
+        let (glide, quill) = (base.join("Glide"), base.join("Glide").join("Quill"));
+        fs::create_dir_all(&quill).unwrap();
+        let (to_quill, to_glide) = (base.join("Q"), base.join("G"));
+        link_folder(&to_quill, &quill);
+        link_folder(&to_glide, &glide);
+        let holds = |dir: &Path, dirs: &[PathBuf]| {
+            let key = norm_path_key(dir);
+            dirs.iter().any(|d| holds_install(&key, &norm_path_key(d)))
+        };
+        let own = fs::canonicalize(&glide).unwrap();
+        // Quill recorded by a link that leads into Glide.
+        assert!(holds(
+            &own,
+            &with_real_folders(vec![to_quill], std::slice::from_ref(&glide))
+        ));
+        // Glide recorded by a link, Quill by its real place.
+        assert!(holds(
+            &to_glide,
+            &with_real_folders(vec![quill], std::slice::from_ref(&to_glide))
+        ));
+        let elsewhere = base.join("Else");
+        fs::create_dir_all(&elsewhere).unwrap();
+        assert!(!holds(
+            &to_glide,
+            &with_real_folders(vec![elsewhere], std::slice::from_ref(&to_glide))
+        ));
+    }
+
+    #[test]
+    fn a_shortcut_proves_a_folder_only_when_it_leads_nowhere_else() {
+        use crate::lnk::tests::write_shortcut;
+        let base = crate::backup::TestDir::new("oxidize_shortcut_proof");
+        let home = base.join("Glide");
+        let other = base.join("Quill").join("quill.exe");
+        let menu = base.join("Menu");
+        for dir in [&home, &menu, &other.parent().unwrap().to_path_buf()] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let exe = home.join("glide.exe");
+        fs::write(&exe, "x").unwrap();
+        write_shortcut(&menu.join("Glide.lnk"), &exe.to_string_lossy());
+        let mut t = name_target("Corvane Glide", Some("Corvane"));
+        t.install_location = Some(home);
+        t.install_vouched = true;
+        assert!(folder_proof(&menu, &t).is_some());
+        // To a file that is gone: nobody's.
+        write_shortcut(&menu.join("Quill.lnk"), &other.to_string_lossy());
+        assert!(folder_proof(&menu, &t).is_some());
+        fs::write(&other, "x").unwrap();
+        assert!(folder_proof(&menu, &t).is_none());
+        fs::remove_file(menu.join("Quill.lnk")).unwrap();
+        assert!(folder_proof(&menu, &t).is_some());
+        t.name_in_use = true;
+        assert!(folder_proof(&menu, &t).is_none());
+    }
+
+    #[test]
+    fn a_path_proves_a_key_only_when_it_leads_nowhere_else() {
+        let base = crate::backup::TestDir::new("oxidize_key_proof");
+        let home = base.join("Glide");
+        let other = base.join("Quill");
+        for dir in [&home, &other] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("app.exe"), "x").unwrap();
+        }
+        let root = r"Software\OxidizeKeyProofTest";
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        struct Gone(&'static str);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+                let _ = hkcu.delete_subkey_all(self.0);
+            }
+        }
+        let _gone = Gone(root);
+        let (key, _) = hkcu.create_subkey(root).unwrap();
+        let path = |dir: &Path| dir.join("app.exe").to_string_lossy().into_owned();
+        key.set_value("Path", &path(&home)).unwrap();
+        let mut t = name_target("Corvane Glide", Some("Corvane"));
+        t.install_location = Some(home.clone());
+        t.install_vouched = true;
+        let proof = |t: &ScanTarget| key_proof(Hive::CurrentUser, root, t).is_some();
+        assert!(proof(&t));
+        t.name_in_use = true;
+        assert!(!proof(&t));
+        t.name_in_use = false;
+        let (sub, _) = hkcu.create_subkey(format!(r"{root}\Plugins")).unwrap();
+        sub.set_value("Host", &path(&other)).unwrap();
+        assert!(!proof(&t));
     }
 
     #[test]

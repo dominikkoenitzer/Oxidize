@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::model::{Hive, Leftover, LeftoverKind, Package, Program};
-use crate::{scanner, system};
+use crate::{registry, scanner, system};
 
 /// Said wherever such a run shows or ends something.
 pub const MACHINE_ONLY: &str = "This run is not under the account that is signed in, so it covers only what belongs to the whole PC. For the part of your own account, run Oxidize without administrator rights.";
@@ -67,7 +67,7 @@ impl Reach {
             LeftoverKind::RegistryKey | LeftoverKind::RegistryValue => item
                 .subpath
                 .as_ref()
-                .is_some_and(|sub| sub.to_lowercase().contains(r"\s-1-5-21-")),
+                .is_some_and(|sub| sub.split('\\').any(registry::is_a_persons)),
             _ => {
                 let texts = [Some(&item.path), item.name.as_ref()];
                 let mut texts = texts.into_iter().flatten().map(|t| t.to_lowercase());

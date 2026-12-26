@@ -575,6 +575,8 @@ pub struct ScanTarget {
     pub vendor_dir: Option<PathBuf>,
     /// The vendor's folder the install folder sits in, when something in it is not known to be the program's: it is asked about.
     pub vendor_dir_asked: Option<PathBuf>,
+    /// Somebody else has an account on this PC and what is installed for them cannot be read, so nobody knows whether the vendor is alone.
+    pub others_unread: bool,
     /// The version the uninstall entry records.
     pub version: Option<String>,
     /// The folders of the uninstaller and the icon the uninstall entry records.

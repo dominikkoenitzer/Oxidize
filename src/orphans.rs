@@ -189,7 +189,10 @@ pub fn unclaimed_folders(programs: &[Program]) -> Vec<OrphanFolder> {
 
 fn unclaimed_below(roots: Vec<PathBuf>, programs: &[Program]) -> Vec<OrphanFolder> {
     scanner::forget_guards();
-    let claims = Claims::build(programs);
+    let mut programs = programs.to_vec();
+    programs.extend(scanner::read_other_accounts().programs);
+    programs.extend(scanner::read_nameless());
+    let claims = Claims::build(&programs);
     let mut out = Vec::new();
     for root in roots {
         let Ok(entries) = std::fs::read_dir(&root) else {

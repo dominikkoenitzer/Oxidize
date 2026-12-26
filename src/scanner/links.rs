@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use super::{
     carries_brand, dir_contains, env_dir, exe_missing, fs_denied, is_brand_name, is_exact_product,
     is_product_name, locate_exe, matches_publisher, named_path_confidence, norm_path_key,
-    other_program_install_dirs, own_install_folder, owned_folders, path_names_product,
-    path_within_shared_dir, push_dir_leftover, score_product, Snapshot,
+    own_install_folder, owned_folders, path_names_product, path_within_shared_dir,
+    push_dir_leftover, score_product, Snapshot,
 };
 use crate::model::{Confidence, Hive, Leftover, LeftoverKind, Program, ScanTarget};
 use crate::{lnk, registry, system, util};
@@ -315,7 +315,15 @@ fn allowed_leftovers(
             let (conf, reason) = match levels.into_iter().max() {
                 Some(conf) => (conf, "lets the program's link type open without asking"),
                 None => (
-                    scheme_names_program(&a.scheme, target)?,
+                    // The machine's entry serves every account's programs of the vendor.
+                    match scheme_names_program(&a.scheme, target)? {
+                        Confidence::High
+                            if a.hive == Hive::LocalMachine && target.others_unread =>
+                        {
+                            Confidence::Medium
+                        }
+                        conf => conf,
+                    },
                     "lets the program's link type open without asking, its handler is gone",
                 ),
             };
@@ -566,7 +574,7 @@ fn scan_temp_dir(root: &Path, target: &ScanTarget, snap: &Snapshot) -> Vec<Lefto
     let Ok(entries) = fs::read_dir(root) else {
         return out;
     };
-    let others = other_program_install_dirs(target.registry.as_ref(), snap.programs());
+    let others = snap.others_folders(target.registry.as_ref());
     for entry in entries.flatten() {
         if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
@@ -663,6 +671,7 @@ pub(super) fn scan_stale_uninstall_entries(target: &ScanTarget, snap: &Snapshot)
     };
     snap.programs()
         .iter()
+        .filter(|p| !registry::of_another_account(p))
         .filter(|p| {
             target
                 .registry
