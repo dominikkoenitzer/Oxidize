@@ -100,6 +100,11 @@ They are listed with their number and size, and after the removal a question of
 their own asks about them. `-y` and `--json` do not ask it, so there they stay,
 at every level. Notes in plain text and databases count as the program's.
 
+A Store app's data folder goes with the app, by Windows itself. When it holds
+such documents outside the app's cache and temp folders, the terminal asks about
+them before the app goes. Without that yes, and with `-y` or `--json`, the app
+stays; the dry run says so in `would_stop` and lists them in `documents`.
+
 `--remove` takes the high-confidence ones;
 `--medium` adds the plausible ones, `--all` takes everything listed. The same as
 one flag: `--level high`, `--level medium` or `--level low`.

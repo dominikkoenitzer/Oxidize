@@ -83,6 +83,26 @@ impl Global {
         let asks = !self.yes && !self.json && !self.dry_run;
         documents::question(found, self.backup).filter(|_| asks)
     }
+
+    /// The documents that may go with a Store app: those in its data folder, once their own question was answered yes. None where nothing is asked, or where the app stays anyway.
+    fn agreed_app_documents(
+        &self,
+        app: &Package,
+        local: Option<&std::path::Path>,
+        ask: impl Fn(&str) -> bool,
+    ) -> Vec<Document> {
+        // A folder that cannot be read stops the removal itself.
+        let found = app_documents(app, local).unwrap_or_default();
+        if self.documents_question(&found).is_none() || package_stop(app, local).is_some() {
+            return Vec::new();
+        }
+        list_documents(&found, "in its data folder");
+        println!();
+        match documents::app_question(&found) {
+            Some(q) if ask(&q) => found,
+            _ => Vec::new(),
+        }
+    }
 }
 
 pub fn dispatch(cli: Cli) -> Result<()> {
@@ -2047,7 +2067,11 @@ fn run_package(
             .filter(|p| !(env.has_window)(p.pid))
             .collect();
         // What the removal would stop with because of the protected list, asked the same way.
-        let stop = package_stop(app, env.local_appdata.as_deref());
+        let local = env.local_appdata.as_deref();
+        let stop = package_stop(app, local)
+            .map(|stop| stop.0)
+            .or_else(|| documents_stop(app, local, &[]).map(|stop| stop.0));
+        let found = app_documents(app, local).unwrap_or_default();
         if !g.json {
             if !would_close.is_empty() {
                 println!("{}", term::dim("would close"));
@@ -2067,14 +2091,16 @@ fn run_package(
                     "dry run: the app was not removed; Windows deletes its data folder with it"
                 )
             );
+            print_documents(&found);
             if let Some(stop) = &stop {
-                term::warn(&stop.0);
+                term::warn(stop);
             }
         }
+        json_out["documents"] = documents_json(&found);
         json_out["would_stay"] = json!(would_stay);
         json_out["would_close"] = json!(would_close);
         // Why the real removal would stop, in a new field as for a program; that run looks again.
-        json_out["would_stop"] = json!(stop.map(|s| s.0));
+        json_out["would_stop"] = json!(stop);
     } else if already_gone {
         if !g.json {
             println!("{name} is no longer registered, so it was not removed again.");
@@ -2083,7 +2109,9 @@ fn run_package(
         json_out["uninstaller"] = json!("not started, no longer registered");
         json_out["still_installed"] = json!(false);
     } else {
-        let removed = remove_package(env.store, app, &mut || {
+        let local = env.local_appdata.as_deref();
+        let agreed = g.agreed_app_documents(app, local, |q| term::confirm(q, false));
+        let removed = remove_package(env.store, app, local, &agreed, &mut || {
             *closed = close_app(env, app, g);
             match complete::still_running(closed) {
                 Some(e) => bail!("{e}"),
@@ -2200,6 +2228,8 @@ pub(crate) fn store_app_leftovers(
 pub(crate) fn remove_package(
     store: &dyn PackageStore,
     app: &Package,
+    local_appdata: Option<&std::path::Path>,
+    agreed: &[Document],
     before: &mut dyn FnMut() -> Result<()>,
 ) -> Result<RemovalOutcome> {
     let installed = store.list()?;
@@ -2207,13 +2237,20 @@ pub(crate) fn remove_package(
         bail!("{}", kept(app, &reason));
     }
     // Windows deletes the app's own data folder with it; the dry run reads the same stop.
-    if let Some(stop) = package_stop(app, crate::scanner::env_dir("LOCALAPPDATA").as_deref()) {
+    if let Some(stop) = package_stop(app, local_appdata) {
+        return Err(stop.into());
+    }
+    if let Some(stop) = documents_stop(app, local_appdata, agreed) {
         return Err(stop.into());
     }
     let listed = clean::protect::existing_entries()
         .map_err(|e| uninstall::ProtectedStop(format!("The app was not removed: {e:#}")))?;
     // Only an app that may go is closed, and one that stays keeps it.
     before()?;
+    // The app can have saved something while it closed.
+    if let Some(stop) = documents_stop(app, local_appdata, agreed) {
+        return Err(stop.into());
+    }
     let outcome = store.remove(app);
     // A listed entry gone, or one that cannot be read now, wins over what the removal said.
     uninstall::check_after(&listed)?;
@@ -2229,6 +2266,47 @@ fn may_come_back(store: &dyn PackageStore, app: &Package) -> bool {
             .to_ascii_lowercase()
             .ends_with("_8wekyb3d8bbwe")
     })
+}
+
+/// A Store app stays, as documents of a person's that nobody said yes to would go with it. An error of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DocumentsStop(pub String);
+
+impl std::fmt::Display for DocumentsStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DocumentsStop {}
+
+/// The documents of a person's in the app's data folder, outside its cache and temp folders.
+fn app_documents(app: &Package, local: Option<&std::path::Path>) -> Result<Vec<Document>> {
+    match local.and_then(|local| packages::data_folder(local, &app.family_name)) {
+        Some(folder) => documents::in_app_data(&folder),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Why the app stays for the documents in its data folder, read now: Windows deletes them with it, and all but the `agreed` ones were not said yes to.
+pub(crate) fn documents_stop(
+    app: &Package,
+    local_appdata: Option<&std::path::Path>,
+    agreed: &[Document],
+) -> Option<DocumentsStop> {
+    let left: Vec<Document> = match app_documents(app, local_appdata) {
+        Ok(found) => found.into_iter().filter(|d| !agreed.contains(d)).collect(),
+        Err(e) => return Some(DocumentsStop(format!("The app was not removed: {e:#}"))),
+    };
+    let what = documents::count_text(&left)?;
+    let first = left[0].path.display();
+    let which = match left.len() {
+        1 => format!("{first}"),
+        n => format!("{first} and {} more", n - 1),
+    };
+    Some(DocumentsStop(format!(
+        "The app was not removed: Windows would delete {what} with it: {which}. Without a yes to them alone, which only a terminal without -y asks for, the app stays"
+    )))
 }
 
 /// Why the protected list keeps a Store app from being removed, read now: Windows deletes its data folder under `local_appdata` with it, and a list that cannot be used stops it too.
@@ -3592,11 +3670,15 @@ fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<Deleti
 
 /// Name the documents of a person's that a removal leaves, by themselves: how many, how big and which.
 fn print_documents(found: &[Document]) {
+    list_documents(found, "in a data folder stay");
+}
+
+fn list_documents(found: &[Document], what_of_them: &str) {
     let Some(what) = documents::count_text(found) else {
         return;
     };
     println!();
-    println!("{}", term::bold(&format!("{what} in a data folder stay")));
+    println!("{}", term::bold(&format!("{what} {what_of_them}")));
     for d in found {
         println!(
             "  {}  {}",
@@ -3711,6 +3793,14 @@ fn print_outcome(outcome: &DeletionOutcome) {
     }
 }
 
+fn documents_json(found: &[Document]) -> serde_json::Value {
+    json!({
+        "count": found.len(),
+        "bytes": documents::bytes(found),
+        "paths": found.iter().map(|d| d.path.display().to_string()).collect::<Vec<_>>(),
+    })
+}
+
 pub(crate) fn removal_json(outcome: &Option<DeletionOutcome>) -> serde_json::Value {
     match outcome {
         None => json!(null),
@@ -3721,11 +3811,7 @@ pub(crate) fn removal_json(outcome: &Option<DeletionOutcome>) -> serde_json::Val
             "failed": o.failed,
             "changed": o.kept,
             // They are never part of the yes to the rest.
-            "documents": {
-                "count": o.documents.len(),
-                "bytes": documents::bytes(&o.documents),
-                "paths": o.documents.iter().map(|d| d.path.display().to_string()).collect::<Vec<_>>(),
-            },
+            "documents": documents_json(&o.documents),
             "backup": o.backup_name,
             "permanent": o.permanent,
             "emptied_folders": o.emptied_parents.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
@@ -5419,8 +5505,10 @@ mod tests {
         let env = fake_env(&store, None);
 
         for app in [&engine, &windows_store] {
-            let err = remove_package(&store, app, &mut || -> Result<()> { panic!("closed") })
-                .unwrap_err();
+            let err = remove_package(&store, app, None, &[], &mut || -> Result<()> {
+                panic!("closed")
+            })
+            .unwrap_err();
             assert!(format!("{err:#}").contains(" stays: "), "{err:#}");
         }
         // Even a batch that skipped planning stops at the removal.
@@ -5495,7 +5583,7 @@ mod tests {
         let mut store = FakePackageStore::new(vec![notes.clone()]);
         store.takes = Some((notes.full_name.clone(), keep.clone()));
         store.fail_with = Some("0x80073CFA, removal failed".to_string());
-        let err = remove_package(&store, &notes, &mut || Ok(())).unwrap_err();
+        let err = remove_package(&store, &notes, None, &[], &mut || Ok(())).unwrap_err();
         assert!(err.is::<uninstall::ProtectedGone>(), "{err:#}");
         // Windows removed the app and the entry went with it: the app counts as gone, the run as failed.
         let removed = FakePackageStore::new(Vec::new());
@@ -6221,6 +6309,58 @@ mod tests {
                 true
             )
         );
+    }
+
+    #[test]
+    fn a_store_app_with_documents_goes_only_after_their_own_yes() {
+        let local = crate::backup::TestDir::new("oxidize_store_documents_test");
+        let notes = notes_and_paint()[0].clone();
+        let data = local.join("Packages").join(&notes.family_name);
+        for name in ["LocalState", "TempState"] {
+            std::fs::create_dir_all(data.join(name)).unwrap();
+            std::fs::write(data.join(name).join("letter.docx"), "letter").unwrap();
+        }
+        let store = FakePackageStore::new(notes_and_paint());
+        let env = StoreEnv {
+            scan_by_name: |_| Vec::new(),
+            ..fake_env(&store, Some(local.to_path_buf()))
+        };
+        let levels = LevelOpts::default();
+        let run = |dry_run| {
+            let g = unattended(dry_run, true);
+            run_package(&env, &notes, false, false, &levels, &g, &mut Vec::new())
+        };
+        // The dry run counts them and says that they keep the app.
+        let dry = run(true).unwrap().json;
+        assert_eq!(dry["documents"]["count"], 1);
+        assert!(dry["would_stop"].as_str().unwrap().contains("letter.docx"));
+        // A yes to everything is not enough, and the app is not even closed.
+        let err = run(false).err().unwrap();
+        assert!(err.is::<DocumentsStop>(), "{err:#}");
+        assert!(store.removed.borrow().is_empty());
+
+        let mut g = unattended(false, true);
+        let with = Some(&*local as &std::path::Path);
+        assert!(g.agreed_app_documents(&notes, with, |_| true).is_empty());
+        (g.yes, g.json) = (false, false);
+        assert!(g.agreed_app_documents(&notes, with, |_| false).is_empty());
+        let agreed = g.agreed_app_documents(&notes, with, |q| q.contains("1 document"));
+        assert_eq!(agreed.len(), 1);
+        // An app that stays keeps running.
+        let closes = &mut || -> Result<()> { panic!("closed") };
+        remove_package(&store, &notes, with, &[], closes).unwrap_err();
+        // One that the app saves while it closes was not part of the yes.
+        let late = data.join("LocalState").join("late.odt");
+        let err = remove_package(&store, &notes, with, &agreed, &mut || {
+            std::fs::write(&late, "new")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.is::<DocumentsStop>(), "{err:#}");
+        assert!(store.removed.borrow().is_empty());
+        std::fs::remove_file(&late).unwrap();
+        remove_package(&store, &notes, with, &agreed, &mut || Ok(())).unwrap();
+        assert_eq!(store.removed.borrow().len(), 1);
     }
 
     #[test]

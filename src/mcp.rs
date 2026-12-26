@@ -61,7 +61,7 @@ pub trait Inspect: Send + Sync {
     fn machine_dirs(&self) -> Vec<PathBuf>;
     /// Why the protected list would keep the uninstaller of `plan` from starting, read now as the run reads it; `starts` is false where the run would not start it.
     fn uninstaller_stop(&self, plan: &UninstallPlan, starts: bool) -> Option<String>;
-    /// Why the protected list would keep the Store app from being removed, read now as its removal reads it.
+    /// Why the protected list or a person's documents would keep the Store app from being removed, read now as its removal reads it.
     fn package_stop(&self, app: &Package) -> Option<String>;
 }
 

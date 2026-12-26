@@ -67,6 +67,10 @@
   themselves, with their number and size. A terminal and the window ask about
   them in a question of their own. `--yes`, `--json`, `--all`, `clean` and an
   assistant's plan leave them and say so.
+- Windows deletes the data folder of a Store app with the app. When it holds
+  documents of your own outside the app's cache and temp folders, a terminal
+  now asks about them first, with their number and size. Without that yes, and
+  with `--yes`, `--json` or an assistant's plan, the app stays.
 - Run as administrator with another account's password, Oxidize covers only
   what belongs to the whole PC and says so (`machine_only`).
 - A restore leaves a value, key or task that is different now as it is and

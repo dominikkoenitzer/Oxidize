@@ -73,6 +73,42 @@ pub(crate) fn split(item: &Leftover) -> Result<Split> {
     Ok(parts)
 }
 
+/// The folders of a Store app's data that Windows and the app empty on their own. A desktop program in a package keeps its real data in two folders of `LocalCache`, so those are looked into.
+fn is_app_cache(below: &[String]) -> bool {
+    let below: Vec<&str> = below.iter().map(String::as_str).collect();
+    match below.as_slice() {
+        ["ac" | "tempstate", ..] => true,
+        ["localcache", "local", "temp", ..] => true,
+        ["localcache"] | ["localcache", "local" | "roaming", ..] => false,
+        ["localcache", ..] => true,
+        _ => false,
+    }
+}
+
+/// The documents of a person's in the data folder of a Store app, which Windows deletes with the app. An error when it cannot be read whole.
+pub fn in_app_data(folder: &Path) -> Result<Vec<Document>> {
+    let mut parts = Split::default();
+    let mut open = vec![(folder.to_path_buf(), Vec::<String>::new())];
+    while let Some((dir, below)) = open.pop() {
+        let look = || format!("{} could not be looked into", dir.display());
+        for entry in std::fs::read_dir(&dir).with_context(look)? {
+            let entry = entry.with_context(look)?;
+            let mut names = below.clone();
+            names.push(entry.file_name().to_string_lossy().to_lowercase());
+            if is_app_cache(&names) {
+                continue;
+            }
+            if entry.file_type().with_context(look)?.is_dir() {
+                open.push((entry.path(), names));
+            } else {
+                sort_file(entry.path(), &mut parts)?;
+            }
+        }
+    }
+    parts.stay.sort();
+    Ok(parts.stay)
+}
+
 /// Put one file where it belongs. Says whether it is a document.
 fn sort_file(path: PathBuf, parts: &mut Split) -> Result<bool> {
     let meta = path
@@ -149,6 +185,15 @@ pub(crate) fn agree(items: Vec<Leftover>, documents: &[Document]) -> Vec<Leftove
         .collect()
 }
 
+/// The question before a Store app goes that takes these with it. Windows removes both, so there is no backup.
+pub fn app_question(documents: &[Document]) -> Option<String> {
+    let what = count_text(documents)?;
+    let them = if documents.len() == 1 { "it" } else { "them" };
+    Some(format!(
+        "Windows deletes {what} with the app, permanently. Remove the app and {them}?"
+    ))
+}
+
 pub fn bytes(documents: &[Document]) -> u64 {
     documents.iter().map(|d| d.bytes).sum()
 }
@@ -176,4 +221,45 @@ pub fn question(documents: &[Document], backup: bool) -> Option<String> {
     } else {
         format!("Remove {what} too, permanently?")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_apps_documents_are_found_outside_its_cache_and_temp_folders() {
+        let base = crate::backup::TestDir::new("oxidize_app_documents_test");
+        let mine = [
+            "LocalState/letter.docx",
+            "LocalCache/Roaming/Quill/plan.odt",
+            "LocalCache/Local/Quill/song.mp3",
+            "RoamingState/photo.jpg",
+        ];
+        let not_mine = [
+            "AC/INetCache/banner.jpg",
+            "TempState/shot.jpg",
+            "LocalCache/tile.jpg",
+            "LocalCache/images/tile.jpg",
+            "LocalCache/Local/Temp/tile.jpg",
+            "LocalState/state.db",
+        ];
+        for path in mine.iter().chain(&not_mine) {
+            let file = base.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+        }
+        let mut wanted: Vec<PathBuf> = mine
+            .iter()
+            .map(|p| {
+                p.split('/')
+                    .fold(base.to_path_buf(), |dir, part| dir.join(part))
+            })
+            .collect();
+        wanted.sort();
+        let found = in_app_data(&base).unwrap();
+        let found: Vec<PathBuf> = found.into_iter().map(|d| d.path).collect();
+        assert_eq!(found, wanted);
+        assert!(in_app_data(&base.join("none")).is_err());
+    }
 }

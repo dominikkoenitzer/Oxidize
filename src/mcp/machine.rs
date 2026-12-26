@@ -80,7 +80,10 @@ impl Inspect for ThisPc {
     }
 
     fn package_stop(&self, app: &Package) -> Option<String> {
-        commands::package_stop(app, scanner::env_dir("LOCALAPPDATA").as_deref()).map(|stop| stop.0)
+        let local = scanner::env_dir("LOCALAPPDATA");
+        commands::package_stop(app, local.as_deref())
+            .map(|stop| stop.0)
+            .or_else(|| commands::documents_stop(app, local.as_deref(), &[]).map(|stop| stop.0))
     }
 }
 
@@ -117,7 +120,11 @@ impl Remove for Remover {
     }
 
     fn remove_app(&self, app: &Package, before: &mut dyn FnMut() -> Result<()>) -> Result<bool> {
-        Ok(commands::remove_package(&WindowsPackageStore, app, before)? == RemovalOutcome::Removed)
+        // The plan's yes is none to a person's documents, so an app that holds some stays.
+        let local = scanner::env_dir("LOCALAPPDATA");
+        let removed =
+            commands::remove_package(&WindowsPackageStore, app, local.as_deref(), &[], before)?;
+        Ok(removed == RemovalOutcome::Removed)
     }
 
     fn close(&self, procs: &[Running]) -> Vec<Closed> {
