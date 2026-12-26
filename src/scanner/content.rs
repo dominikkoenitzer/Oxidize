@@ -178,11 +178,12 @@ fn folder_of(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Which of `files` may be a person's: all but the kinds programs write for themselves and what was shipped with the program. `own_folders` are the folders below the install folder, in lower case, that the program's entries name, the install folder itself as "". `is_own` says whether a file's name is the program's. `earlier` is what an earlier look knew as shipped.
+/// Which of `files` may be a person's: all but the kinds programs write for themselves and what was shipped with the program. `own_folders` are the folders below the install folder, in lower case, that the program's entries name, the install folder itself as "". `is_own` says whether a file's name is the program's. `installed_on` says whether a time lies on the day the program's entry records for its install; without that record it is never so. `earlier` is what an earlier look knew as shipped.
 pub(crate) fn persons_files(
     files: &[FileSeen],
     own_folders: &BTreeSet<String>,
     is_own: impl Fn(&str) -> bool,
+    installed_on: impl Fn(SystemTime) -> bool,
     earlier: &Shipped,
 ) -> InstallLook {
     let programs: Vec<&FileSeen> = files
@@ -193,7 +194,7 @@ pub(crate) fn persons_files(
     let newest = programs.iter().filter_map(|f| f.modified).max();
     let mut made: Vec<SystemTime> = programs.iter().filter_map(|f| f.created).collect();
     made.sort();
-    // An installer that writes for longer leaves no gap between its first and its last program file.
+    // An installer that writes for longer leaves no gap between its first and its last program file. A copy to another drive looks the same and takes a person's files along, so only the recorded day of the install counts.
     let mut all: Vec<SystemTime> = files.iter().filter_map(|f| f.created).collect();
     all.sort();
     let without_a_gap = |from: SystemTime, to: SystemTime| {
@@ -208,6 +209,7 @@ pub(crate) fn persons_files(
     let runs: Vec<(SystemTime, SystemTime)> = made
         .windows(2)
         .map(|w| (w[0], w[1]))
+        .filter(|(from, to)| installed_on(*from) && installed_on(*to))
         .filter(|(from, to)| without_a_gap(*from, *to))
         .collect();
     let in_one_go = |at: SystemTime| {
@@ -426,7 +428,25 @@ mod tests {
 
     fn look_with(files: &[FileSeen], folders: &[&str], earlier: &Shipped) -> InstallLook {
         let own = folders.iter().map(|f| f.to_string()).collect();
-        persons_files(files, &own, |stem| squash(stem) == "quillmark", earlier)
+        look_on_day(files, &own, 0, earlier)
+    }
+
+    /// As `look_with`, with the install recorded so many days after the first.
+    fn look_on_day(
+        files: &[FileSeen],
+        own: &BTreeSet<String>,
+        day: u64,
+        earlier: &Shipped,
+    ) -> InstallLook {
+        let since = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        let on_day = |t: SystemTime| (since(t) - START) / DAY == day;
+        persons_files(
+            files,
+            own,
+            |stem| squash(stem) == "quillmark",
+            on_day,
+            earlier,
+        )
     }
 
     fn persons(files: &[FileSeen]) -> Vec<String> {
@@ -472,6 +492,19 @@ mod tests {
             file("uninstall.exe", 1200, 0),
         ];
         assert_eq!(persons(&paused), [r"data\1.pak"]);
+    }
+
+    #[test]
+    fn a_program_folder_copied_elsewhere_keeps_what_a_person_saved_in_it() {
+        // Copied at 5000 to 5300 with a save from 3000, updated at 9000.
+        let mut files = vec![file("quillmark.exe", 5000, 0)];
+        files.extend((1..10).map(|i| file(&format!(r"data\{i}.pak"), 5000 + i * 30, 0)));
+        files.push(file(r"saves\world.sav", 5150, 3000));
+        files.push(file("uninstall.exe", 5300, 0));
+        files.push(file("engine.dll", 9000, 8000));
+        let own = [String::new()].into();
+        let look = look_on_day(&files, &own, 1, &Shipped::new());
+        assert!(look.persons.contains(r"saves\world.sav"), "{look:?}");
     }
 
     #[test]

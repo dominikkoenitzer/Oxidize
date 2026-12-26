@@ -488,6 +488,7 @@ fn build_target_from(
     let own = (program.registry_key.clone(), program.source);
     target.registry = Some(own.clone());
     target.version = program.display_version.clone();
+    target.install_date = program.install_date.clone();
     target.entry_folders = recorded_files(program)
         .iter()
         .filter_map(|f| f.parent().map(Path::to_path_buf))
@@ -1210,7 +1211,11 @@ fn look_into(
     let named = |stem: &str| is_exact_with_version(stem, target);
     let none = content::Shipped::new();
     let shipped = earlier.map_or(&none, |e| &e.shipped);
-    content::persons_files(&files, &own, named, shipped)
+    let installed_on = |at: std::time::SystemTime| {
+        let day = chrono::DateTime::<chrono::Local>::from(at).format("%Y-%m-%d");
+        target.install_date.as_deref() == Some(day.to_string().as_str())
+    };
+    content::persons_files(&files, &own, named, installed_on, shipped)
 }
 
 /// The folders below the install folder that the program's entry names, itself among them as "": where the uninstaller and the icon lie, and the folders of its versions.
@@ -1740,6 +1745,7 @@ pub fn name_target(name: &str, publisher: Option<&str>) -> ScanTarget {
         vendor_dir_asked: None,
         others_unread: false,
         version: None,
+        install_date: None,
         entry_folders: Vec::new(),
         first_look: Arc::default(),
         look: OnceLock::new(),

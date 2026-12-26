@@ -488,7 +488,7 @@ pub fn remove_leftovers_into(
     remove_as_shown(items, program_label, ctx, backup, &Installed::now)
 }
 
-/// Remove the documents `earlier` left, after a yes that was only about them, into the same backup. A document that came since stays.
+/// Remove the documents `earlier` left, after a yes that was only about them, into the same backup: exactly these, then the folders they leave empty. Whatever came since stays.
 pub fn remove_documents(
     items: &[Leftover],
     program_label: &str,
@@ -604,6 +604,15 @@ pub(crate) fn remove_as_shown(
                 path: item.path.clone(),
                 kind: item.kind,
                 status: ItemStatus::DocumentsKept(stay.clone()),
+            });
+            continue;
+        }
+        if matches!(removal, Ok(ItemStatus::Changed)) {
+            outcome.kept += 1;
+            outcome.items.push(ItemOutcome {
+                path: item.path.clone(),
+                kind: item.kind,
+                status: ItemStatus::Changed,
             });
             continue;
         }
@@ -863,10 +872,12 @@ fn remove_but_documents(
     }
     if parts.stay.is_empty() {
         crate::backup::remove_empty_folders(path);
-        if path.symlink_metadata().is_ok() {
-            bail!("something new is in the folder, so it stays");
-        }
-        return Ok(ItemStatus::Removed);
+        // What came since the first removal was shown to nobody.
+        return Ok(if path.symlink_metadata().is_ok() {
+            ItemStatus::Changed
+        } else {
+            ItemStatus::Removed
+        });
     }
     Ok(ItemStatus::DocumentsKept(parts.stay))
 }
@@ -1536,6 +1547,7 @@ mod tests {
         let document = |path: &str| Document {
             path: PathBuf::from(path),
             bytes: 1,
+            modified: None,
         };
         let mut first = DeletionOutcome {
             attempted: 3,
@@ -2069,6 +2081,31 @@ mod tests {
             assert!(!data.exists());
             assert!(out.documents.is_empty() && !out.stayed(&items[0]));
             assert_eq!((out.attempted, out.deleted, out.failed), (1, 1, 0));
+        }
+    }
+
+    #[test]
+    fn what_came_after_the_first_removal_stays() {
+        for backup in [false, true] {
+            let root = crate::backup::TestDir::new("oxidize_documents_late_test");
+            let data = data_with_documents(&root);
+            let items = [folder_item(&data, Confidence::High)];
+            let ctx = removal(false, backup);
+            let mut out = remove_leftovers(&items, "Lumen", &ctx).unwrap();
+            let late = data.join("notes").join("mine.txt");
+            std::fs::write(&late, "new").unwrap();
+            // Written anew since the question: no longer the photo it named.
+            let photo = data.join("notes/2024/harbor.JPG");
+            std::fs::write(&photo, "another photo").unwrap();
+            let second = remove_documents(&items, "Lumen", &ctx, &out).unwrap();
+            assert!(!data.join("notes/letter.odt").exists());
+            assert!(late.exists() && photo.exists(), "{:?}", second.items);
+            out.absorb_documents(second);
+            // The photo agreed to as it is now, only the text is left, and named as changed.
+            let third = remove_documents(&items, "Lumen", &ctx, &out).unwrap();
+            assert!(late.exists() && !photo.exists(), "{:?}", third.items);
+            assert!(matches!(third.items[0].status, ItemStatus::Changed));
+            assert_eq!((third.kept, third.deleted, third.failed), (1, 0, 0));
         }
     }
 

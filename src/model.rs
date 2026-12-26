@@ -318,7 +318,7 @@ pub struct Leftover {
     pub seen: Option<Arc<Seen>>,
     /// The documents of a person's in it that were asked about by themselves and may go. Any other stays.
     #[serde(skip)]
-    pub agreed: Option<Arc<BTreeSet<PathBuf>>>,
+    pub agreed: Option<Arc<BTreeSet<crate::documents::Document>>>,
 }
 
 impl Leftover {
@@ -585,6 +585,8 @@ pub struct ScanTarget {
     pub others_unread: bool,
     /// The version the uninstall entry records.
     pub version: Option<String>,
+    /// The day of the install the uninstall entry records, as `YYYY-MM-DD`.
+    pub install_date: Option<String>,
     /// The folders of the uninstaller and the icon the uninstall entry records.
     pub entry_folders: Vec<PathBuf>,
     /// The first look into the install folder, before anything ran, for every copy of this target.

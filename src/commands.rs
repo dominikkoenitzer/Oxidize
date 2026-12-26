@@ -6228,6 +6228,7 @@ mod tests {
         let found = [Document {
             path: PathBuf::from("letter.odt"),
             bytes: 6,
+            modified: None,
         }];
         let ask = |yes, json| {
             let mut g = unattended(false, false);

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
@@ -10,10 +11,12 @@ use crate::model::{Leftover, LeftoverKind};
 use crate::{scanner, util};
 
 /// One document a removal leaves.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Document {
     pub path: PathBuf,
     pub bytes: u64,
+    /// When it was last changed: a yes holds only for the file as it was named.
+    pub modified: Option<SystemTime>,
 }
 
 /// What the removal does with one file or folder.
@@ -38,7 +41,7 @@ fn in_data_folder(path: &Path) -> bool {
     under(path) || std::fs::canonicalize(path).is_ok_and(|real| under(&real))
 }
 
-/// Part `item` into what goes and the documents that stay. Read right before the removal, so a document that came after the question stays too.
+/// Part `item` into what goes and the documents that stay. Read right before the removal, so a document that came after the question stays too. After a yes to its documents only those go: what else is there came after the first removal, and nobody was shown it.
 pub(crate) fn split(item: &Leftover) -> Result<Split> {
     let path = PathBuf::from(&item.path);
     let whole = Split {
@@ -52,32 +55,37 @@ pub(crate) fn split(item: &Leftover) -> Result<Split> {
     if meta.is_symlink() || !in_data_folder(&path) {
         return Ok(whole);
     }
-    let none = BTreeSet::new();
-    let agreed = item.agreed.as_deref().unwrap_or(&none);
     let mut parts = Split::default();
     if !meta.is_dir() {
-        sort_file(path, agreed, &mut parts)?;
-        return Ok(parts);
+        sort_file(path, &mut parts)?;
+    } else if !sort_folder(&path, &mut parts)? && item.agreed.is_none() {
+        return Ok(whole);
     }
-    Ok(if sort_folder(&path, agreed, &mut parts)? {
-        parts
-    } else {
-        whole
-    })
+    if let Some(agreed) = &item.agreed {
+        let (goes, stay) = parts.stay.into_iter().partition(|d| agreed.contains(d));
+        let goes: Vec<Document> = goes;
+        parts.goes = goes
+            .into_iter()
+            .map(|d| (LeftoverKind::File, d.path))
+            .collect();
+        parts.stay = stay;
+    }
+    Ok(parts)
 }
 
 /// Put one file where it belongs. Says whether it is a document.
-fn sort_file(path: PathBuf, agreed: &BTreeSet<PathBuf>, parts: &mut Split) -> Result<bool> {
+fn sort_file(path: PathBuf, parts: &mut Split) -> Result<bool> {
     let meta = path
         .symlink_metadata()
         .with_context(|| format!("looking at {}", path.display()))?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     // Of a link only the link goes, never the file it leads to.
     let document = !meta.is_symlink() && scanner::content::persons_kind(&name);
-    if document && !agreed.contains(&path) {
+    if document {
         parts.stay.push(Document {
             path,
             bytes: meta.len(),
+            modified: meta.modified().ok(),
         });
     } else {
         parts.goes.push((LeftoverKind::File, path));
@@ -86,7 +94,7 @@ fn sort_file(path: PathBuf, agreed: &BTreeSet<PathBuf>, parts: &mut Split) -> Re
 }
 
 /// Part what is in `dir`. Says whether there is a document in it; without one nothing is noted, as the folder goes whole.
-fn sort_folder(dir: &Path, agreed: &BTreeSet<PathBuf>, parts: &mut Split) -> Result<bool> {
+fn sort_folder(dir: &Path, parts: &mut Split) -> Result<bool> {
     // What cannot be read may hold a document, so nothing of the item goes.
     let look = || {
         format!(
@@ -100,8 +108,8 @@ fn sort_folder(dir: &Path, agreed: &BTreeSet<PathBuf>, parts: &mut Split) -> Res
         let entry = entry.with_context(look)?;
         let path = entry.path();
         if !entry.file_type().with_context(look)?.is_dir() {
-            any |= sort_file(path, agreed, &mut here)?;
-        } else if sort_folder(&path, agreed, &mut here)? {
+            any |= sort_file(path, &mut here)?;
+        } else if sort_folder(&path, &mut here)? {
             any = true;
         } else {
             here.goes.push((LeftoverKind::Directory, path));
@@ -131,8 +139,7 @@ pub(crate) fn add(found: &mut Vec<Document>, more: Vec<Document>) {
 
 /// `items` with the yes to exactly these documents.
 pub(crate) fn agree(items: Vec<Leftover>, documents: &[Document]) -> Vec<Leftover> {
-    let agreed: Arc<BTreeSet<PathBuf>> =
-        Arc::new(documents.iter().map(|d| d.path.clone()).collect());
+    let agreed: Arc<BTreeSet<Document>> = Arc::new(documents.iter().cloned().collect());
     items
         .into_iter()
         .map(|mut item| {
