@@ -91,7 +91,9 @@ Medium too, with the reason beside it:
   an administrator.
 
 A folder in your profile that carries only the program's name and may hold files
-of your own is Low. A folder that holds Documents, another account's profile or
+of your own is Low. So is what shares only a part of the program's name, such as
+a folder `Studio` or `Inkwell Studio` for Quillmark Studio: it may be another
+program's. A folder that holds Documents, another account's profile or
 the backups is never removed.
 
 Your own documents in a data folder (AppData or ProgramData) stay when the rest

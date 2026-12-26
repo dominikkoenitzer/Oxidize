@@ -198,10 +198,11 @@
     }
   },
   "new": {
-    "version": "0.2.23",
+    "version": "0.2.24",
     "items": [
-      "A process with no window that runs from the program's own install folder no longer stops <code>oxidize uninstall</code>; once the removal is confirmed, it is ended by its id.",
-      "A scan of a beta or other second build now keeps the main build's items when the second build is a Store app, and for a folder that sits directly in a scanned root."
+      "Oxidize is stricter about what it removes by itself. What is found by its name alone waits for you, and a folder that shares only a part of the name is rated low.",
+      "Folders on your protected list are now kept by every removal, not only by a cleaning.",
+      "Office documents, photos, films and sound in a program's data folder stay unless you say yes to them."
     ]
   },
   "requirements": [

@@ -15,8 +15,8 @@ The engine is the library in `src/lib.rs`. `src/main.rs` is the command line,
 Rules:
 
 - Anything destructive goes through `safety::remove_leftovers`, honours
-  `--dry-run` and is backed up first. Do not add another delete path.
-  `clean --delete-dead` and `clean --build-output` skip the backup on purpose.
+  `--dry-run` and, with `--backup`, backs up first. Do not add another delete
+  path. `clean --build-output` keeps no backup on purpose.
 - The matcher, the command-line parser and the backup validation have unit
   tests. Extend them when you change behaviour, and try changes in a
   throwaway VM.

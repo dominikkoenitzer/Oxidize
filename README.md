@@ -16,7 +16,7 @@ under [Other ways to install](docs/install.md).
 
 To update, download the file again and replace the old one. Every release uses
 the same file names, so the links here always get the latest version.
-The latest version is 0.2.23; [CHANGELOG.md](CHANGELOG.md) lists what each
+The latest version is 0.2.24; [CHANGELOG.md](CHANGELOG.md) lists what each
 release changed.
 
 ## What it does
@@ -33,7 +33,9 @@ it lies in or points into the install folder, sits under the publisher's
 folder or key with the exact name, or names a file of the program. What is
 found by its name alone is Medium: listed for you to look at, never taken by
 default. So is an install folder that may hold files of your own, and a
-vendor's folder with anything in it that is not known to be the program's. A removal takes High only, unless you add `--medium` or `--all`.
+vendor's folder with anything in it that is not known to be the program's.
+What shares only a part of the program's name is Low, since it may be another
+program's. A removal takes High only, unless you add `--medium` or `--all`.
 Office documents, photos, films and sound in a data folder never go with the
 rest: they are named by themselves and need a yes of their own.
 A removal is permanent unless you ask

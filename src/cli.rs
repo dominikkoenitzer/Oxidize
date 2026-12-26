@@ -73,8 +73,8 @@ pub enum Commands {
     /// --traces clears the lists of recently used files and programs
     /// instead.
     Clean(CleanArgs),
-    /// Show the folders and files `clean` never touches, or check a path
-    /// against them.
+    /// Show the folders and files no clean and no removal touches, or check
+    /// a path against them.
     Protect(ProtectArgs),
     /// Serve Oxidize to an AI assistant over MCP on stdin and stdout.
     Mcp,
@@ -230,8 +230,7 @@ fn named(s: &str) -> Result<String, String> {
 }
 
 /// Without a category flag the safe set is chosen: temporary files, crash
-/// dumps, browser caches, and folders of removed programs at high
-/// confidence.
+/// dumps and browser caches.
 #[derive(Args, Debug)]
 // The levels choose which --orphans folders go; every other category has none.
 #[command(mut_group("LevelOpts", |g| g.requires("orphans")))]
@@ -240,7 +239,7 @@ pub struct CleanArgs {
     #[arg(long)]
     pub temp: bool,
 
-    /// Crash dumps and queued error reports.
+    /// Crash dumps and queued error reports not changed for 7 days.
     #[arg(long)]
     pub crash_dumps: bool,
 
@@ -281,8 +280,8 @@ pub struct CleanArgs {
     pub windows_old: bool,
 
     /// Folders of removed programs, deleted for good, or moved into a backup
-    /// with --backup. High confidence only, unless --medium or --all; found
-    /// by the removed program's name alone, they are Medium.
+    /// with --backup. They are found by the removed program's name alone, so
+    /// they are Medium at most and go only with --medium or --all.
     #[arg(long)]
     pub orphans: bool,
 
