@@ -309,6 +309,53 @@ fn holds_word(theirs: &[String], word: &str, loose: bool) -> bool {
     })
 }
 
+/// A display name without what says only which build it is: brackets that hold nothing but architectures, versions and a language, "(x64 de)", and a language with its region at the end, "de-DE".
+pub(super) fn without_build_note(name: &str) -> String {
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some((before, inner, after)) = rest.split_once('(').and_then(|(before, tail)| {
+        let (inner, after) = tail.split_once(')')?;
+        Some((before, inner, after))
+    }) {
+        out.push_str(before);
+        if !is_build_note(inner) {
+            out.push_str(inner);
+        }
+        out.push(' ');
+        rest = after;
+    }
+    out.push_str(rest);
+    let end = out.trim_end();
+    match end.rsplit_once(char::is_whitespace) {
+        Some((name, last)) if last.contains(['-', '_']) && is_language_tag(last) => name.into(),
+        _ => end.into(),
+    }
+}
+
+fn is_build_note(inner: &str) -> bool {
+    let (builds, others): (Vec<&str>, Vec<&str>) = inner
+        .split([' ', ',', ';'])
+        .filter(|w| !w.is_empty())
+        .partition(|w| is_arch(&w.replace('-', "")) || is_version(w) || *w == "bit");
+    // Three letters alone are as often a word, such as "dev".
+    others
+        .iter()
+        .all(|w| is_language_tag(w) && (w.len() != 3 || !builds.is_empty()))
+}
+
+/// A language as an installer writes it, by its form: "de", "kab", "en-US", "pt_BR", "ca-valencia".
+fn is_language_tag(word: &str) -> bool {
+    let (language, region) = match word.split_once(['-', '_']) {
+        Some((language, region)) => (language, Some(region)),
+        None => (word, None),
+    };
+    (2..=3).contains(&language.len())
+        && language.chars().all(|c| c.is_ascii_lowercase())
+        && region.is_none_or(|r| {
+            (2..=8).contains(&r.len()) && r.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
 /// Does `name` carry an architecture and the program's name another one?
 fn other_arch(name: &str, own: &str) -> bool {
     let archs =

@@ -2057,9 +2057,9 @@ fn stands_alone(name: &str, target: &ScanTarget) -> bool {
         || own_file_has(&have, target)
 }
 
-/// The words of the program's name, the common and the short ones too, without noise, versions and the account's name.
+/// The words of the program's name, the common and the short ones too, without noise, versions, the build's language and the account's name.
 fn whole_name(target: &ScanTarget) -> Vec<String> {
-    let all = plain_words(&target.display_name);
+    let all = plain_words(&rules::without_build_note(&target.display_name));
     let account = util::account_tokens();
     let own: Vec<String> = all
         .iter()
@@ -3947,7 +3947,7 @@ fn take_vendor_key(
             let sub = format!("{path}\\{name}");
             !reg_denied(name)
                 && !holds_others(hive, &sub, target)
-                && subkey_goes_with_program(hive, &sub, name, target).is_some()
+                && subkey_goes_with_program(hive, &sub, target).is_some()
         });
     let doubt = vendor_key_doubt(hive, vendor, target);
     if let Some(why) = doubt.filter(|_| whole) {
@@ -3997,14 +3997,10 @@ fn take_own_subkeys(
             continue;
         }
         let sub = format!("{path}\\{name}");
-        // Right below the vendor's key the exact name is sure. Further down the key above may be another product's, and "Studio" in it a part of that one.
+        // Right below the vendor's key the exact name is sure. Further down the key above may be another product's.
         let first = depth <= 1;
-        let above = path.rsplit('\\').next().unwrap_or_default();
         let named = key_names_product(&name, target);
-        if let Some((conf, why)) = named
-            .clone()
-            .filter(|_| first || stands_in(above, &name, target))
-        {
+        if let Some((conf, why)) = subkey_named_for(&sub, target) {
             let conf = if !first || hive == Hive::LocalMachine && another_copy_unread(target) {
                 conf
             } else {
@@ -4138,15 +4134,21 @@ fn key_goes_with_program(
     folder_score(name, target).or_else(|| key_names_program_file(hive, path, target))
 }
 
+/// `key_names_product` for the last key of `path`, where a part of the name, as "Photo" of "Photo Studio", may be another product's and does not count.
+fn subkey_named_for(path: &str, target: &ScanTarget) -> Option<(Confidence, String)> {
+    let (above, name) = path.rsplit_once('\\')?;
+    let above = above.rsplit('\\').next().unwrap_or_default();
+    key_names_product(name, target).filter(|_| stands_in(above, name, target))
+}
+
 /// Why a subkey of the vendor's key goes with the program: it has the
 /// program's name, or a value in it or below it names one of its files.
 fn subkey_goes_with_program(
     hive: Hive,
     path: &str,
-    name: &str,
     target: &ScanTarget,
 ) -> Option<(Confidence, String)> {
-    key_names_product(name, target).or_else(|| key_names_program_file(hive, path, target))
+    subkey_named_for(path, target).or_else(|| key_names_program_file(hive, path, target))
 }
 
 fn key_names_program_file(
@@ -8177,21 +8179,25 @@ mod tests {
     }
 
     #[test]
-    fn a_vendor_key_holding_only_the_programs_shorter_key_goes_whole() {
+    fn a_vendor_key_holding_only_a_shorter_key_goes_whole_when_the_programs_file_has_that_name() {
         let root = TestKey(format!(
             r"Software\OxidizeShortVendor{}",
             std::process::id()
         ));
         let vendor = format!(r"{}\Brightway", root.0);
         set_test_value(&format!(r"{vendor}\Lumen"), "Theme", "dark");
-        let t = name_target("Lumen Studio", Some("Brightway LLC"));
-        let mut out = Vec::new();
-        scan_software_root(Hive::CurrentUser, &root.0, &t, true, &mut out);
-        let got: Vec<(String, Confidence)> = out
-            .iter()
-            .map(|l| (l.subpath.clone().unwrap_or_default(), l.confidence))
-            .collect();
-        assert_eq!(got, vec![(vendor.clone(), Confidence::High)]);
+        let mut t = name_target("Lumen Studio", Some("Brightway LLC"));
+        let scan = |t: &ScanTarget| -> Vec<(String, Confidence)> {
+            let mut out = Vec::new();
+            scan_software_root(Hive::CurrentUser, &root.0, t, true, &mut out);
+            out.iter()
+                .map(|l| (l.subpath.clone().unwrap_or_default(), l.confidence))
+                .collect()
+        };
+        // It may be the key of their product Lumen.
+        assert_eq!(scan(&t), [(format!(r"{vendor}\Lumen"), Confidence::Low)]);
+        t.exe_names = vec!["lumen.exe".to_string()];
+        assert_eq!(scan(&t), [(vendor.clone(), Confidence::High)]);
     }
 
     #[test]
@@ -9684,6 +9690,79 @@ mod tests {
         assert_eq!(folder_score("quillo", &t), None);
         t.exe_names = vec!["quillo.exe".to_string()];
         assert!(folder_score("quillo", &t).is_some());
+    }
+
+    #[test]
+    fn the_makers_key_stays_while_a_key_in_it_has_only_a_part_of_the_name() {
+        let keys = TestKey(format!(r"Software\OxidizePartBelow{}", std::process::id()));
+        let maker = format!(r"{}\Quillmark", keys.0);
+        let t = named("Quillmark Photo Studio", Some("Quillmark"));
+        let scan = || {
+            let mut out = Vec::new();
+            scan_software_root(Hive::CurrentUser, &keys.0, &t, true, &mut out);
+            out
+        };
+        let conf = |out: &[Leftover], key: &str| {
+            let end = format!(r"\{maker}{key}").to_lowercase();
+            out.iter()
+                .find(|l| l.path.to_lowercase().ends_with(&end))
+                .map(|l| l.confidence)
+        };
+        // Alone in it, the program takes the maker's key with it.
+        set_test_value(&format!(r"{maker}\Photo Studio"), "x", "1");
+        let out = scan();
+        assert_eq!(conf(&out, ""), Some(Confidence::High), "{out:?}");
+        // "Quillmark Photo" may be another product of theirs.
+        set_test_value(&format!(r"{maker}\Photo"), "x", "1");
+        let out = scan();
+        assert_eq!(conf(&out, ""), None, "{out:?}");
+        assert_eq!(conf(&out, r"\Photo"), Some(Confidence::Low), "{out:?}");
+        assert_eq!(
+            conf(&out, r"\Photo Studio"),
+            Some(Confidence::High),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn the_language_and_the_build_are_no_part_of_the_name() {
+        for name in [
+            "Halvern Postbird (x64 de)",
+            "Halvern Postbird (x64 en-US)",
+            "Halvern Postbird (x86 kab)",
+            "Halvern Postbird 1.3.2 (x64) de-DE",
+            "Halvern Postbird (64-bit)",
+            "Halvern Postbird (de)",
+            "Halvern Postbird pt_BR",
+        ] {
+            let t = named(name, Some("Halvern"));
+            let conf = folder_score("Halvern Postbird", &t).map(|(c, _)| c);
+            assert_eq!(conf, Some(Confidence::Medium), "{name}");
+            let root = crate::backup::TestDir::new("oxidize_language_in_name_test");
+            let own = root.join("Halvern").join("Postbird");
+            fs::create_dir_all(&own).unwrap();
+            let mut out = Vec::new();
+            scan_dir_children(&root, &t, &[], false, &fs_roots(), &mut out);
+            let found = out.iter().find(|l| Path::new(&l.path) == own);
+            // Three letters count as a word of the name where the exact name is asked.
+            let want = if name.contains("kab") {
+                Confidence::Medium
+            } else {
+                Confidence::High
+            };
+            assert_eq!(found.map(|l| l.confidence), Some(want), "{name}: {out:?}");
+        }
+        // Any other word in brackets says which product it is.
+        for name in [
+            "Halvern Postbird (Studio)",
+            "Halvern Postbird (Studio x64)",
+            "Halvern Postbird (dev)",
+            "Halvern Postbird VR",
+            "Halvern Postbird go",
+        ] {
+            let t = named(name, Some("Halvern"));
+            assert_eq!(folder_score("Halvern Postbird", &t), None, "{name}");
+        }
     }
 
     #[test]

@@ -8,8 +8,10 @@
   also when the maker's word stands on the folder above.
   Common and short words belong to it: a removed launcher no longer takes the
   folder of its maker, where the games lie.
-- In a vendor's registry key, a key inside another product's key is no longer
-  High for having a word of the program's name.
+  The language and the build, "(x64 de)", do not.
+- In a vendor's registry key, a key with only a part of the program's name, as
+  "Photo" for "Photo Studio", may be another product's. It is Low, and the
+  vendor's key no longer goes whole with it.
 - A folder `%APPDATA%\<name>` whose publisher differs now waits for the user.
 - A vendor's registry key is no longer offered whole while another installed
   program has the name of the one that goes. Only the subkeys that go with
