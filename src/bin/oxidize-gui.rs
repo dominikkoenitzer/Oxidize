@@ -17,6 +17,7 @@ use chrono::NaiveDate;
 use eframe::egui::{self, Color32, RichText};
 
 use oxidize::complete::{self, CloseHow, Outcome, VendorStep};
+use oxidize::documents::{self, Document};
 use oxidize::model::{Confidence, Hive, Leftover, LeftoverKind, Program, ScanReport};
 use oxidize::restore::RestoreItem;
 use oxidize::safety::{self, DeletionOutcome, ItemStatus, SafetyContext};
@@ -206,6 +207,8 @@ enum Tab {
 enum Confirm {
     Uninstall(Program, bool),
     Remove(Vec<Leftover>, String, SafetyContext),
+    /// The documents of a person's that the removal of these items left.
+    Documents(Vec<Leftover>, String, SafetyContext, DeletionOutcome),
     /// With what the scan lists: the question shows it, and nothing else goes.
     Complete(Program, SafetyContext, ScanReport),
     /// What to clean, and the question that asks about it.
@@ -296,6 +299,8 @@ struct OxidizeApp {
     /// The program (`pick`) whose leftovers the running removal takes, so its
     /// re-scan goes to it and never to another row selected meanwhile.
     removal_for: Option<String>,
+    /// What the running removal was given, to ask about the documents it leaves.
+    removal_of: Option<(Vec<Leftover>, String, SafetyContext)>,
     log: Vec<String>,
     confirm: Option<Confirm>,
     /// The program to ask about once its scan is there, since the question shows what goes.
@@ -380,6 +385,7 @@ impl OxidizeApp {
             status: String::new(),
             keep_status_for: None,
             removal_for: None,
+            removal_of: None,
             log: Vec::new(),
             confirm: None,
             ask_after_scan: None,
@@ -580,6 +586,7 @@ impl OxidizeApp {
         safety_ctx: SafetyContext,
     ) {
         self.removal_for = self.selected.clone();
+        self.removal_of = Some((items.clone(), label.clone(), safety_ctx));
         self.status = format!("Removing {}...", count(items.len(), "item", "items"));
         self.spawn(ctx, move || {
             match safety::remove_leftovers(&items, &label, &safety_ctx) {
@@ -590,6 +597,45 @@ impl OxidizeApp {
                 }),
             }
         });
+    }
+
+    /// Remove the documents `left` names, after the question that was only about them.
+    fn start_remove_documents(
+        &mut self,
+        ctx: &egui::Context,
+        items: Vec<Leftover>,
+        label: String,
+        safety_ctx: SafetyContext,
+        left: DeletionOutcome,
+    ) {
+        self.removal_for = self.selected.clone();
+        self.removal_of = None;
+        self.status = format!(
+            "Removing {}...",
+            count(left.documents.len(), "document", "documents")
+        );
+        self.spawn(ctx, move || {
+            match safety::remove_documents(&items, &label, &safety_ctx, &left) {
+                Ok(outcome) => Msg::Removed(outcome),
+                Err(e) => Msg::Error(match safety::BackupRefused::of(&e) {
+                    Some(refused) => format!("Nothing was removed. {}", refused.window_text()),
+                    None => format!("Removal failed: {}", util::plain_error(e.as_ref())),
+                }),
+            }
+        });
+    }
+
+    /// Ask about the documents a removal left, by themselves. A dry run asks nothing.
+    fn ask_about_documents(
+        &mut self,
+        items: Vec<Leftover>,
+        label: String,
+        safety_ctx: SafetyContext,
+        left: &DeletionOutcome,
+    ) {
+        if !left.dry_run && !left.documents.is_empty() && self.confirm.is_none() {
+            self.confirm = Some(Confirm::Documents(items, label, safety_ctx, left.clone()));
+        }
     }
 
     fn start_remove_completely(
@@ -828,6 +874,15 @@ impl OxidizeApp {
         ));
         self.status = complete_status(&program.display_name, &outcome, dry_run);
         self.job_done();
+        if let Some(removal) = outcome.removal.as_ref().filter(|_| !dry_run) {
+            let safety_ctx = SafetyContext {
+                dry_run: false,
+                make_backups: !removal.permanent,
+                keep_emptied_parents: false,
+            };
+            let label = program.display_name.clone();
+            self.ask_about_documents(outcome.selected.clone(), label, safety_ctx, removal);
+        }
         if !dry_run {
             // Keeps it selected once it leaves the installed list.
             self.uninstalled = Some(program.clone());
@@ -1060,6 +1115,9 @@ impl OxidizeApp {
                     }
                     self.status = line.clone();
                     self.job_done();
+                    if let Some((items, label, safety_ctx)) = self.removal_of.take() {
+                        self.ask_about_documents(items, label, safety_ctx, &outcome);
+                    }
                     if !dry_run {
                         // Re-scan what the removal was for, if it is still the one selected.
                         self.scan = None;
@@ -1070,7 +1128,7 @@ impl OxidizeApp {
                         if let Some(program) = program {
                             let program = program.clone();
                             self.start_scan(ctx, program);
-                            if outcome.failed + outcome.kept > 0 {
+                            if outcome.failed + outcome.kept + outcome.documents.len() > 0 {
                                 // What failed or was kept stays in view through the re-scan.
                                 self.status = line;
                                 self.keep_status_for = self.selected.clone();
@@ -1246,6 +1304,9 @@ impl OxidizeApp {
                     )
                 }
             }
+            Confirm::Documents(_, _, ctx, o) => {
+                documents::question(&o.documents, ctx.make_backups).unwrap_or_default()
+            }
             Confirm::Complete(p, ctx, _) => complete_confirm_text(&p.display_name, ctx),
             Confirm::Clean(_, text) => text.clone(),
             Confirm::Traces(text) => text.clone(),
@@ -1255,6 +1316,13 @@ impl OxidizeApp {
             Confirm::Uninstall(..) => ("Run uninstaller".to_string(), false),
             Confirm::Remove(items, _, ctx) => (
                 format!("Remove {}", count(items.len(), "item", "items")),
+                !ctx.make_backups,
+            ),
+            Confirm::Documents(_, _, ctx, o) => (
+                format!(
+                    "Remove {}",
+                    count(o.documents.len(), "document", "documents")
+                ),
                 !ctx.make_backups,
             ),
             Confirm::Complete(_, ctx, _) => ("Remove completely".to_string(), !ctx.make_backups),
@@ -1273,6 +1341,7 @@ impl OxidizeApp {
 
         let goes = match self.confirm.as_ref().unwrap() {
             Confirm::Complete(_, _, shown) => goes_completely(shown),
+            Confirm::Documents(_, _, _, o) => documents_list(&o.documents),
             _ => Vec::new(),
         };
 
@@ -1327,6 +1396,9 @@ impl OxidizeApp {
                 Confirm::Remove(items, label, safety) => {
                     self.start_remove(ctx, items, label, safety)
                 }
+                Confirm::Documents(items, label, safety, left) => {
+                    self.start_remove_documents(ctx, items, label, safety, left)
+                }
                 Confirm::Complete(p, safety, shown) => {
                     self.start_remove_completely(ctx, p, safety, shown.items)
                 }
@@ -1337,6 +1409,14 @@ impl OxidizeApp {
             None => {}
         }
     }
+}
+
+/// The documents a question is about, one line each.
+fn documents_list(found: &[Document]) -> Vec<String> {
+    found
+        .iter()
+        .map(|d| format!("{} ({})", d.path.display(), util::human_size(d.bytes)))
+        .collect()
 }
 
 /// What "Remove completely" takes of the scan's list, one line each. The program's own entry is on no list while it is installed.
@@ -1415,6 +1495,11 @@ fn removal_log(outcome: &DeletionOutcome, dry_run: bool) -> Vec<String> {
             ItemStatus::Failed(e) => lines.push(format!("failed {}: {e}", item.path)),
             ItemStatus::WouldRemove => lines.push(format!("would remove {}", item.path)),
             ItemStatus::Changed => lines.push(format!("kept {}: {}", item.path, safety::CHANGED)),
+            ItemStatus::DocumentsKept(stay) => lines.push(format!(
+                "kept {}: only {}",
+                item.path,
+                documents::count_text(stay).unwrap_or_default()
+            )),
         }
     }
     // A dry run names the emptied folders and keys the real run removes.
@@ -1442,6 +1527,7 @@ fn removal_log(outcome: &DeletionOutcome, dry_run: bool) -> Vec<String> {
         if outcome.kept > 0 {
             parts.push(format!("{} kept, {}", outcome.kept, safety::CHANGED));
         }
+        parts.extend(documents::count_text(&outcome.documents).map(|what| format!("{what} kept")));
         parts.join(", ")
     });
     lines
@@ -1560,6 +1646,8 @@ fn complete_status(name: &str, out: &Outcome, dry_run: bool) -> String {
         format!(
             "{name} is still registered. The uninstaller may have been cancelled or has failed."
         )
+    } else if let Some(what) = only_documents_stay(out) {
+        format!("{name}: {what} kept.")
     } else if !out.unseen.is_empty() && out.unseen.len() == out.verdict.remaining.len() {
         format!(
             "{name}: {} not on the list before. Scan for leftovers to remove what is still there.",
@@ -1581,6 +1669,13 @@ fn complete_status(name: &str, out: &Outcome, dry_run: bool) -> String {
     } else {
         format!("{name}: some items could not be removed.")
     }
+}
+
+/// The documents of a person's, when nothing else is left of the program.
+fn only_documents_stay(out: &Outcome) -> Option<String> {
+    let removal = out.removal.as_ref().filter(|o| o.failed == 0)?;
+    let on_purpose = out.verdict.remaining.iter().all(|l| removal.stayed(l));
+    documents::count_text(&removal.documents).filter(|_| on_purpose)
 }
 
 /// How many items a complete removal took: each removed item and every

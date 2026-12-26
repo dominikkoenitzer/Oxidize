@@ -10,7 +10,8 @@ whether administrator rights are needed, whether a backup is kept, and in
 shown and only once, after closing copies of the program still running from
 its folders. It takes nothing the plan did not list. What another program has
 moved into since stays, with the status `changed`, and so does what only showed
-up later. A listed entry that is gone, or an uninstaller still running when the
+up later. Your own documents in a data folder stay too, with the status
+`documents_kept`, and `documents` names them. A listed entry that is gone, or an uninstaller still running when the
 wait ran out, stops the plan, and the result names the programs it did not start. Your assistant asks you before it calls a tool, unless you told it
 to stop asking for this one, so nothing is removed until you agree to that
 step.

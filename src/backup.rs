@@ -427,7 +427,7 @@ impl BackupSession {
 }
 
 /// Removes `dir` and the folders under it while nothing else is inside; links are not followed.
-fn remove_empty_folders(dir: &Path) {
+pub(crate) fn remove_empty_folders(dir: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             if entry.file_type().is_ok_and(|t| t.is_dir()) {

@@ -34,6 +34,8 @@ folder or key with the exact name, or names a file of the program. What is
 found by its name alone is Medium: listed for you to look at, never taken by
 default. So is an install folder that may hold files of your own, and a
 vendor's folder with anything in it that is not known to be the program's. A removal takes High only, unless you add `--medium` or `--all`.
+Office documents, photos, films and sound in a data folder never go with the
+rest: they are named by themselves and need a yes of their own.
 A removal is permanent unless you ask
 for a backup: with `--backup`, or Back up before deleting turned on in the
 window, everything Oxidize removes is backed up first and can be put back with

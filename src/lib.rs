@@ -5,6 +5,7 @@ pub mod clean;
 pub mod cli;
 pub mod commands;
 pub mod complete;
+pub mod documents;
 pub mod exit;
 pub mod hunter;
 pub mod lnk;

@@ -103,6 +103,7 @@ Enum values, exactly as printed:
   "already_gone": 0,
   "failed": 0,
   "changed": 0,
+  "documents": { "count": 0, "bytes": 0, "paths": [] },
   "backup": "2026-01-01 120000 Example Player",
   "permanent": false,
   "emptied_folders": [],
@@ -113,8 +114,9 @@ Enum values, exactly as printed:
 }
 ```
 
-- `status` is `"removed"`, `"removed_after_restart"` for a service Windows only marked for deletion, `"gone"`, `"failed"`, `"changed"` for an item that stayed because it is not what the list showed any more, or `"would_remove"` in a dry run; `error` is set when it failed. `removed` counts both kinds of removal.
+- `status` is `"removed"`, `"removed_after_restart"` for a service Windows only marked for deletion, `"gone"`, `"failed"`, `"changed"` for an item that stayed because it is not what the list showed any more, `"documents_kept"` for a folder or file that stays for the user's own documents in it, also in a dry run, or `"would_remove"` in a dry run; `error` is set when it failed. `removed` counts both kinds of removal.
 - `changed` counts the items that stayed as changed; they are in none of the other counts.
+- `documents` is what stays of the user's own documents, with every path. The rest of their folder goes. An item with `"documents_kept"` is in none of the other counts.
 - `backup` is the backup name for `oxidize restore`, or null without `--backup`.
 - `permanent` is true when no backup was kept, so nothing can be restored.
 - `emptied_folders` and `emptied_keys` name a vendor folder or registry key that held nothing but the removed items and was removed with them; they are not in `items` or `removed`. A dry run names the same ones the real run would remove.

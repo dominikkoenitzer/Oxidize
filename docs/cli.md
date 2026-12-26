@@ -93,6 +93,13 @@ Medium too, with the reason beside it:
 A folder in your profile that carries only the program's name and may hold files
 of your own is Low. A folder that holds Documents, another account's profile or
 the backups is never removed.
+
+Your own documents in a data folder (AppData or ProgramData) stay when the rest
+goes: office documents, photos, films and sound, told by the ending of the file.
+They are listed with their number and size, and after the removal a question of
+their own asks about them. `-y` and `--json` do not ask it, so there they stay,
+at every level. Notes in plain text and databases count as the program's.
+
 `--remove` takes the high-confidence ones;
 `--medium` adds the plausible ones, `--all` takes everything listed. The same as
 one flag: `--level high`, `--level medium` or `--level low`.
@@ -100,7 +107,7 @@ one flag: `--level high`, `--level medium` or `--level low`.
 | flag | |
 |---|---|
 | `--dry-run` | show what would happen, change nothing |
-| `-y`, `--yes` | answer yes to every prompt |
+| `-y`, `--yes` | answer yes to every prompt but the one about your own documents, which stay |
 | `--json` | machine-readable output |
 | `--no-color` | plain output without colour |
 | `--elevate` | relaunch as administrator |
@@ -149,7 +156,8 @@ reasons), `below_level` and `kept` (the items below the chosen level, with
 reasons), `unseen` (what was on no list before the removal began, so it
 stayed), `machine_only` (true when the run covered only the whole PC), `closed` (the processes it closed), `uninstaller`,
 `uninstaller_step`, `removal` (with the `backup` name, and `permanent`, true
-when no backup was kept) and `seconds`; a run that stopped early has
+when no backup was kept, and `documents`, the `count`, `bytes` and `paths` of
+your own documents that stay) and `seconds`; a run that stopped early has
 `error`, the plain sentence, and `error_chain` with every cause when that
 says more. A dry
 run has `would_close`, `would_end` and `would_remove` instead, and
@@ -176,7 +184,7 @@ programs would go into one), `analysis` (each category in `findings` with
 `bytes`, `count`, `kept`, `notes`, `needs_admin` and `preselected`, and the
 `folders` of removed programs with their confidence), `chosen`,
 `chosen_folders` and `chosen_bytes`. Each `kept` entry has a `code`
-(`recent`, `recently_deleted`, `in_use`, `changed`, `protected`, `repository`,
+(`recent`, `recently_deleted`, `in_use`, `changed`, `documents`, `protected`, `repository`,
 `access_denied`, `unreadable`, `needs_admin`, `running`, `left_out`,
 `uncommitted`, `checkout_unknown`, `failed`), the
 `reason` in words, a

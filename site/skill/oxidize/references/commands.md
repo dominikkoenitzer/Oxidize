@@ -9,7 +9,7 @@ These work with every command, before or after it.
 | flag | effect |
 |---|---|
 | `--dry-run` | Show what would happen, change nothing. No question is asked. |
-| `-y`, `--yes` | Answer yes to every question. |
+| `-y`, `--yes` | Answer yes to every question but the one about the user's own documents, which stay. |
 | `--json` | Print one JSON document on stdout instead of text. Never asks; without `-y` every question counts as no. |
 | `--no-color` | Plain text without colour. `--json` implies it. |
 | `--backup` | Keep a backup of what is removed, so `restore` can put it back. Without it, removals are permanent. |
@@ -57,6 +57,7 @@ Removes each program completely: closes what runs from its folders, runs its own
 - After an uninstaller, leftovers are removed only once the program has left the list.
 - Some of Windows' records of a removed file, such as the history of a shortcut, only show once the file is gone. Such records under a registry key that was shown and chosen go in one more pass, into the same backup, and a last scan follows. There is never a third pass. Anything else that only shows up after the uninstaller stays and is named, with the `scan --remove` command for it.
 - Right before an item goes, Oxidize looks once more at what is installed. One that another program has moved into since the list was made stays, as changed since it was shown.
+- The user's own documents in a data folder (AppData or ProgramData) never go with the rest, at any level: office documents, photos, films and sound, told by the ending of the file. Only a question of its own in a terminal or in the window takes them. With `-y` or `--json` it is not asked and they stay. Plain text and databases count as the program's.
 - The last scan ends the run with `Nothing left.` or a list of what is still there and why. Items below the chosen level are counted as kept.
 - `--dry-run`: lists every process it would close and every item it would remove, and says whether the uninstaller would run. Nothing is closed, started or removed.
 - A Store app guarded as `protected` in `list` is refused. Removing a Store app cannot be backed up; its leftovers found afterwards are. What runs from the app's install folder is closed first, as for a program; one that stays stops the removal. A helper with no window is named in `would_stay` (dry run) or with `"windowless": true` in `closed`.

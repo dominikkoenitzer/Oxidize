@@ -62,6 +62,11 @@
   In the window, Remove completely shows the list in its question.
 - Right before an item goes, Oxidize looks once more whose it is. One that
   another program has moved into since stays, as changed since it was shown.
+- Your own documents in a program's data folder (AppData or ProgramData) never
+  go with the rest: office documents, photos, films and sound are named by
+  themselves, with their number and size. A terminal and the window ask about
+  them in a question of their own. `--yes`, `--json`, `--all`, `clean` and an
+  assistant's plan leave them and say so.
 - Run as administrator with another account's password, Oxidize covers only
   what belongs to the whole PC and says so (`machine_only`).
 - A restore leaves a value, key or task that is different now as it is and

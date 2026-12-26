@@ -15,7 +15,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dry_run: bool,
 
-    /// Answer yes to every prompt.
+    /// Answer yes to every prompt but the one about your own documents.
     #[arg(short = 'y', long = "yes", global = true)]
     pub yes: bool,
 

@@ -851,7 +851,7 @@ fn apply_step(
     let mut kept = 0;
     let mut failed = match r.remove_items(planned, &name, plan.backup) {
         Ok(outcome) => {
-            kept = outcome.kept;
+            kept = outcome.kept + outcome.documents.len();
             let failed = outcome.failed > 0;
             let failed_items: Vec<Leftover> = planned
                 .iter()
@@ -913,7 +913,7 @@ fn apply_step(
     out["remaining"] = json!(after.items);
     out["machine_only"] = json!(after.machine_only);
     out["note"] = json!(after.machine_only.then_some(crate::reach::MACHINE_ONLY));
-    // What changed since the plan was shown stays, and the second scan may not list it any more.
+    // What changed since the plan was shown stays, as do documents of a person's, and the second scan may not list it any more.
     out["nothing_left"] = json!(verdict.nothing_left && kept == 0);
     out["failed"] = json!(failed);
     (out, crate::uninstall::End::Ran)

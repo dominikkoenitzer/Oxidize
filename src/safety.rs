@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use crate::backup::BackupSession;
+use crate::documents::{self, Document};
 use crate::model::{Leftover, LeftoverKind};
 use crate::reach::{Reach, LEFT_OUT};
 use crate::scanner;
@@ -45,6 +46,8 @@ pub enum ItemStatus {
     WouldRemove,
     /// It stays, as it is no longer what the list showed.
     Changed,
+    /// Documents of a person's in it stay, and it with them; the rest of it goes.
+    DocumentsKept(Vec<Document>),
 }
 
 /// Why an item with [`ItemStatus::Changed`] stays.
@@ -65,6 +68,8 @@ pub struct DeletionOutcome {
     pub failed: usize,
     /// Items that stay because they changed since they were shown. No failure.
     pub kept: usize,
+    /// The documents of a person's that stay, each once. Only [`remove_documents`] takes them.
+    pub documents: Vec<Document>,
     pub backup_dir: Option<PathBuf>,
     pub backup_name: Option<String>,
     pub items: Vec<ItemOutcome>,
@@ -79,10 +84,10 @@ pub struct DeletionOutcome {
 }
 
 impl DeletionOutcome {
-    /// Did this item stay because it changed since it was shown?
+    /// Did this item stay on purpose: changed since it was shown, or for the documents in it?
     pub fn stayed(&self, item: &Leftover) -> bool {
         self.items.iter().any(|i| {
-            matches!(i.status, ItemStatus::Changed)
+            matches!(i.status, ItemStatus::Changed | ItemStatus::DocumentsKept(_))
                 && i.kind == item.kind
                 && i.path.eq_ignore_ascii_case(&item.path)
         })
@@ -96,14 +101,41 @@ impl DeletionOutcome {
         self.skipped += later.skipped;
         self.failed += later.failed;
         self.kept += later.kept;
+        documents::add(&mut self.documents, later.documents);
         self.items.extend(later.items);
         self.emptied_parents.extend(later.emptied_parents);
         self.emptied_keys.extend(later.emptied_keys);
         self.permanent |= later.permanent;
+        self.take_backup(later.backup_dir, later.backup_name);
+    }
+
+    fn take_backup(&mut self, dir: Option<PathBuf>, name: Option<String>) {
         if self.backup_dir.is_none() {
-            self.backup_dir = later.backup_dir;
-            self.backup_name = later.backup_name;
+            self.backup_dir = dir;
+            self.backup_name = name;
         }
+    }
+
+    /// Count the removal of the documents in with this one: what stayed for them is judged anew.
+    pub fn absorb_documents(&mut self, later: DeletionOutcome) {
+        for now in later.items {
+            let before = self.items.iter_mut().find(|i| {
+                matches!(i.status, ItemStatus::DocumentsKept(_))
+                    && i.kind == now.kind
+                    && i.path == now.path
+            });
+            if let Some(before) = before {
+                *before = now;
+            }
+        }
+        self.attempted += later.attempted;
+        self.deleted += later.deleted;
+        self.skipped += later.skipped;
+        self.failed += later.failed;
+        self.kept += later.kept;
+        self.documents = later.documents;
+        self.emptied_parents.extend(later.emptied_parents);
+        self.take_backup(later.backup_dir, later.backup_name);
     }
 }
 
@@ -456,6 +488,22 @@ pub fn remove_leftovers_into(
     remove_as_shown(items, program_label, ctx, backup, &Installed::now)
 }
 
+/// Remove the documents `earlier` left, after a yes that was only about them, into the same backup. A document that came since stays.
+pub fn remove_documents(
+    items: &[Leftover],
+    program_label: &str,
+    ctx: &SafetyContext,
+    earlier: &DeletionOutcome,
+) -> Result<DeletionOutcome> {
+    let theirs = items.iter().filter(|l| {
+        earlier.items.iter().any(|i| {
+            matches!(i.status, ItemStatus::DocumentsKept(_)) && i.kind == l.kind && i.path == l.path
+        })
+    });
+    let agreed = documents::agree(theirs.cloned().collect(), &earlier.documents);
+    remove_leftovers_into(&agreed, program_label, ctx, earlier.backup_dir.as_deref())
+}
+
 /// The removal itself. `installed` reads what is installed now, once, to ask each item again whose it is.
 pub(crate) fn remove_as_shown(
     items: &[Leftover],
@@ -486,13 +534,24 @@ pub(crate) fn remove_as_shown(
                 status: match kept_reason(l, &reach) {
                     Some(why) => ItemStatus::Failed(why),
                     None if again.changed(l) => ItemStatus::Changed,
-                    None => ItemStatus::WouldRemove,
+                    None => match documents::split(l) {
+                        Err(e) => ItemStatus::Failed(crate::util::plain_reason(e.as_ref())),
+                        Ok(parts) if parts.stay.is_empty() => ItemStatus::WouldRemove,
+                        Ok(parts) => ItemStatus::DocumentsKept(parts.stay),
+                    },
                 },
             })
             .collect();
+        for i in &outcome.items {
+            if let ItemStatus::DocumentsKept(stay) = &i.status {
+                documents::add(&mut outcome.documents, stay.clone());
+            }
+        }
         let changed = |i: &&ItemOutcome| matches!(i.status, ItemStatus::Changed);
         outcome.kept = outcome.items.iter().filter(changed).count();
-        outcome.attempted = items.len() - outcome.kept;
+        let for_documents = |i: &&ItemOutcome| matches!(i.status, ItemStatus::DocumentsKept(_));
+        outcome.attempted =
+            items.len() - outcome.kept - outcome.items.iter().filter(for_documents).count();
         (outcome.emptied_parents, outcome.emptied_keys) =
             would_empty(items, ctx.keep_emptied_parents);
         return Ok(outcome);
@@ -538,8 +597,18 @@ pub(crate) fn remove_as_shown(
             });
             continue;
         }
+        let removal = remove_but_documents(item, session.as_mut(), &tasks, &reach);
+        if let Ok(ItemStatus::DocumentsKept(stay)) = &removal {
+            documents::add(&mut outcome.documents, stay.clone());
+            outcome.items.push(ItemOutcome {
+                path: item.path.clone(),
+                kind: item.kind,
+                status: ItemStatus::DocumentsKept(stay.clone()),
+            });
+            continue;
+        }
         outcome.attempted += 1;
-        let status = match remove_one(item, session.as_mut(), &tasks, &reach) {
+        let status = match removal {
             Ok(ItemStatus::AlreadyGone) => {
                 outcome.skipped += 1;
                 ItemStatus::AlreadyGone
@@ -626,11 +695,18 @@ pub fn would_empty(items: &[Leftover], keep_emptied_parents: bool) -> (Vec<PathB
 
 fn would_empty_folders(items: &[Leftover], user_files: &[PathBuf]) -> Vec<PathBuf> {
     let key = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    // A folder with documents that stay is not gone, so nothing above it is left empty.
+    let staying: std::collections::HashSet<String> = items
+        .iter()
+        .filter(|l| documents::split(l).is_ok_and(|parts| !parts.stay.is_empty()))
+        .map(|l| key(Path::new(&l.path)))
+        .collect();
     let going: std::collections::HashSet<String> = items
         .iter()
         .filter(|l| matches!(l.kind, LeftoverKind::File | LeftoverKind::Directory))
         .map(|l| Path::new(&l.path))
         .filter(|p| p.symlink_metadata().is_ok())
+        .filter(|p| !staying.contains(&key(p)))
         .map(key)
         .collect();
     let mut out: Vec<PathBuf> = Vec::new();
@@ -752,6 +828,47 @@ fn forget_backup(session: Option<&mut BackupSession>, count: Option<usize>) {
     if let (Some(s), Some(n)) = (session, count) {
         let _ = s.forget_since(n);
     }
+}
+
+/// Remove one item, all but the documents of a person's in it that nobody said yes to.
+fn remove_but_documents(
+    item: &Leftover,
+    mut session: Option<&mut BackupSession>,
+    tasks: &[system::TaskInfo],
+    reach: &Reach,
+) -> Result<ItemStatus> {
+    let is_path = matches!(item.kind, LeftoverKind::File | LeftoverKind::Directory);
+    let path = Path::new(&item.path);
+    if !is_path || path.symlink_metadata().is_err() {
+        return remove_one(item, session, tasks, reach);
+    }
+    // What is kept as a whole is not taken in pieces either.
+    if let Some(why) = kept_reason(item, reach) {
+        bail!(why);
+    }
+    let parts = documents::split(item)?;
+    if parts.goes.len() == 1 && parts.goes[0].1 == path {
+        return remove_one(item, session, tasks, reach);
+    }
+    let mut gone = false;
+    for (kind, piece) in parts.goes {
+        let mut one = item.clone();
+        one.kind = kind;
+        one.path = piece.display().to_string();
+        match remove_one(&one, session.as_deref_mut(), tasks, reach) {
+            Ok(_) => gone = true,
+            Err(e) if gone => return Err(e).context("part of the folder is gone already"),
+            Err(e) => return Err(e),
+        }
+    }
+    if parts.stay.is_empty() {
+        crate::backup::remove_empty_folders(path);
+        if path.symlink_metadata().is_ok() {
+            bail!("something new is in the folder, so it stays");
+        }
+        return Ok(ItemStatus::Removed);
+    }
+    Ok(ItemStatus::DocumentsKept(parts.stay))
 }
 
 /// Remove one item and say what became of it.
@@ -1416,12 +1533,17 @@ mod tests {
             kind: LeftoverKind::File,
             status: ItemStatus::Removed,
         };
+        let document = |path: &str| Document {
+            path: PathBuf::from(path),
+            bytes: 1,
+        };
         let mut first = DeletionOutcome {
             attempted: 3,
             deleted: 2,
             skipped: 1,
             failed: 0,
             kept: 1,
+            documents: vec![document("a.odt")],
             backup_dir: Some(PathBuf::from("first backup")),
             backup_name: Some("first".to_string()),
             items: vec![item("a"), item("b")],
@@ -1436,6 +1558,7 @@ mod tests {
             skipped: 4,
             failed: 6,
             kept: 5,
+            documents: vec![document("a.odt"), document("b.odt")],
             backup_dir: Some(PathBuf::from("later backup")),
             backup_name: Some("later".to_string()),
             items: vec![item("c")],
@@ -1873,5 +1996,111 @@ mod tests {
         .unwrap();
         assert!(kept(&out), "{:?}", out.items);
         assert!(file.exists());
+    }
+
+    /// `Lumen` in a data folder: a person's letter and photo beside what the program wrote.
+    fn data_with_documents(root: &Path) -> PathBuf {
+        let data = root.join("AppData").join("Brightway").join("Lumen");
+        for (path, text) in [
+            ("settings.ini", "theme=dark"),
+            ("cache/a.bin", "x"),
+            ("notes/letter.odt", "letter"),
+            ("notes/index.db", "x"),
+            ("notes/2024/harbor.JPG", "photo"),
+        ] {
+            let file = data.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        data
+    }
+
+    fn there(data: &Path) -> Vec<bool> {
+        [
+            "settings.ini",
+            "cache",
+            "notes/index.db",
+            "notes/letter.odt",
+            "notes/2024/harbor.JPG",
+        ]
+        .iter()
+        .map(|p| data.join(p).exists())
+        .collect()
+    }
+
+    #[test]
+    fn documents_in_a_data_folder_never_go_with_the_rest() {
+        for backup in [false, true] {
+            let root = crate::backup::TestDir::new("oxidize_documents_stay_test");
+            let data = data_with_documents(&root);
+            for confidence in [Confidence::High, Confidence::Medium, Confidence::Low] {
+                let items = [folder_item(&data, confidence)];
+                let dry = remove_leftovers(&items, "Lumen", &removal(true, backup)).unwrap();
+                assert_eq!(dry.documents.len(), 2, "{:?}", dry.items);
+                assert!(dry.emptied_parents.is_empty(), "{:?}", dry.emptied_parents);
+                let out = remove_leftovers(&items, "Lumen", &removal(false, backup)).unwrap();
+                assert_eq!(there(&data), [false, false, false, true, true]);
+                assert_eq!((out.deleted, out.failed), (0, 0), "{:?}", out.items);
+                assert!(out.stayed(&items[0]));
+                assert_eq!(documents::bytes(&out.documents), 11);
+                assert!(out.emptied_parents.is_empty(), "{:?}", out.emptied_parents);
+            }
+        }
+    }
+
+    #[test]
+    fn the_yes_to_the_documents_takes_the_ones_it_named_and_the_folder() {
+        for backup in [false, true] {
+            let root = crate::backup::TestDir::new("oxidize_documents_agreed_test");
+            let data = data_with_documents(&root);
+            let items = [folder_item(&data, Confidence::High)];
+            let ctx = removal(false, backup);
+            let mut out = remove_leftovers(&items, "Lumen", &ctx).unwrap();
+            // One that came after the question was not part of the yes.
+            let late = data.join("late.pdf");
+            std::fs::write(&late, "new").unwrap();
+            let second = remove_documents(&items, "Lumen", &ctx, &out).unwrap();
+            assert_eq!(there(&data), [false; 5], "{:?}", second.items);
+            assert_eq!(second.documents.len(), 1, "{:?}", second.items);
+            assert!(late.exists());
+            out.absorb_documents(second);
+            let third = remove_documents(&items, "Lumen", &ctx, &out).unwrap();
+            out.absorb_documents(third);
+            assert!(!data.exists());
+            assert!(out.documents.is_empty() && !out.stayed(&items[0]));
+            assert_eq!((out.attempted, out.deleted, out.failed), (1, 1, 0));
+        }
+    }
+
+    #[test]
+    fn a_document_listed_by_itself_and_with_its_folder_is_named_once() {
+        let root = crate::backup::TestDir::new("oxidize_documents_once_test");
+        let data = data_with_documents(&root);
+        let mut letter = folder_item(&data.join("notes/letter.odt"), Confidence::High);
+        letter.kind = LeftoverKind::File;
+        let items = [
+            letter,
+            folder_item(&data.join("notes"), Confidence::High),
+            folder_item(&data, Confidence::High),
+        ];
+        let out = remove_leftovers(&items, "Lumen", &removal(false, false)).unwrap();
+        assert_eq!(out.documents.len(), 2, "{:?}", out.items);
+        assert_eq!(there(&data), [false, false, false, true, true]);
+    }
+
+    #[test]
+    fn a_data_folder_without_documents_goes_whole() {
+        let root = crate::backup::TestDir::new("oxidize_documents_none_test");
+        let data = root.join("AppData").join("Brightway").join("Lumen");
+        std::fs::create_dir_all(data.join("cache")).unwrap();
+        std::fs::write(data.join("cache").join("a.bin"), "x").unwrap();
+        let out = remove_leftovers(
+            &[folder_item(&data, Confidence::High)],
+            "Lumen",
+            &removal(false, false),
+        )
+        .unwrap();
+        assert_eq!((out.deleted, out.documents.len()), (1, 0));
+        assert!(!data.exists());
     }
 }

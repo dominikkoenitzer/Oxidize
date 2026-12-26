@@ -31,6 +31,7 @@ use std::time::{Duration, SystemTime};
 use serde::ser::SerializeStruct;
 use serde::Serialize;
 
+use crate::documents;
 use crate::model::{Confidence, Leftover, LeftoverKind, Program};
 use crate::orphans::OrphanFolder;
 use crate::reach::Reach;
@@ -177,6 +178,8 @@ pub enum KeptReason {
     CheckoutUnknown,
     /// Claimed by a program that was installed after the folder was shown.
     Changed,
+    /// Documents of a person's in the folder of a removed program.
+    Documents,
     Failed(String),
     /// Not deleted, as the backup folder could not be made.
     NoBackup(safety::BackupRefused),
@@ -200,6 +203,7 @@ impl KeptReason {
             KeptReason::Uncommitted => "uncommitted",
             KeptReason::CheckoutUnknown => "checkout_unknown",
             KeptReason::Changed => "changed",
+            KeptReason::Documents => "documents",
             // Scripts read a backup refusal as the failure it always was.
             KeptReason::Failed(_) | KeptReason::NoBackup(_) => "failed",
         }
@@ -221,6 +225,7 @@ impl KeptReason {
             KeptReason::Uncommitted => "in a git checkout with uncommitted work".to_string(),
             KeptReason::CheckoutUnknown => "in a git checkout git could not check".to_string(),
             KeptReason::Changed => safety::CHANGED.to_string(),
+            KeptReason::Documents => "documents of your own".to_string(),
             KeptReason::Failed(e) => e.clone(),
             // Each front end says why and what to do in its own words.
             KeptReason::NoBackup(_) => "not deleted without a backup".to_string(),
@@ -1720,6 +1725,11 @@ fn remove_dirs(
                     }
                     ItemStatus::Failed(e) => c.keep(KeptReason::Failed(e.clone()), 1, *bytes),
                     ItemStatus::Changed => c.keep(KeptReason::Changed, 1, *bytes),
+                    ItemStatus::DocumentsKept(stay) => {
+                        let stays = documents::bytes(stay);
+                        c.freed += bytes.saturating_sub(stays);
+                        c.keep(KeptReason::Documents, stay.len(), stays);
+                    }
                     ItemStatus::AlreadyGone | ItemStatus::WouldRemove => {}
                 }
             }

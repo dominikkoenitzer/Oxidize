@@ -92,6 +92,11 @@ const PERSONS_KINDS: &[&str] = &[
     "tif", "tiff", "wav", "webm", "wma", "wmv", "xls", "xlsm", "xlsx",
 ];
 
+/// Is a file of this name of a kind that holds a person's work?
+pub(crate) fn persons_kind(name: &str) -> bool {
+    PERSONS_KINDS.contains(&ending(name).as_str())
+}
+
 /// Kinds a program writes for its own settings, and nobody keeps work in. Databases are not here: many programs keep a person's notes or library in one.
 const SETTINGS_KINDS: &[&str] = &["cfg", "conf", "config", "ini"];
 

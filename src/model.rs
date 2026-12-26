@@ -316,6 +316,9 @@ pub struct Leftover {
     /// What the list this item is on was made from, to ask once more right before it goes.
     #[serde(skip)]
     pub seen: Option<Arc<Seen>>,
+    /// The documents of a person's in it that were asked about by themselves and may go. Any other stays.
+    #[serde(skip)]
+    pub agreed: Option<Arc<BTreeSet<PathBuf>>>,
 }
 
 impl Leftover {
@@ -339,6 +342,7 @@ impl Leftover {
             protected: None,
             held: None,
             seen: None,
+            agreed: None,
         }
     }
 

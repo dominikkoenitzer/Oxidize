@@ -26,6 +26,7 @@ use crate::cli::{
     BackupsArgs, CleanArgs, Cli, Commands, LevelOpts, ListArgs, OrphansArgs, ProtectArgs,
     RestoreArgs, ScanArgs, SortKey, TraceArgs, UninstallArgs,
 };
+use crate::documents::{self, Document};
 use crate::exit::{self, Failure};
 use crate::model::{
     Confidence, Group, Leftover, Package, Program, ScanReport, ScanTarget, SignatureKind,
@@ -75,6 +76,12 @@ impl Global {
             return false;
         }
         term::confirm(question, default_yes)
+    }
+
+    /// The question that is only about a person's own documents. `-y` is the yes to the rest and never to them, so with it, as with JSON, nothing is asked and they stay.
+    fn documents_question(&self, found: &[Document]) -> Option<String> {
+        let asks = !self.yes && !self.json && !self.dry_run;
+        documents::question(found, self.backup).filter(|_| asks)
     }
 }
 
@@ -1306,7 +1313,7 @@ impl ProgramRun {
                 )
             ),
             // Removal was offered and declined.
-            Some(o) if o.attempted == 0 => {
+            Some(o) if o.attempted == 0 && o.documents.is_empty() => {
                 format!("{} kept", plural(self.found, "leftover", "leftovers"))
             }
             Some(o) => {
@@ -1322,6 +1329,8 @@ impl ProgramRun {
                     parts.push(format!("{} failed", o.failed));
                 }
                 parts.extend(kept_part(o.kept));
+                parts
+                    .extend(documents::count_text(&o.documents).map(|what| format!("{what} kept")));
                 parts.join(", ")
             }
             None if self.found == 0 => "no leftovers".to_string(),
@@ -1520,6 +1529,7 @@ fn print_complete(name: &str, out: &complete::Outcome, dry_run: bool) {
     if let Some(kept) = out.removal.as_ref().and_then(|o| kept_part(o.kept)) {
         println!("{kept}");
     }
+    print_documents(out.removal.as_ref().map_or(&[], |o| &o.documents));
     if !v.remaining.is_empty() {
         println!("{}", term::bold("Still there"));
         print_items(&v.remaining, true);
@@ -1673,6 +1683,7 @@ impl complete::Pc for CliPc<'_> {
             // The list above says what would go and why; the folders and keys it empties come after it.
             let outcome = safety::remove_leftovers(items, label, &self.g.safety())?;
             if !self.g.json {
+                print_documents(&outcome.documents);
                 let emptied = print_emptied(&outcome.emptied_parents, &outcome.emptied_keys);
                 println!();
                 println!(
@@ -3506,7 +3517,7 @@ fn would_remove_line(what: &str, backup: bool) -> String {
 
 /// Items were selected and none was tried: the question was answered no.
 fn declined(selected: usize, o: &DeletionOutcome, dry_run: bool) -> bool {
-    !dry_run && selected > 0 && o.attempted == 0 && o.kept == 0
+    !dry_run && selected > 0 && o.attempted == 0 && o.kept == 0 && o.documents.is_empty()
 }
 
 fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<DeletionOutcome> {
@@ -3525,6 +3536,7 @@ fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<Deleti
             for item in &outcome.items {
                 println!("{}", item_line(item));
             }
+            print_documents(&outcome.documents);
             let emptied = print_emptied(&outcome.emptied_parents, &outcome.emptied_keys);
             println!();
             println!(
@@ -3542,6 +3554,7 @@ fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<Deleti
     let (folders, keys) = safety::would_empty(selected, ctx.keep_emptied_parents);
     let mut emptied = 0;
     if !g.json {
+        print_documents(&documents::in_items(selected));
         emptied = print_emptied(&folders, &keys);
         println!();
     }
@@ -3564,11 +3577,33 @@ fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<Deleti
         return Ok(DeletionOutcome::default());
     }
 
-    let outcome = safety::remove_leftovers(selected, label, &ctx)?;
+    let mut outcome = safety::remove_leftovers(selected, label, &ctx)?;
     if !g.json {
         print_outcome(&outcome);
     }
+    let question = g.documents_question(&outcome.documents);
+    if question.is_some_and(|q| term::confirm(&q, false)) {
+        let later = safety::remove_documents(selected, label, &ctx, &outcome)?;
+        print_outcome(&later);
+        outcome.absorb_documents(later);
+    }
     Ok(outcome)
+}
+
+/// Name the documents of a person's that a removal leaves, by themselves: how many, how big and which.
+fn print_documents(found: &[Document]) {
+    let Some(what) = documents::count_text(found) else {
+        return;
+    };
+    println!();
+    println!("{}", term::bold(&format!("{what} in a data folder stay")));
+    for d in found {
+        println!(
+            "  {}  {}",
+            d.path.display(),
+            term::dim(&util::human_size(d.bytes))
+        );
+    }
 }
 
 /// Name each folder and key that goes because the removal leaves it empty,
@@ -3613,6 +3648,15 @@ fn item_line(item: &ItemOutcome) -> String {
             item.path,
             term::dim(safety::CHANGED)
         ),
+        ItemStatus::DocumentsKept(stay) => format!(
+            "  {}  {}  {}",
+            term::dim("kept   "),
+            item.path,
+            term::dim(&format!(
+                "only {}",
+                documents::count_text(stay).unwrap_or_default()
+            ))
+        ),
     }
 }
 
@@ -3651,6 +3695,7 @@ fn print_outcome(outcome: &DeletionOutcome) {
         parts.push(format!("{} failed", outcome.failed));
     }
     parts.extend(kept_part(outcome.kept));
+    parts.extend(documents::count_text(&outcome.documents).map(|what| format!("{what} kept")));
     println!("{}", parts.join(", "));
     if outcome.failed > 0 && !safety::is_elevated() {
         println!(
@@ -3675,6 +3720,12 @@ pub(crate) fn removal_json(outcome: &Option<DeletionOutcome>) -> serde_json::Val
             "already_gone": o.skipped,
             "failed": o.failed,
             "changed": o.kept,
+            // They are never part of the yes to the rest.
+            "documents": {
+                "count": o.documents.len(),
+                "bytes": documents::bytes(&o.documents),
+                "paths": o.documents.iter().map(|d| d.path.display().to_string()).collect::<Vec<_>>(),
+            },
             "backup": o.backup_name,
             "permanent": o.permanent,
             "emptied_folders": o.emptied_parents.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
@@ -3688,6 +3739,7 @@ pub(crate) fn removal_json(outcome: &Option<DeletionOutcome>) -> serde_json::Val
                     ItemStatus::Failed(_) => "failed",
                     ItemStatus::WouldRemove => "would_remove",
                     ItemStatus::Changed => "changed",
+                    ItemStatus::DocumentsKept(_) => "documents_kept",
                 },
                 "error": match &i.status { ItemStatus::Failed(e) => Some(e.as_str()), _ => None },
             })).collect::<Vec<_>>(),
@@ -6169,5 +6221,23 @@ mod tests {
                 true
             )
         );
+    }
+
+    #[test]
+    fn a_yes_to_everything_is_no_yes_to_documents() {
+        let found = [Document {
+            path: PathBuf::from("letter.odt"),
+            bytes: 6,
+        }];
+        let ask = |yes, json| {
+            let mut g = unattended(false, false);
+            (g.yes, g.json) = (yes, json);
+            g.documents_question(&found)
+        };
+        for (yes, json) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(ask(yes, json), None);
+        }
+        let asked = ask(false, false).unwrap();
+        assert!(asked.contains("1 document of your own"), "{asked}");
     }
 }

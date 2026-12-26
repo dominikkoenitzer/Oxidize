@@ -431,7 +431,7 @@ impl Outcome {
             && self
                 .removal
                 .as_ref()
-                .is_none_or(|o| o.failed == 0 && o.kept == 0)
+                .is_none_or(|o| o.failed == 0 && o.kept == 0 && o.documents.is_empty())
     }
 
     /// The vendor's uninstaller ran without error and the program is still registered.
