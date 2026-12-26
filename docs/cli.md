@@ -192,7 +192,7 @@ included, are also looked through for links into the list: a subfolder that
 cannot be read or more than 500,000 entries there keep every game of that
 launcher from being uninstalled, and the sentence says how to go on. When
 Oxidize cannot tell the signed-in user from the shell window of its desktop,
-as in a remote shell, a task without a session, a replacement or agentur shell,
+as in a remote shell, a task without a session, a replacement shell,
 while Explorer restarts or in a run as SYSTEM, it cannot tell that user's
 list either, so nothing is removed or cleaned, and the run says so.
 
