@@ -106,6 +106,21 @@ pub fn read_raw(hive: Hive, subpath: &str, name: &str) -> Option<RegValue<'stati
     open_read(hive, subpath)?.get_raw_value(name).ok()
 }
 
+/// The value, or why it cannot be read.
+pub fn read_raw_now(hive: Hive, subpath: &str, name: &str) -> io::Result<RegValue<'static>> {
+    open_now(hive, subpath)?.get_raw_value(name)
+}
+
+/// The key opened for reading, or why it cannot be.
+pub fn open_now(hive: Hive, subpath: &str) -> io::Result<RegKey> {
+    open_below(&predef(hive), subpath)
+}
+
+/// `sub` below `key`, in the 64-bit view.
+pub fn open_below(key: &RegKey, sub: &str) -> io::Result<RegKey> {
+    key.open_subkey_with_flags(sub, KEY_READ | KEY_WOW64_64KEY)
+}
+
 /// The value as text, for the two string types only. `REG_MULTI_SZ` keeps
 /// its entries apart with NUL bytes, which no string round-trips, so it goes
 /// back as raw bytes.

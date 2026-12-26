@@ -729,6 +729,11 @@ fn tasks_root() -> PathBuf {
     windir().join("System32").join("Tasks")
 }
 
+/// Where Windows keeps the definition of the task `name`, such as `\Vendor\Update`.
+pub fn task_file(name: &str) -> PathBuf {
+    tasks_root().join(name.trim_start_matches('\\'))
+}
+
 /// Every task except Microsoft's own, read from the Task Scheduler folder.
 pub fn scheduled_tasks() -> Vec<TaskInfo> {
     let root = tasks_root();

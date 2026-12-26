@@ -1,5 +1,6 @@
 //! Undo a removal from its backup manifest.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -10,6 +11,9 @@ use crate::backup::{self, BackupInfo, Undo};
 use crate::model::{environment_key, Hive};
 use crate::{registry, system};
 
+use now::Compared;
+
+mod now;
 mod share;
 
 /// Result for one manifest entry.
@@ -17,22 +21,51 @@ mod share;
 pub struct RestoreItem {
     pub path: String,
     pub result: Result<(), String>,
+    /// Set when the entry stays because something else is there now: its place in the backup, to name in `replace`.
+    pub differs: Option<usize>,
 }
 
 /// Put back everything in the backup. Entries are restored in reverse order
 /// of removal, so a folder comes back before the shortcut that pointed at it.
-/// `dry_run` only lists what would happen.
+/// `dry_run` only lists what would happen. Everything is compared with what is
+/// there now before anything is written, and what is different stays.
 pub fn restore(info: &BackupInfo, dry_run: bool) -> Result<Vec<RestoreItem>> {
+    restore_replacing(info, dry_run, &BTreeSet::new())
+}
+
+/// `restore`, writing the entries in `replace` also over what is different now. Only a person's yes to a question that names the entry puts it there.
+pub fn restore_replacing(
+    info: &BackupInfo,
+    dry_run: bool,
+    replace: &BTreeSet<usize>,
+) -> Result<Vec<RestoreItem>> {
     let manifest = backup::read_manifest(&info.path)?;
     // A backup restored whole before entries were recorded counts as all home.
     let came_home = |i: usize| manifest.restored.is_some() || manifest.home.contains(&i);
     let mut moved_home = Vec::new();
     let mut out = Vec::new();
-    for (i, entry) in manifest.entries.iter().enumerate().rev() {
-        let result = match stays_inside(&info.path, &entry.undo) {
+    // Compared before the first write: one entry may write into the key of another.
+    let ready: Vec<Result<Compared>> = manifest
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            stays_inside(&info.path, &entry.undo)?;
+            check(&entry.undo, came_home(i))?;
+            Ok(now::compare(&entry.undo))
+        })
+        .collect();
+    for ((i, entry), ready) in manifest.entries.iter().enumerate().zip(ready).rev() {
+        let mut differs = None;
+        let result = match ready {
             Err(e) => Err(e),
-            Ok(()) if dry_run => check(&entry.undo, came_home(i)),
-            Ok(()) => undo(&entry.undo, came_home(i)),
+            Ok(Compared::Differs(why)) if !replace.contains(&i) => {
+                differs = Some(i);
+                Err(anyhow::anyhow!(why))
+            }
+            Ok(Compared::Same) => Ok(()),
+            Ok(_) if dry_run => Ok(()),
+            Ok(_) => undo(&entry.undo, came_home(i)),
         };
         if !dry_run && result.is_ok() && matches!(entry.undo, Undo::MoveBack { .. }) {
             moved_home.push(i);
@@ -40,6 +73,7 @@ pub fn restore(info: &BackupInfo, dry_run: bool) -> Result<Vec<RestoreItem>> {
         out.push(RestoreItem {
             path: entry.path.clone(),
             result: result.map_err(|e| format!("{e:#}")),
+            differs,
         });
     }
     // Listed as restored from now on, so its old item count does not read
@@ -657,6 +691,129 @@ mod tests {
                 "{sections:?} {key:?}"
             );
         }
+    }
+
+    /// A key of the test's own, gone again at the end.
+    struct TestKey(String);
+
+    impl TestKey {
+        fn new(name: &str) -> Self {
+            let sub = format!(r"Software\OxidizeTest{name}{}", std::process::id());
+            let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+            hkcu.create_subkey(&sub).unwrap();
+            TestKey(sub)
+        }
+
+        fn set(&self, name: &str, text: &str) {
+            let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+            let (key, _) = hkcu.create_subkey(&self.0).unwrap();
+            key.set_value(name, &text).unwrap();
+        }
+
+        fn get(&self, name: &str) -> Option<String> {
+            registry::read_string(Hive::CurrentUser, &self.0, name)
+        }
+    }
+
+    impl Drop for TestKey {
+        fn drop(&mut self) {
+            let _ = registry::delete_key_tree(Hive::CurrentUser, &self.0);
+        }
+    }
+
+    fn value_entry(key: &TestKey, name: &str, data: &str) -> Undo {
+        Undo::ValueWrite {
+            hive: Hive::CurrentUser,
+            subpath: key.0.clone(),
+            name: name.to_string(),
+            data: data.to_string(),
+            vtype: 1,
+        }
+    }
+
+    #[test]
+    fn a_value_set_anew_stays_and_one_that_is_gone_comes_back() {
+        let session = BackupSession::new("Oxidize Newer Value Test").unwrap();
+        let _cleanup = cleanup(&session, &[]);
+        let key = TestKey::new("NewerValue");
+        for (name, old) in [("Theme", "dark"), ("Gone", "back"), ("Kept", "as is")] {
+            add_entry(&session, value_entry(&key, name, old));
+        }
+        key.set("Theme", "light");
+        key.set("Kept", "as is");
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            let stays: Vec<_> = items
+                .iter()
+                .map(|i| (i.differs, i.result.is_ok()))
+                .collect();
+            // The last one removed comes first.
+            assert_eq!(stays, [(None, true), (None, true), (Some(0), false)]);
+            assert_eq!(key.get("Gone").is_some(), !dry_run);
+        }
+        assert_eq!(key.get("Theme").as_deref(), Some("light"));
+        // What stayed waits in the backup.
+        assert!(listed(&session).restored.is_none());
+        let named = BTreeSet::from([0]);
+        restore_replacing(&listed(&session), true, &named).unwrap();
+        assert_eq!(key.get("Theme").as_deref(), Some("light"));
+        let items = restore_replacing(&listed(&session), false, &named).unwrap();
+        assert!(items.iter().all(|i| i.result.is_ok()));
+        assert_eq!(key.get("Theme").as_deref(), Some("dark"));
+    }
+
+    #[test]
+    fn the_key_of_a_program_installed_again_stays_as_it_is_set_up() {
+        let session = BackupSession::new("Oxidize Newer Key Test").unwrap();
+        let _cleanup = cleanup(&session, &[]);
+        let key = TestKey::new("NewerKey");
+        let full = format!(r"HKEY_CURRENT_USER\{}", key.0);
+        let file = session.root().join("registry").join("own.reg");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // It holds one value: Planted, yes.
+        reg_file(&file, &[&full]);
+        add_entry(
+            &session,
+            Undo::RegImport {
+                file,
+                key: Some(full),
+            },
+        );
+        for (name, text, stays) in [
+            ("Welcome", "seen", true),
+            ("Planted", "no", true),
+            ("Planted", "yes", false),
+        ] {
+            key.set(name, text);
+            for dry_run in [true, false] {
+                let items = restore(&listed(&session), dry_run).unwrap();
+                assert_eq!(items[0].differs.is_some(), stays, "{name} {text}");
+            }
+            assert_eq!(key.get(name).as_deref(), Some(text));
+        }
+        assert_eq!(key.get("Welcome").as_deref(), Some("seen"));
+    }
+
+    #[test]
+    fn a_key_that_is_gone_comes_back() {
+        let session = BackupSession::new("Oxidize Gone Key Test").unwrap();
+        let _cleanup = cleanup(&session, &[]);
+        let key = TestKey::new("GoneKey");
+        let full = format!(r"HKEY_CURRENT_USER\{}", key.0);
+        let file = session.root().join("registry").join("own.reg");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        reg_file(&file, &[&full]);
+        add_entry(
+            &session,
+            Undo::RegImport {
+                file,
+                key: Some(full),
+            },
+        );
+        registry::delete_key_tree(Hive::CurrentUser, &key.0).unwrap();
+        let items = restore(&listed(&session), false).unwrap();
+        assert_eq!(items[0].result, Ok(()));
+        assert_eq!(key.get("Planted").as_deref(), Some("yes"));
     }
 
     #[test]

@@ -854,7 +854,7 @@ impl OxidizeApp {
         match result {
             Ok(items) => {
                 let mut restored = 0;
-                let mut failed = 0;
+                let failed = items.iter().filter(|i| i.result.is_err()).count();
                 for item in &items {
                     match &item.result {
                         Ok(()) => {
@@ -863,8 +863,9 @@ impl OxidizeApp {
                             self.log.push(format!("{done} {}", item.path));
                         }
                         Err(e) => {
-                            failed += 1;
-                            self.log.push(format!("failed {}: {e}", item.path));
+                            let stays = item.differs.is_some();
+                            let how = if stays { "kept" } else { "failed" };
+                            self.log.push(format!("{how} {}: {e}", item.path));
                         }
                     }
                 }
@@ -877,9 +878,10 @@ impl OxidizeApp {
                 } else {
                     format!("Restored {} from {name}", count(restored, "item", "items"))
                 };
-                if failed > 0 {
-                    line.push_str(&format!(", {failed} failed"));
-                } else if !dry_run {
+                for part in oxidize::commands::not_restored(&items) {
+                    line.push_str(&format!(", {part}"));
+                }
+                if failed == 0 && !dry_run {
                     self.cleanup.restored(name);
                 }
                 self.log.push(line.clone());
@@ -4863,6 +4865,7 @@ mod tests {
         let restored = Ok(vec![RestoreItem {
             path: "a folder".to_string(),
             result: Ok(()),
+            differs: None,
         }]);
         app.on_restored("Oxidize clean", restored.clone(), false);
         assert_eq!(app.undo_backup(), Some("example-player-1"));
@@ -5080,10 +5083,12 @@ mod tests {
             RestoreItem {
                 path: r"C:\Users\me\AppData\Local\ExamplePlayer".to_string(),
                 result: Ok(()),
+                differs: None,
             },
             RestoreItem {
                 path: r"HKCU\Software\Example Studio".to_string(),
                 result: Err("access denied".to_string()),
+                differs: None,
             },
         ];
         assert!(app.on_restored("example-player-1", Ok(items), false));
@@ -5101,6 +5106,7 @@ mod tests {
         let rest = vec![RestoreItem {
             path: "Example Studio".to_string(),
             result: Ok(()),
+            differs: None,
         }];
         assert!(app.on_restored("example-player-1", Ok(rest), false));
         assert!(app.complete.is_none());
@@ -5123,6 +5129,7 @@ mod tests {
             Ok(vec![RestoreItem {
                 path: r"D:\Games\ExamplePlayer".to_string(),
                 result: Ok(()),
+                differs: None,
             }])
         }
         let program = example_program();

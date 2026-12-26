@@ -2584,7 +2584,7 @@ fn restore_question(info: &backup::BackupInfo) -> (String, bool) {
             );
             (
                 format!(
-                    "{} was already restored ({when}). Restoring it again writes its settings back over any change made since. Restore {items} again?",
+                    "{} was already restored ({when}). What was changed since stays as it is. Restore {items} again?",
                     info.name
                 ),
                 false,
@@ -2627,6 +2627,8 @@ fn restore_json(
                 "path": i.path,
                 "ok": i.result.is_ok(),
                 "error": i.result.as_ref().err(),
+                // Something else is there now, and it stayed.
+                "differs": i.differs.is_some(),
             })
         })
         .collect();
@@ -2649,7 +2651,12 @@ fn cmd_restore(args: &RestoreArgs, g: &Global) -> Result<()> {
         term::info("Cancelled.");
         return Err(Failure::cancelled("Cancelled.", true).into());
     }
-    let items = restore::restore(&info, g.dry_run)?;
+    let mut replace = std::collections::BTreeSet::new();
+    if !g.dry_run && !g.yes && !g.json {
+        let found = restore::restore(&info, true)?;
+        replace = replace_what_differs(&found, |q| term::confirm(q, false));
+    }
+    let items = restore::restore_replacing(&info, g.dry_run, &replace)?;
     let failed = items.iter().filter(|i| i.result.is_err()).count();
     let incomplete = || {
         Failure::incomplete(
@@ -2681,6 +2688,9 @@ fn cmd_restore(args: &RestoreArgs, g: &Global) -> Result<()> {
                 ok += 1;
                 println!("  {}  {}", term::green("restored"), i.path);
             }
+            Err(e) if i.differs.is_some() => {
+                println!("  {}  {}  {}", term::dim("kept    "), i.path, term::dim(e));
+            }
             Err(e) => {
                 println!("  {}  {}  {}", term::red("failed  "), i.path, term::dim(e));
             }
@@ -2692,9 +2702,7 @@ fn cmd_restore(args: &RestoreArgs, g: &Global) -> Result<()> {
         return Ok(());
     } else {
         let mut parts = vec![format!("{ok} restored")];
-        if failed > 0 {
-            parts.push(format!("{failed} failed"));
-        }
+        parts.extend(not_restored(&items));
         println!("{}", parts.join(", "));
         if failed == 0 {
             println!(
@@ -2720,10 +2728,37 @@ fn dry_restore_summary(items: &[restore::RestoreItem]) -> String {
         "{} would be restored",
         plural(items.len() - failed, "item", "items")
     );
-    if failed > 0 {
-        line.push_str(&format!(", {failed} failed"));
+    for part in not_restored(items) {
+        line.push_str(&format!(", {part}"));
     }
     line
+}
+
+/// How many items did not go back: those that stay as they are now, and those that failed.
+pub fn not_restored(items: &[restore::RestoreItem]) -> Vec<String> {
+    let kept = items.iter().filter(|i| i.differs.is_some()).count();
+    let failed = items.iter().filter(|i| i.result.is_err()).count() - kept;
+    let mut parts = Vec::new();
+    if kept > 0 {
+        parts.push(format!("{kept} kept, different now"));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    parts
+}
+
+/// Ask for each entry that is different now whether the backup's goes over it. Every question names its entry, and `--yes` answers none of them.
+fn replace_what_differs(
+    items: &[restore::RestoreItem],
+    mut ask: impl FnMut(&str) -> bool,
+) -> std::collections::BTreeSet<usize> {
+    items
+        .iter()
+        .filter_map(|i| Some((i, i.differs?, i.result.as_ref().err()?)))
+        .filter(|(i, _, why)| ask(&format!("{}: {why}. Write the backup over it?", i.path)))
+        .map(|(_, at, _)| at)
+        .collect()
 }
 
 // clean
@@ -6064,6 +6099,7 @@ mod tests {
         let item = |path: &str, result: Result<(), String>| restore::RestoreItem {
             path: path.to_string(),
             result,
+            differs: None,
         };
         let mut items = vec![
             item(r"C:\Example\a.txt", Ok(())),
@@ -6074,6 +6110,23 @@ mod tests {
             dry_restore_summary(&items),
             "2 items would be restored, 1 failed"
         );
+        items[1].differs = Some(4);
+        assert_eq!(
+            dry_restore_summary(&items),
+            "2 items would be restored, 1 kept, different now"
+        );
+        // Only a yes to the question that names it replaces it.
+        let mut asked = Vec::new();
+        let mut answer = |yes: bool| {
+            replace_what_differs(&items, |q| {
+                asked.push(q.to_string());
+                yes
+            })
+        };
+        assert!(answer(false).is_empty());
+        assert_eq!(answer(true).into_iter().collect::<Vec<_>>(), [4]);
+        assert_eq!(asked.len(), 2);
+        assert!(asked[0].contains(r"C:\Example\b.txt"), "{asked:?}");
         items.remove(1);
         assert_eq!(dry_restore_summary(&items), "2 items would be restored");
     }
