@@ -15,7 +15,7 @@ use crate::model::{
     Confidence, Hive, Leftover, LeftoverKind, Package, Program, ScanReport, ScanTarget,
 };
 use crate::safety::{BackupRefused, DeletionOutcome, SafetyContext};
-use crate::uninstall::{Ran, UninstallPlan};
+use crate::uninstall::{Done, Ran, Started, UninstallPlan};
 use crate::{scanner, system};
 
 /// How long a program gets to close its windows before the flow stops.
@@ -346,8 +346,12 @@ pub trait Pc {
     fn uninstaller_missing(&self, plan: &UninstallPlan) -> Option<String> {
         crate::uninstall::missing_program(plan)
     }
-    /// Wait until the program is unregistered; true when it is.
-    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan) -> bool;
+    /// Why the uninstaller would not start because of the protected list, read now.
+    fn uninstaller_stop(&self, plan: &UninstallPlan) -> Option<String> {
+        crate::uninstall::stop_for(plan).map(|stop| stop.0)
+    }
+    /// Wait until the uninstaller is done: its entry gone and nothing that looks like it running. `Ran::gone` takes the answer and looks at the protected list again.
+    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan, started: &Started) -> Done;
     /// Remove the items, with a backup unless told otherwise.
     fn remove(&self, items: &[Leftover], label: &str) -> anyhow::Result<DeletionOutcome>;
     /// Remove items found only after `earlier`, into its backup when it
@@ -381,6 +385,8 @@ pub struct Outcome {
     /// In a dry run, those of `would_close` that would be ended: they have
     /// no window and run from the program's own folder.
     pub would_end: Vec<Running>,
+    /// In a dry run, why the uninstaller would not be started because of the protected list, as the run says it. The run looks again all the same.
+    pub would_stop: Option<String>,
     pub vendor: VendorStep,
     /// How the vendor's uninstaller ended, when it ran.
     pub uninstaller: Option<String>,
@@ -451,6 +457,7 @@ pub fn remove_completely(
         closed: Vec::new(),
         would_close: Vec::new(),
         would_end: Vec::new(),
+        would_stop: None,
         vendor,
         uninstaller: None,
         report: ScanReport::default(),
@@ -489,6 +496,11 @@ pub fn remove_completely(
             .cloned()
             .collect();
         out.would_close = picked;
+        out.would_stop = out
+            .vendor
+            .runs()
+            .then(|| pc.uninstaller_stop(plan))
+            .flatten();
         out.report = full.unwrap_or_default();
         out.selected = at_level(&out.report, opts.level);
         out.removal = pc.remove(&out.selected, &program.display_name).ok();
@@ -540,7 +552,16 @@ pub fn remove_completely(
             }
         };
         out.uninstaller = Some(ran.said.clone());
-        installed = !ran.gone(|| pc.wait_until_gone(program, plan));
+        // A listed entry the uninstaller took, or a wait that ran out, ends the run here.
+        installed = match ran.gone(|| pc.wait_until_gone(program, plan, ran.started())) {
+            Ok(gone) => !gone,
+            Err(e) => {
+                set_error(&mut out, &e);
+                out.verdict.still_installed = pc.still_installed(program);
+                out.seconds = start.elapsed().as_secs_f64();
+                return out;
+            }
+        };
         if installed {
             // The scan would list the live install; leave it alone.
             out.verdict.still_installed = true;
@@ -737,18 +758,20 @@ impl Pc for ThisPc {
 
     fn run_uninstaller(&self, plan: &UninstallPlan) -> anyhow::Result<Ran> {
         use std::process::Stdio;
-        let status = if self.quiet {
-            crate::uninstall::run_for(plan, Stdio::null(), Stdio::null(), VENDOR_WAIT)?
-        } else {
-            crate::uninstall::run_for(plan, Stdio::inherit(), Stdio::inherit(), VENDOR_WAIT)?
+        let io = || {
+            if self.quiet {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            }
         };
-        Ok(Ran::of(status, plan.is_msi, || {
+        crate::uninstall::start(plan, io(), io(), Some(VENDOR_WAIT), || {
             format!("was still running after {} s", VENDOR_WAIT.as_secs())
-        }))
+        })
     }
 
-    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan) -> bool {
-        crate::uninstall::wait_for_completion(program, plan, VENDOR_WAIT)
+    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan, started: &Started) -> Done {
+        crate::uninstall::wait_for_completion(program, plan, VENDOR_WAIT, started)
     }
 
     fn remove(&self, items: &[Leftover], label: &str) -> anyhow::Result<DeletionOutcome> {
@@ -837,6 +860,12 @@ mod tests {
         vendor_takes: Vec<String>,
         /// The vendor's uninstaller is still running when the wait ends.
         never_ends: bool,
+        /// Its copy is still running when the wait for it ends.
+        copy_outlives_wait: bool,
+        /// Listed entries there before the uninstaller that it takes.
+        takes_listed: Vec<String>,
+        /// Why the protected list keeps the uninstaller from starting.
+        stop: Option<String>,
         /// The uninstaller's file is gone.
         uninstaller_gone: bool,
         /// Processes that stay when they are asked to close.
@@ -866,6 +895,9 @@ mod tests {
                 stuck: Vec::new(),
                 vendor_takes: Vec::new(),
                 never_ends: false,
+                copy_outlives_wait: false,
+                takes_listed: Vec::new(),
+                stop: None,
                 uninstaller_gone: false,
                 stays: Vec::new(),
                 windowless: Vec::new(),
@@ -998,16 +1030,15 @@ mod tests {
             self.items
                 .borrow_mut()
                 .retain(|l| !self.vendor_takes.contains(&l.path));
+            let note = self
+                .takes_listed
+                .iter()
+                .map(|e| (e.clone(), (1, 1)))
+                .collect();
             if self.never_ends {
-                return Ok(Ran {
-                    said: "was still running after 60 s".to_string(),
-                    ended: false,
-                });
+                return Ok(Ran::noted("was still running after 60 s", false, note));
             }
-            Ok(Ran {
-                said: "finished".to_string(),
-                ended: true,
-            })
+            Ok(Ran::noted("finished", true, note))
         }
 
         fn uninstaller_missing(&self, _plan: &UninstallPlan) -> Option<String> {
@@ -1015,9 +1046,21 @@ mod tests {
                 .then(|| format!("{}: uninstall.exe", crate::uninstall::UNINSTALLER_MISSING))
         }
 
-        fn wait_until_gone(&self, _program: &Program, _plan: &UninstallPlan) -> bool {
+        fn uninstaller_stop(&self, _plan: &UninstallPlan) -> Option<String> {
+            self.stop.clone()
+        }
+
+        fn wait_until_gone(
+            &self,
+            _program: &Program,
+            _plan: &UninstallPlan,
+            _started: &Started,
+        ) -> Done {
+            if self.copy_outlives_wait {
+                return Done::Running;
+            }
             *self.installed.borrow_mut() = false;
-            true
+            Done::Gone
         }
 
         fn remove(&self, items: &[Leftover], _label: &str) -> anyhow::Result<DeletionOutcome> {
@@ -1348,13 +1391,15 @@ mod tests {
         assert!(out.error.is_none(), "{out:?}");
         assert!(!out.uninstaller_left_it_registered(), "{out:?}");
 
-        // An uninstaller that ran and has not finished: it may still be running.
+        // An uninstaller that ran and has not finished: it may still be running, and that is the error.
         let mut pc = FakePc::new(per_user_footprint());
         pc.never_ends = true;
         let p = program(Hive::LocalMachine);
         let out = remove_completely(&pc, &p, &target(), &plan(false), &opts(Confidence::High));
         assert!(out.vendor.runs(), "{out:?}");
-        assert!(out.uninstaller_left_it_registered(), "{out:?}");
+        assert_eq!(out.error.as_deref(), Some(crate::uninstall::STILL_RUNNING));
+        assert!(out.verdict.still_installed, "{out:?}");
+        assert!(!out.complete(), "{out:?}");
 
         // One that never started is not said to be running.
         let mut out = out;
@@ -1671,6 +1716,74 @@ mod tests {
             out.uninstaller.as_deref(),
             Some("was still running after 60 s")
         );
+        assert_eq!(out.error.as_deref(), Some(crate::uninstall::STILL_RUNNING));
+    }
+
+    #[test]
+    fn a_listed_entry_gone_once_the_uninstaller_is_done_ends_the_run_before_any_leftover() {
+        // Noted before the start, gone once the uninstaller's copy is done.
+        let keep = crate::backup::test_path("oxidize_flow_listed_gone").join("Keep");
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.takes_listed = vec![keep.display().to_string()];
+        let p = program(Hive::CurrentUser);
+        let mut o = opts(Confidence::High);
+        o.use_uninstaller = true;
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &o);
+        // No leftover goes and there is no second pass.
+        assert_eq!(pc.calls(), ["scan true", "close 100", "uninstall"]);
+        assert!(out.removal.is_none(), "{out:?}");
+        let error = out.error.as_deref().unwrap_or_default();
+        assert!(error.contains(&keep.display().to_string()), "{error}");
+        assert!(error.contains("protected list"), "{error}");
+        assert!(!out.complete());
+    }
+
+    #[test]
+    fn a_dry_run_names_the_stop_of_the_protected_list_and_the_run_looks_again() {
+        let stop = "The uninstaller was not started: C:\\Apps\\Example holds or lies in C:\\Apps\\Example\\Keep, which is on the protected list, and the uninstaller could delete it. What happens to C:\\Apps\\Example\\Keep is the user's decision.";
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.stop = Some(stop.to_string());
+        let p = program(Hive::CurrentUser);
+        let mut o = opts(Confidence::High);
+        o.use_uninstaller = true;
+        o.dry_run = true;
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &o);
+        assert_eq!(out.would_stop.as_deref(), Some(stop));
+        assert!(!pc.calls().contains(&"uninstall".to_string()));
+        // Without the uninstaller there is nothing to stop.
+        let mut skip = opts(Confidence::High);
+        skip.dry_run = true;
+        let pc2 = FakePc {
+            stop: Some(stop.to_string()),
+            ..FakePc::new(per_user_footprint())
+        };
+        let out = remove_completely(
+            &pc2,
+            &program(Hive::CurrentUser),
+            &target(),
+            &plan(false),
+            &skip,
+        );
+        assert_eq!(out.would_stop.is_some(), out.vendor.runs());
+        // The real run does not take the dry run's word: it starts the uninstaller, which looks itself.
+        o.dry_run = false;
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &o);
+        assert!(pc.calls().contains(&"uninstall".to_string()));
+        assert!(out.would_stop.is_none());
+    }
+
+    #[test]
+    fn a_copy_still_running_when_the_wait_ends_is_no_success() {
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.copy_outlives_wait = true;
+        let p = program(Hive::CurrentUser);
+        let mut o = opts(Confidence::High);
+        o.use_uninstaller = true;
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &o);
+        assert_eq!(pc.calls(), ["scan true", "close 100", "uninstall"]);
+        assert!(out.removal.is_none(), "{out:?}");
+        assert_eq!(out.error.as_deref(), Some(crate::uninstall::STILL_RUNNING));
+        assert!(!out.complete());
     }
 
     #[test]

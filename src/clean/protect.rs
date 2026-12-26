@@ -273,19 +273,122 @@ pub fn load() -> Result<Protected> {
 /// file is an empty list. A file that cannot be read, or a line that names
 /// no folder (a variable that is not set, no drive letter, a whole drive),
 /// stops every removal; the error is one plain sentence naming the file.
+/// Run as another account than the one signed in, the signed-in user's list holds as well (`users_list`).
 pub fn load_for_removal() -> Result<Protected> {
-    let path = file_path().context(
+    load_for_removal_from(&removal_list_path()?)
+}
+
+/// Where the list is, or the sentence that stops every removal when that cannot be told.
+fn removal_list_path() -> Result<PathBuf> {
+    file_path().context(
         "Nothing is removed: where the protected list is cannot be told, as LOCALAPPDATA is not set",
-    )?;
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Protected::default()),
+    )
+}
+
+/// `load_for_removal` with the list kept in `path`: the window reads the file it shows.
+pub fn load_for_removal_from(path: &Path) -> Result<Protected> {
+    let path = path.to_path_buf();
+    let mut list = match std::fs::read_to_string(&path) {
+        Ok(text) => checked(&path, &text)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Protected::default(),
         Err(e) => anyhow::bail!(
             "Nothing is removed: the protected list {} cannot be read ({e}).",
             path.display()
         ),
     };
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    for theirs in users_list(&path)? {
+        for entry in theirs.entries() {
+            list.add(entry);
+        }
+    }
+    Ok(list)
+}
+
+/// The lists that hold beside the own one: the list Oxidize's own start as administrator handed over, and, when this process does not run as the user signed in to this session, that user's list as found in their folder. A handover only adds; the signed-in user's list is looked for all the same. Their `%VAR%`s would be read as this account's folders, so a line with one stops every removal; so does a list that cannot be read, or a signed-in user whose list cannot be found or who cannot be told.
+fn users_list(own: &Path) -> Result<Vec<Protected>> {
+    let same_file = |a: &Path, b: &Path| key_of(a) == key_of(b);
+    let handed = handed_over().filter(|h| !same_file(h, own));
+    let same = runs_as_session_user();
+    let searched = if same == Some(true) {
+        None
+    } else {
+        session_users_list()
+    };
+    let found_of = |r: &std::io::Result<String>| match r {
+        Ok(text) => rule::Found::Read {
+            variable: rule::names_variable(text),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => rule::Found::Missing,
+        Err(_) => rule::Found::Unreadable,
+    };
+    let handed_read = handed.as_deref().map(std::fs::read_to_string);
+    // The signed-in user's list is this account's own or the one handed over: read once.
+    let searched = searched
+        .filter(|p| !same_file(p, own) && !handed.as_deref().is_some_and(|h| same_file(p, h)));
+    let searched_read = searched.as_deref().map(std::fs::read_to_string);
+    let searched_found = match (&searched_read, same) {
+        (Some(r), _) => Some(found_of(r)),
+        // Found, but it is the own list or the handed one, already counted.
+        (None, Some(false) | None) if session_users_list().is_some() => Some(rule::Found::Missing),
+        _ => None,
+    };
+    let shown = |p: Option<&Path>| p.map(|p| p.display().to_string()).unwrap_or_default();
+    let why = |r: Option<&std::io::Result<String>>| match r {
+        Some(Err(e)) => format!(" ({e})"),
+        _ => String::new(),
+    };
+    match rule::users_list(same, handed_read.as_ref().map(found_of), searched_found) {
+        Ok((by_hand, by_search)) => {
+            let mut lists = Vec::new();
+            for (holds, place, read) in [
+                (by_hand, handed.as_deref(), handed_read.as_ref()),
+                (by_search, searched.as_deref(), searched_read.as_ref()),
+            ] {
+                if let (true, Some(place), Some(Ok(text))) = (holds, place, read) {
+                    lists.push(checked(place, text)?);
+                }
+            }
+            Ok(lists)
+        }
+        Err(rule::Refused::Unreadable) => {
+            let (place, read) = match &handed_read {
+                Some(Err(_)) => (handed.as_deref(), handed_read.as_ref()),
+                _ => (searched.as_deref(), searched_read.as_ref()),
+            };
+            anyhow::bail!(
+                "Nothing is removed: the protected list {} of the user signed in cannot be read{}.",
+                shown(place),
+                why(read)
+            )
+        }
+        Err(rule::Refused::Variable) => {
+            let place = match &handed_read {
+                Some(Ok(text)) if rule::names_variable(text) => handed.as_deref(),
+                _ => searched.as_deref(),
+            };
+            anyhow::bail!(
+                "Nothing is removed: a line of the protected list {} names a variable, which this run as another account would read as its own folder.",
+                shown(place)
+            )
+        }
+        Err(rule::Refused::OtherAccount) => anyhow::bail!(
+            "Nothing is removed: this run is not the account signed in to Windows, and that user's protected list cannot be found."
+        ),
+        Err(rule::Refused::CannotTell) => anyhow::bail!(
+            "Nothing is removed: the account signed in to Windows cannot be told, so neither can its protected list."
+        ),
+    }
+}
+
+/// The sentence of the first line of the list in `path` that names no folder, as every removal says it; None when each line names one or the file is not there.
+pub fn line_problem(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    checked(path, &text).err().map(|e| e.to_string())
+}
+
+/// The list in `text`, read from `path`, or the sentence that stops every removal because a line of it names no folder.
+fn checked(path: &Path, text: &str) -> Result<Protected> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (n, line) in text.lines().enumerate() {
         let entry = line.trim().trim_start_matches('\u{feff}').trim();
         if entry.starts_with('#') || entry.trim_matches('"').trim().is_empty() {
@@ -309,14 +412,172 @@ pub fn load_for_removal() -> Result<Protected> {
     Ok(Protected::from_file_text(text))
 }
 
+/// The user's list handed over by Oxidize's own start as administrator.
+#[cfg(not(test))]
+static HANDED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Take the user's list from the internal argument of Oxidize's own start as administrator. It only adds to what is kept; a process that is not elevated cannot have been started that way, so it refuses the argument.
+#[cfg(not(test))]
+pub fn hand_over(path: PathBuf) -> Result<()> {
+    if !crate::safety::is_elevated() {
+        anyhow::bail!("This internal argument is only for Oxidize's own start as administrator.");
+    }
+    if !path.is_absolute() {
+        anyhow::bail!("Nothing is removed: the protected list handed over is not a full path.");
+    }
+    let _ = HANDED.set(path);
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn handed_over() -> Option<PathBuf> {
+    HANDED.get().cloned()
+}
+
+/// The list of the user whose run this is, to hand over to a run as administrator: the one handed over to this run, or this account's own.
+pub fn users_list_path() -> Option<PathBuf> {
+    handed_over().or_else(|| file_path().ok())
+}
+
+#[cfg(not(test))]
+fn runs_as_session_user() -> Option<bool> {
+    crate::system::runs_as_session_user()
+}
+
+#[cfg(not(test))]
+fn session_users_list() -> Option<PathBuf> {
+    crate::system::session_user_local_appdata().map(|d| d.join("Oxidize").join(FILE_NAME))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's run as another account: the list handed over, whether it runs as the signed-in user, that user's list.
+    static TEST_ACCOUNT: std::cell::RefCell<(Option<PathBuf>, Option<bool>, Option<PathBuf>)> =
+        const { std::cell::RefCell::new((None, Some(true), None)) };
+}
+
+/// Make this test thread run as another account, with these lists.
+#[cfg(test)]
+pub(crate) fn use_test_account(
+    handed: Option<&Path>,
+    same: Option<bool>,
+    signed_in_list: Option<&Path>,
+) {
+    TEST_ACCOUNT.with(|t| {
+        *t.borrow_mut() = (
+            handed.map(Path::to_path_buf),
+            same,
+            signed_in_list.map(Path::to_path_buf),
+        )
+    });
+}
+
+#[cfg(test)]
+fn handed_over() -> Option<PathBuf> {
+    TEST_ACCOUNT.with(|t| t.borrow().0.clone())
+}
+
+#[cfg(test)]
+fn runs_as_session_user() -> Option<bool> {
+    TEST_ACCOUNT.with(|t| t.borrow().1)
+}
+
+#[cfg(test)]
+fn session_users_list() -> Option<PathBuf> {
+    TEST_ACCOUNT.with(|t| t.borrow().2.clone())
+}
+
 /// `load_for_removal` with the list's own folder, which holds the list,
 /// listed too: for cleaning and for a program's files and leftovers.
 pub fn load_for_clean() -> Result<Protected> {
-    let mut list = load_for_removal()?;
-    if let Some(dir) = file_path().ok().as_deref().and_then(Path::parent) {
-        list.add(&dir.display().to_string());
+    load_for_clean_from(&removal_list_path()?)
+}
+
+/// `load_for_clean` with the list kept in `path`, right before a clearing or cleaning starts.
+pub fn load_for_clean_from(path: &Path) -> Result<Protected> {
+    let mut list = load_for_removal_from(path)?;
+    for file in std::iter::once(path.to_path_buf()).chain(users_list_files()) {
+        if let Some(dir) = file.parent() {
+            list.add(&dir.display().to_string());
+        }
     }
     Ok(list)
+}
+
+/// The lists of the user signed in that hold beside the own one: the one handed over, and that user's own when this run is another account; their folders count as listed too.
+fn users_list_files() -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = handed_over().into_iter().collect();
+    if runs_as_session_user() != Some(true) {
+        files.extend(session_users_list());
+    }
+    files
+}
+
+/// How many entries of the folders an uninstaller may delete are looked at for links.
+const LINK_WALK: usize = 500_000;
+
+/// A link inside `folder` whose target is, holds or lies in an entry of the list, with the verdict on its target; a link to a folder off the list is looked through once, and a walk that cannot finish cannot tell.
+pub fn link_into_list(folder: &Path) -> Option<(PathBuf, Verdict)> {
+    link_into_list_within(folder, LINK_WALK)
+}
+
+/// `link_into_list` looking at no more than `cap` entries.
+fn link_into_list_within(folder: &Path, cap: usize) -> Option<(PathBuf, Verdict)> {
+    let unsure = |why: String| Some((folder.to_path_buf(), Verdict::Unsure(why)));
+    let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let mut seen = 0usize;
+    let mut followed: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![folder.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if missing(&e) => continue,
+            Err(e) => {
+                return unsure(format!(
+                    "{} cannot be looked through for links into the protected list ({e}).",
+                    dir.display()
+                ))
+            }
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > cap {
+                return unsure(format!(
+                    "{} holds more than {cap} files and folders, so it cannot be told that no link in it leads into the protected list.",
+                    folder.display()
+                ));
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_symlink() {
+                match std::fs::canonicalize(&path) {
+                    Ok(target) => match verdict(&target, false) {
+                        Verdict::Free => {
+                            // What it leads to may hold a link of its own.
+                            if target.is_dir() && !followed.contains(&target) {
+                                followed.push(target.clone());
+                                stack.push(target);
+                            }
+                        }
+                        found => return Some((path, found)),
+                    },
+                    // A target that is not there holds nothing to lose.
+                    Err(e) if missing(&e) => {}
+                    Err(e) => {
+                        return unsure(format!(
+                            "the link {} cannot be followed to see whether it leads into the protected list ({e}).",
+                            path.display()
+                        ))
+                    }
+                }
+            } else if kind.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    None
 }
 
 /// What the protected list says of removing a path, read at that moment.
@@ -343,8 +604,10 @@ pub fn verdict(path: &Path, own_backups: bool) -> Verdict {
     };
     let mut entries: Vec<String> = list.entries().to_vec();
     if !own_backups {
-        if let Some(dir) = file_path().ok().as_deref().and_then(Path::parent) {
-            entries.push(dir.display().to_string());
+        for file in file_path().ok().into_iter().chain(users_list_files()) {
+            if let Some(dir) = file.parent() {
+                entries.push(dir.display().to_string());
+            }
         }
     }
     verdict_among(path, &entries)
@@ -788,6 +1051,145 @@ mod tests {
         let by_real = Protected::new([real.join("keep").display().to_string()]);
         assert!(by_real.covers(&link.join("keep").join("gone.txt")));
         assert!(!by_real.covers(&link.join("other.txt")));
+    }
+
+    /// A list file in `dir` with these lines.
+    fn list_file(dir: &Path, name: &str, lines: &str) -> PathBuf {
+        let file = dir.join(name).join("Oxidize").join(FILE_NAME);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, lines).unwrap();
+        file
+    }
+
+    #[test]
+    fn run_as_another_account_the_users_list_holds_too_or_nothing_is_removed() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_account_test");
+        let own_keep = dir.join("AdminKeep");
+        let user_keep = dir.join("UserKeep");
+        let own = list_file(&dir, "admin", &format!("{}\n", own_keep.display()));
+        use_test_list(&own);
+        let user = list_file(&dir, "user", &format!("{}\n", user_keep.display()));
+        let entries = || load_for_removal().map(|l| l.entries().to_vec());
+        // Handed over by Oxidize's own start: both lists hold.
+        use_test_account(Some(&user), Some(false), None);
+        let both = entries().unwrap();
+        assert!(both.contains(&own_keep.display().to_string()), "{both:?}");
+        assert!(both.contains(&user_keep.display().to_string()), "{both:?}");
+        // Read again at the moment of each removal.
+        let later = dir.join("LaterKeep");
+        std::fs::write(
+            &user,
+            format!("{}\n{}\n", user_keep.display(), later.display()),
+        )
+        .unwrap();
+        assert!(entries().unwrap().contains(&later.display().to_string()));
+        // A handed-over list that is not there is an empty one.
+        use_test_account(
+            Some(&dir.join(r"none\Oxidize\protected.txt")),
+            Some(false),
+            None,
+        );
+        assert_eq!(entries().unwrap(), [own_keep.display().to_string()]);
+        // One that cannot be read stops every removal.
+        let unreadable = dir.join(r"folder\Oxidize\protected.txt");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        use_test_account(Some(&unreadable), Some(false), None);
+        let e = entries().unwrap_err().to_string();
+        assert!(
+            e.starts_with("Nothing is removed") && e.contains("cannot be read"),
+            "{e}"
+        );
+        // A variable would be read as this account's folder: refused.
+        let with_var = list_file(&dir, "var", "%LOCALAPPDATA%\\Keep\n");
+        use_test_account(Some(&with_var), Some(false), None);
+        let e = entries().unwrap_err().to_string();
+        assert!(e.contains("names a variable"), "{e}");
+        // Started directly as another account: the signed-in user's list is found, or nothing goes.
+        use_test_account(None, Some(false), Some(&user));
+        assert!(entries()
+            .unwrap()
+            .contains(&user_keep.display().to_string()));
+        use_test_account(
+            None,
+            Some(false),
+            Some(&dir.join(r"gone\Oxidize\protected.txt")),
+        );
+        assert_eq!(entries().unwrap(), [own_keep.display().to_string()]);
+        use_test_account(None, Some(false), None);
+        assert!(entries()
+            .unwrap_err()
+            .to_string()
+            .contains("not the account signed in"));
+        // The signed-in user cannot be told: the same case.
+        use_test_account(None, None, None);
+        assert!(entries().is_err());
+        // The same account: its own list as before.
+        use_test_account(None, Some(true), None);
+        assert_eq!(entries().unwrap(), [own_keep.display().to_string()]);
+        // Another account that hands over its own list does not turn off the signed-in user's.
+        use_test_account(Some(&own), Some(false), None);
+        assert!(entries().is_err());
+        use_test_account(Some(&own), Some(false), Some(&user));
+        assert!(entries()
+            .unwrap()
+            .contains(&user_keep.display().to_string()));
+        // Nor does a handover of a list that is not there.
+        let none = dir.join(r"nowhere\Oxidize\protected.txt");
+        use_test_account(Some(&none), Some(false), Some(&user));
+        assert!(entries()
+            .unwrap()
+            .contains(&user_keep.display().to_string()));
+    }
+
+    #[test]
+    fn run_as_another_account_the_signed_in_users_list_folder_is_kept_too() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_account_folder_test");
+        let own = list_file(&dir, "admin", "");
+        use_test_list(&own);
+        let user = list_file(&dir, "user", "");
+        let users_folder = user.parent().unwrap().to_path_buf();
+        use_test_account(None, Some(false), Some(&user));
+        assert!(matches!(verdict(&users_folder, false), Verdict::Listed(_)));
+        assert!(load_for_clean()
+            .unwrap()
+            .covers(&users_folder.join("backups")));
+        // The same account: only its own folder, as before.
+        use_test_account(None, Some(true), Some(&user));
+        assert_eq!(verdict(&users_folder, false), Verdict::Free);
+    }
+
+    #[test]
+    fn a_link_to_a_folder_that_links_into_the_list_is_found_and_too_much_cannot_tell() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_link_walk_test");
+        let keep = dir.join("Keep");
+        let install = dir.join("Lumen");
+        let unlisted = dir.join("Unlisted");
+        for d in [&keep, &install, &unlisted] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let list = list_file(&dir, "list", &format!("{}\n", keep.display()));
+        use_test_list(&list);
+        let junction = |link: &Path, to: &Path| {
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(to)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        };
+        // Lumen\Shared leads to a folder off the list, which leads into Keep.
+        junction(&install.join("Shared"), &unlisted);
+        junction(&unlisted.join("Inner"), &keep);
+        let found = link_into_list(&install);
+        assert!(matches!(found, Some((_, Verdict::Listed(_)))), "{found:?}");
+        // A walk that has to stop early cannot tell, and says so.
+        for i in 0..5 {
+            std::fs::create_dir_all(dir.join(format!("Big\\{i}"))).unwrap();
+        }
+        let found = link_into_list_within(&dir.join("Big"), 3);
+        assert!(matches!(found, Some((_, Verdict::Unsure(_)))), "{found:?}");
+        assert!(link_into_list_within(&dir.join("Big"), 10).is_none());
     }
 
     #[test]

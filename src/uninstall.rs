@@ -26,6 +26,9 @@ pub const UNREADABLE: &str =
     "The uninstall command could not be read with certainty, so nothing was started.";
 
 mod launch;
+mod wait;
+
+pub use wait::Done;
 
 #[derive(Debug, Clone)]
 pub struct UninstallPlan {
@@ -168,6 +171,28 @@ fn uninstaller_folders(program: &Program) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// The folders an uninstaller works in by its command alone, also where no install folder is recorded: its own folder and the one NSIS's `_?=` names; never a folder of Windows.
+fn command_folders(plan: &UninstallPlan) -> Vec<std::path::PathBuf> {
+    let own = plan
+        .argv
+        .first()
+        .map(Path::new)
+        .filter(|exe| exe.is_absolute())
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let named = plan
+        .argv
+        .iter()
+        .skip(1)
+        .filter_map(|a| a.strip_prefix("_?="))
+        .map(|dir| std::path::PathBuf::from(dir.trim_matches('"')))
+        .filter(|dir| dir.is_absolute());
+    own.into_iter()
+        .chain(named)
+        .filter(|dir| !system::in_windows_dir(dir))
+        .collect()
+}
+
 /// The uninstaller did not start: a folder it may delete holds an entry of
 /// the protected list, or the list cannot be used. An error of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,7 +228,24 @@ pub fn protected_stop(folders: &[std::path::PathBuf]) -> Option<ProtectedStop> {
     use crate::clean::protect::{self, Verdict};
     for folder in folders {
         match protect::verdict(folder, false) {
-            Verdict::Free => {}
+            // An uninstaller that deletes through a link in its folder takes what the link leads to.
+            Verdict::Free => match protect::link_into_list(folder) {
+                Some((link, Verdict::Listed(entry))) => {
+                    return Some(ProtectedStop(format!(
+                        "The uninstaller was not started: {} in {} leads into {entry}, which is on \
+                         the protected list, and the uninstaller could delete through it. What \
+                         happens to {entry} is the user's decision.",
+                        link.display(),
+                        folder.display()
+                    )))
+                }
+                Some((_, Verdict::Unsure(why))) => {
+                    return Some(ProtectedStop(format!(
+                        "The uninstaller was not started: {why}"
+                    )))
+                }
+                _ => {}
+            },
             Verdict::Listed(entry) => {
                 return Some(ProtectedStop(format!(
                     "The uninstaller was not started: {} holds or lies in {entry}, which is on the \
@@ -223,14 +265,23 @@ pub fn protected_stop(folders: &[std::path::PathBuf]) -> Option<ProtectedStop> {
     None
 }
 
-/// The entries of the protected list that exist before an uninstaller runs.
-/// The folders it may delete are looked for now, also where no scan went before.
-fn listed_before(plan: &UninstallPlan) -> Result<Vec<(String, crate::clean::protect::FileId)>> {
+/// Why the uninstaller of `plan` is not started because of the protected list, read now: what the run stops with, and what a dry run names. The folders it may delete are looked for now, also where no scan went before.
+pub fn stop_for(plan: &UninstallPlan) -> Option<ProtectedStop> {
     let mut folders = plan.folders.clone();
+    folders.extend(command_folders(plan));
     if let Some(program) = &plan.program {
         folders.extend(uninstaller_folders(program));
     }
-    if let Some(stop) = protected_stop(&folders) {
+    protected_stop(&folders).or_else(|| {
+        crate::clean::protect::load_for_removal()
+            .err()
+            .map(|e| ProtectedStop(format!("The uninstaller was not started: {e:#}")))
+    })
+}
+
+/// The entries of the protected list that exist before an uninstaller runs.
+fn listed_before(plan: &UninstallPlan) -> Result<Vec<(String, crate::clean::protect::FileId)>> {
+    if let Some(stop) = stop_for(plan) {
         return Err(stop.into());
     }
     crate::clean::protect::existing_entries()
@@ -289,27 +340,55 @@ fn stamped_uninstaller_data(mut file: impl std::io::Read) -> bool {
     false
 }
 
-/// Launch the plan and wait for the spawned process to exit.
-pub fn run(plan: &UninstallPlan) -> Result<ExitStatus> {
-    run_with(plan, Stdio::inherit(), Stdio::inherit())
-}
-
-/// `run` with the uninstaller's input and output given. The MCP server
-/// passes `Stdio::null()` for both: its own are the protocol stream.
-pub fn run_with(plan: &UninstallPlan, stdin: Stdio, stdout: Stdio) -> Result<ExitStatus> {
+/// Start the uninstaller: the one way to it. The protected list is looked at first and the entries that exist are noted; then its process is waited for, up to `max` or, with `None`, for as long as someone clicks through it, and the list is looked at again when it ended. The MCP server passes `Stdio::null()` for both: its own are the protocol stream. Whether the program is gone comes only from `Ran::gone`, which looks once more.
+pub fn start(
+    plan: &UninstallPlan,
+    stdin: Stdio,
+    stdout: Stdio,
+    max: Option<Duration>,
+    still_running: impl FnOnce() -> String,
+) -> Result<Ran> {
     let (exe, args) = plan.argv.split_first().expect("plan argv is never empty");
     if let Some(missing) = missing_program(plan) {
         bail!(missing);
     }
     let before = listed_before(plan)?;
-    let status = Command::new(exe)
+    let running: Vec<u32> = system::process_tree().iter().map(|p| p.0).collect();
+    let mut child = Command::new(exe)
         .args(args)
         .stdin(stdin)
         .stdout(stdout)
-        .status()
+        .spawn()
         .map_err(|e| launch_error(e, exe))?;
-    check_after(&before)?;
-    Ok(status)
+    let started = Started {
+        pid: Some(child.id()),
+        running,
+    };
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if max.is_some_and(|max| start.elapsed() >= max) {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if status.is_some() {
+        check_after(&before)?;
+    }
+    Ok(Ran {
+        before,
+        started,
+        ..Ran::of(status, plan.is_msi, still_running)
+    })
+}
+
+/// The uninstaller's first process, and the processes that ran before it started: what counts as the uninstaller while the wait looks for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Started {
+    pid: Option<u32>,
+    running: Vec<u32>,
 }
 
 /// Why the uninstaller is not started, known before anything runs: its file
@@ -346,66 +425,71 @@ fn launch_error(e: std::io::Error, exe: &str) -> anyhow::Error {
     }
 }
 
-/// `run_with`, but give up waiting after `max`: `Ok(None)` means it is still
-/// running. For unattended uninstallers, which nobody is clicking through.
-pub fn run_for(
-    plan: &UninstallPlan,
-    stdin: Stdio,
-    stdout: Stdio,
-    max: Duration,
-) -> Result<Option<ExitStatus>> {
-    let (exe, args) = plan.argv.split_first().expect("plan argv is never empty");
-    if let Some(missing) = missing_program(plan) {
-        bail!(missing);
-    }
-    let before = listed_before(plan)?;
-    let mut child = Command::new(exe)
-        .args(args)
-        .stdin(stdin)
-        .stdout(stdout)
-        .spawn()
-        .map_err(|e| launch_error(e, exe))?;
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            check_after(&before)?;
-            return Ok(Some(status));
-        }
-        if start.elapsed() >= max {
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
+/// Why a run ends when the wait for the uninstaller ran out: no success.
+pub const STILL_RUNNING: &str = "The uninstaller may still be running: the protected list was \
+     looked at only up to the end of the wait, and nothing more was removed.";
 
-/// How a run of the vendor's uninstaller went.
+/// How a run of the vendor's uninstaller went, with the entries of the protected list that were there before it started. Only `start` makes one, and only `gone` tells whether the program is gone, after the second look.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "the protected list is looked at again only through Ran::gone"]
 pub struct Ran {
     /// How it ended, or that it was still running, in words.
     pub said: String,
     /// False when it was still running at the end of the wait.
     pub ended: bool,
+    /// The note made before the start, for the look once it is done.
+    before: Vec<(String, crate::clean::protect::FileId)>,
+    /// What counts as the uninstaller while the wait looks for it.
+    started: Started,
 }
 
 impl Ran {
-    /// What `run_for` found; `running` says it was still running.
-    pub fn of(status: Option<ExitStatus>, is_msi: bool, running: impl FnOnce() -> String) -> Ran {
+    /// What the wait for the first process found; `running` says it was still running.
+    fn of(status: Option<ExitStatus>, is_msi: bool, running: impl FnOnce() -> String) -> Ran {
         match status {
             Some(status) => Ran {
                 said: describe_exit(status, is_msi),
                 ended: true,
+                before: Vec::new(),
+                started: Started::default(),
             },
             None => Ran {
                 said: running(),
                 ended: false,
+                before: Vec::new(),
+                started: Started::default(),
             },
         }
     }
 
-    /// Whether the program is gone, asking `gone` only once the uninstaller
-    /// has ended: one still running is not done, whatever the registry says.
-    pub fn gone(&self, gone: impl FnOnce() -> bool) -> bool {
-        self.ended && gone()
+    /// A run as a test double reports it, with its own note.
+    #[cfg(test)]
+    pub(crate) fn noted(
+        said: &str,
+        ended: bool,
+        before: Vec<(String, crate::clean::protect::FileId)>,
+    ) -> Ran {
+        Ran {
+            said: said.to_string(),
+            ended,
+            before,
+            started: Started::default(),
+        }
+    }
+
+    /// What counts as the uninstaller while the wait looks for it.
+    pub fn started(&self) -> &Started {
+        &self.started
+    }
+
+    /// Whether the program is gone, once the uninstaller is done: `done` waits for that, and is asked only when its first process ended. Then the protected list is looked at again: an entry gone since the start ends the run with `ProtectedGone`, and a wait that ran out is no success.
+    pub fn gone(&self, done: impl FnOnce() -> Done) -> Result<bool> {
+        let done = if self.ended { done() } else { Done::Running };
+        match wait::after(done, crate::clean::protect::gone_since(&self.before)) {
+            wait::After::Done(gone) => Ok(gone),
+            wait::After::ListedGone(gone) => Err(ProtectedGone(gone).into()),
+            wait::After::StillRunning => bail!(STILL_RUNNING),
+        }
     }
 }
 
@@ -414,41 +498,54 @@ pub fn still_installed(program: &Program) -> bool {
     registry::key_exists(program.source.hive, &program.uninstall_subpath())
 }
 
-/// After the launched process exits, an EXE uninstaller may still be running
-/// as a detached copy. Wait while the registry entry exists and a process
-/// that looks like the uninstaller is alive, up to `max`. Returns true if the
-/// entry is gone.
-pub fn wait_for_completion(program: &Program, plan: &UninstallPlan, max: Duration) -> bool {
-    if plan.is_msi || !still_installed(program) {
-        return !still_installed(program);
+/// After the launched process exits, an EXE uninstaller may still be running as a detached copy, and go on deleting after its entry is gone. Wait while a process that looks like the uninstaller is alive, up to `max`, whether the entry is there or not. `msiexec /x` returns once it is done.
+pub fn wait_for_completion(
+    program: &Program,
+    plan: &UninstallPlan,
+    max: Duration,
+    started: &Started,
+) -> Done {
+    if plan.is_msi {
+        return wait::until_done(|| still_installed(program), || false, max, Duration::ZERO);
     }
-    let install_dir = program
-        .install_location
-        .as_deref()
-        .map(util::expand_env_vars)
-        .map(std::path::PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty());
-
-    let start = Instant::now();
-    while start.elapsed() < max {
-        // A running process is only ours if it runs from the program's own
-        // folder or is the uninstaller's copy of itself in %TEMP%. Matching on
-        // the file name alone waits for any unrelated program that happens to
-        // share it: a Steam game uninstalls through `steam.exe`, which runs the
-        // whole time, and every Squirrel app uninstalls through `Update.exe`.
-        let alive = system::running_exes().into_iter().any(|exe| {
-            install_dir
+    // A drive root as the install folder would hold every program on the drive.
+    let install_dir = crate::scanner::recorded_install_folder(program)
+        .or_else(|| {
+            program
+                .install_location
                 .as_deref()
-                .map(|d| system::path_under(&exe, d))
-                .unwrap_or(false)
-                || is_temp_uninstaller(&exe)
-        });
-        if !alive {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    !still_installed(program)
+                .map(util::expand_env_vars)
+                .map(std::path::PathBuf::from)
+        })
+        .filter(|p| p.components().count() > 2);
+    let me = std::process::id();
+    // A running process is only ours if it runs from the program's own folder or is the uninstaller's copy of itself in %TEMP%. Matching on the file name alone waits for any unrelated program that happens to share it: a Steam game uninstalls through `steam.exe`, which runs the whole time, and every Squirrel app uninstalls through `Update.exe`. A process the uninstaller started counts whatever it is; one that ran before it started, a tray icon of the program or Oxidize itself, does not.
+    let alive = || {
+        let tree = system::process_tree();
+        let parents: std::collections::HashMap<u32, u32> = tree
+            .iter()
+            .filter_map(|(pid, parent, _)| parent.map(|p| (*pid, p)))
+            .collect();
+        tree.iter().any(|(pid, _, exe)| {
+            *pid != me
+                && (started
+                    .pid
+                    .is_some_and(|root| wait::descends(*pid, root, &parents))
+                    || (!started.running.contains(pid)
+                        && exe.as_deref().is_some_and(|exe| {
+                            install_dir
+                                .as_deref()
+                                .is_some_and(|d| system::path_under(exe, d))
+                                || is_temp_uninstaller(exe)
+                        })))
+        })
+    };
+    wait::until_done(
+        || still_installed(program),
+        alive,
+        max,
+        Duration::from_millis(500),
+    )
 }
 
 /// Some uninstallers run from `%TEMP%\<random>\_iu14D2N.tmp` or similar.
@@ -531,12 +628,20 @@ mod tests {
         let running = Ran::of(None, false, || "was still running after 60 s".into());
         assert_eq!(running.said, "was still running after 60 s");
         assert!(!running.ended);
-        assert!(!running.gone(|| panic!("the entry is not looked at")));
+        // Still running is no success: the list was looked at only up to then.
+        let e = running
+            .gone(|| panic!("the entry is not looked at"))
+            .unwrap_err();
+        assert_eq!(e.to_string(), STILL_RUNNING);
 
         let ended = Ran::of(Some(ExitStatus::from_raw(0)), false, String::new);
         assert_eq!(ended.said, "finished");
-        assert!(ended.gone(|| true));
-        assert!(!ended.gone(|| false));
+        assert!(ended.gone(|| Done::Gone).unwrap());
+        assert!(!ended.gone(|| Done::Registered).unwrap());
+        assert_eq!(
+            ended.gone(|| Done::Running).unwrap_err().to_string(),
+            STILL_RUNNING
+        );
     }
 
     #[test]
@@ -796,6 +901,11 @@ mod tests {
         }
     }
 
+    /// The uninstaller as someone clicking through it runs it.
+    fn run(plan: &UninstallPlan) -> Result<Ran> {
+        start(plan, Stdio::null(), Stdio::null(), None, String::new)
+    }
+
     /// Make `entry` this test thread's protected list, kept in `root`.
     fn list_with(root: &Path, entry: &Path) {
         let file = root.join(r"list\Oxidize\protected.txt");
@@ -820,6 +930,8 @@ mod tests {
             let stop = err
                 .downcast_ref::<ProtectedStop>()
                 .expect("a stop of its own");
+            // A dry run names the same stop with the same sentence.
+            assert_eq!(stop_for(&plan).as_ref(), Some(stop));
             assert!(stop.0.contains(&keep.display().to_string()), "{}", stop.0);
             assert!(stop.0.contains("decision"), "{}", stop.0);
             assert!(!marker.exists(), "the uninstaller started");
@@ -830,8 +942,92 @@ mod tests {
         assert!(!marker.exists());
         // With nothing listed in its folders it runs.
         let plan = cmd_plan(&line, vec![root.join("Other")]);
-        assert!(run(&plan).unwrap().success());
+        let ran = run(&plan).unwrap();
+        assert!(ran.ended && ran.said == "finished", "{ran:?}");
         assert!(marker.exists());
+    }
+
+    #[test]
+    fn a_link_in_its_folder_into_a_listed_folder_keeps_the_uninstaller_from_starting() {
+        let root = crate::backup::TestDir::new("oxidize_protect_link_inside_test");
+        let install = root.join("Lumen");
+        let keep = root.join(r"Elsewhere\Lumen Library");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(keep.join("Books")).unwrap();
+        list_with(&root, &keep);
+        // The library was moved out of the program's folder and a junction left behind.
+        let link = install.join("Library");
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&keep)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let marker = root.join("ran.txt");
+        let plan = cmd_plan(
+            &format!("echo ran> \"{}\"", marker.display()),
+            vec![install.clone()],
+        );
+        let err = run(&plan).unwrap_err();
+        let stop = err
+            .downcast_ref::<ProtectedStop>()
+            .expect("a stop of its own");
+        assert!(stop.0.contains(&link.display().to_string()), "{}", stop.0);
+        assert!(stop.0.contains(&keep.display().to_string()), "{}", stop.0);
+        assert!(!marker.exists(), "the uninstaller started");
+        assert_eq!(stop_for(&plan).as_ref(), Some(stop));
+        // A link to a folder off the list is no stop.
+        std::fs::remove_dir(&link).unwrap();
+        let other = root.join("Other");
+        std::fs::create_dir_all(&other).unwrap();
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&other)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(run(&plan).unwrap().ended);
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn the_uninstallers_own_folder_is_checked_when_no_install_folder_is_recorded() {
+        let root = crate::backup::TestDir::new("oxidize_protect_own_folder_test");
+        let install = root.join("Quill");
+        let keep = install.join("Projects");
+        std::fs::create_dir_all(&keep).unwrap();
+        list_with(&root, &keep);
+        let marker = root.join("ran.txt");
+        let uninstaller = install.join("uninst.cmd");
+        std::fs::write(
+            &uninstaller,
+            format!("@echo off\r\necho ran> \"{}\"\r\n", marker.display()),
+        )
+        .unwrap();
+        // No folder recorded, no program to scan: only the command tells where it works.
+        let plan = UninstallPlan {
+            argv: vec![uninstaller.display().to_string()],
+            quoted: true,
+            is_msi: false,
+            source: "test".into(),
+            unattended: true,
+            folders: Vec::new(),
+            program: None,
+        };
+        let err = run(&plan).unwrap_err();
+        let stop = err
+            .downcast_ref::<ProtectedStop>()
+            .expect("a stop of its own");
+        assert!(stop.0.contains(&keep.display().to_string()), "{}", stop.0);
+        assert!(!marker.exists(), "the uninstaller started");
+        // The folder NSIS's `_?=` names is checked the same way; a folder of Windows never is.
+        let named = cmd_plan("exit 0", Vec::new());
+        let mut named_too = named.clone();
+        named_too.argv.push(format!("_?={}", install.display()));
+        assert!(stop_for(&named_too).is_some());
+        assert!(stop_for(&named).is_none());
     }
 
     #[test]
@@ -861,5 +1057,143 @@ mod tests {
             .expect("an error of its own");
         assert_eq!(gone.0, [keep.display().to_string()]);
         assert!(err.to_string().contains(&keep.display().to_string()));
+    }
+
+    /// A stand-in uninstaller that hands over: it starts a second process and ends at once; the second deletes `folder` a moment later, then writes `done`. Both are batch files, so no quoting is in the way.
+    fn handing_over(root: &Path, folder: &Path, done: &Path) -> UninstallPlan {
+        let second = root.join("second.cmd");
+        std::fs::write(
+            &second,
+            format!(
+                "@echo off\r\nping -n 3 127.0.0.1 >nul\r\nrmdir /s /q \"{}\"\r\necho done> \"{}\"\r\n",
+                folder.display(),
+                done.display()
+            ),
+        )
+        .unwrap();
+        let first = root.join("first.cmd");
+        std::fs::write(
+            &first,
+            format!(
+                "@echo off\r\nstart \"\" /b cmd /c \"{}\"\r\n",
+                second.display()
+            ),
+        )
+        .unwrap();
+        cmd_plan(&first.display().to_string(), Vec::new())
+    }
+
+    /// Wait as `wait_for_completion` does, the second process standing in for the uninstaller's copy.
+    fn until_written(done: &Path) -> Done {
+        wait::until_done(
+            || false,
+            || !done.exists(),
+            Duration::from_secs(60),
+            Duration::from_millis(100),
+        )
+    }
+
+    #[test]
+    fn a_listed_folder_a_second_process_deletes_after_the_first_ended_is_named() {
+        let root = crate::backup::TestDir::new("oxidize_protect_handover_test");
+        let keep = root.join("Keep");
+        std::fs::create_dir_all(keep.join("inner")).unwrap();
+        list_with(&root, &keep);
+        let done = root.join("done.txt");
+        // The entry goes first, the folder a moment later: the first look still finds it.
+        let ran = run(&handing_over(&root, &keep, &done)).unwrap();
+        assert!(ran.ended, "{ran:?}");
+        let err = ran.gone(|| until_written(&done)).unwrap_err();
+        let gone = err
+            .downcast_ref::<ProtectedGone>()
+            .expect("an error of its own");
+        assert_eq!(gone.0, [keep.display().to_string()]);
+        assert!(!keep.exists());
+    }
+
+    #[test]
+    fn a_folder_off_the_list_a_second_process_deletes_is_no_stop() {
+        let root = crate::backup::TestDir::new("oxidize_protect_handover_free_test");
+        let keep = root.join("Keep");
+        let other = root.join("Other");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        list_with(&root, &keep);
+        let done = root.join("done.txt");
+        let ran = run(&handing_over(&root, &other, &done)).unwrap();
+        assert!(ran.gone(|| until_written(&done)).unwrap());
+        assert!(!other.exists() && keep.exists());
+    }
+
+    #[test]
+    fn a_wait_that_runs_out_says_so_and_is_no_success() {
+        let root = crate::backup::TestDir::new("oxidize_protect_wait_out_test");
+        let keep = root.join("Keep");
+        std::fs::create_dir_all(&keep).unwrap();
+        list_with(&root, &keep);
+        // The first process is still running at the end of its wait.
+        let plan = cmd_plan("ping -n 6 127.0.0.1 >nul", Vec::new());
+        let ran = start(
+            &plan,
+            Stdio::null(),
+            Stdio::null(),
+            Some(Duration::from_millis(300)),
+            || "was still running".to_string(),
+        )
+        .unwrap();
+        assert!(!ran.ended);
+        let err = ran.gone(|| panic!("not waited for")).unwrap_err();
+        assert!(err.to_string().contains("may still be running"), "{err}");
+        assert!(err.to_string().contains("only up to"), "{err}");
+        // Its copy is still running at the end of the wait for it.
+        let ran = run(&cmd_plan("exit 0", Vec::new())).unwrap();
+        let out = || {
+            wait::until_done(
+                || false,
+                || true,
+                Duration::from_millis(300),
+                Duration::ZERO,
+            )
+        };
+        assert_eq!(ran.gone(out).unwrap_err().to_string(), STILL_RUNNING);
+    }
+
+    #[test]
+    fn every_way_to_an_uninstaller_goes_through_start_and_looks_again() {
+        // One place starts an uninstaller's process.
+        let own = include_str!("uninstall.rs");
+        let body = own.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(body.matches("Command::new(").count(), 1);
+        // Every caller of `start` is one of these, and the flow behind it asks `gone`.
+        let call = concat!("uninstall::", "start(");
+        for (file, source, starts) in [
+            ("complete.rs", include_str!("complete.rs"), 1),
+            ("commands.rs", include_str!("commands.rs"), 2),
+            ("mcp/machine.rs", include_str!("mcp/machine.rs"), 1),
+            ("mcp.rs", include_str!("mcp.rs"), 0),
+            ("oxidize-gui.rs", include_str!("bin/oxidize-gui.rs"), 1),
+        ] {
+            let body = source.split("#[cfg(test)]").next().unwrap();
+            assert_eq!(body.matches(call).count(), starts, "{file}");
+        }
+        for (file, source) in [
+            ("complete.rs", include_str!("complete.rs")),
+            ("commands.rs", include_str!("commands.rs")),
+            ("mcp.rs", include_str!("mcp.rs")),
+            ("oxidize-gui.rs", include_str!("bin/oxidize-gui.rs")),
+        ] {
+            let body = source.split("#[cfg(test)]").next().unwrap();
+            assert!(body.contains(".gone(||"), "{file} never looks again");
+        }
+        for old in ["run_for(", "run_with(", "uninstall::run("] {
+            for source in [
+                include_str!("complete.rs"),
+                include_str!("commands.rs"),
+                include_str!("mcp/machine.rs"),
+                include_str!("bin/oxidize-gui.rs"),
+            ] {
+                assert!(!source.contains(old), "{old}");
+            }
+        }
     }
 }

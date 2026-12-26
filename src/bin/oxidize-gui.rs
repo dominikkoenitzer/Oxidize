@@ -49,6 +49,16 @@ fn window_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    // Started as administrator by the window itself: the user's list holds beside this account's.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, path, ..] = args.as_slice() {
+        if flag == "--protected-list" {
+            if let Err(e) = clean::protect::hand_over(std::path::PathBuf::from(path)) {
+                show_message(&util::plain_error(e.as_ref()));
+                std::process::exit(1);
+            }
+        }
+    }
     // A release build has no console, so its failures are told in a box.
     let boxed = cfg!(not(debug_assertions));
     if boxed {
@@ -490,22 +500,34 @@ impl OxidizeApp {
         // The uninstaller replaces the result of a complete removal.
         self.complete = None;
         self.status = format!("Running the uninstaller for {}...", program.display_name);
+        // Off the window's thread: the uninstaller, the wait until it is done and the second look.
         self.spawn(ctx, move || match uninstall::plan(&program, silent) {
-            Ok(plan) => match uninstall::run(&plan) {
-                Ok(status) => Msg::Uninstalled {
-                    message: format!(
-                        "{}: uninstaller {}",
-                        program.display_name,
-                        uninstall::describe_exit(status, plan.is_msi)
-                    ),
-                    still_installed: uninstall::still_installed(&program),
-                    program,
-                },
-                Err(e) => Msg::Error(window_error(&format!(
-                    "Uninstall failed: {}",
-                    util::plain_error(e.as_ref())
-                ))),
-            },
+            Ok(plan) => {
+                let io = std::process::Stdio::inherit;
+                let ran = uninstall::start(&plan, io(), io(), None, String::new);
+                let done = ran.and_then(|ran| {
+                    let gone = ran.gone(|| {
+                        uninstall::wait_for_completion(
+                            &program,
+                            &plan,
+                            complete::VENDOR_WAIT,
+                            ran.started(),
+                        )
+                    })?;
+                    Ok((ran.said, gone))
+                });
+                match done {
+                    Ok((said, gone)) => Msg::Uninstalled {
+                        message: format!("{}: uninstaller {said}", program.display_name),
+                        still_installed: !gone,
+                        program,
+                    },
+                    Err(e) => Msg::Error(window_error(&format!(
+                        "Uninstall failed: {}",
+                        util::plain_error(e.as_ref())
+                    ))),
+                }
+            }
             Err(e) => Msg::Error(format!(
                 "Cannot uninstall {}: {}",
                 program.display_name,
@@ -601,16 +623,37 @@ impl OxidizeApp {
         });
     }
 
+    /// The protected list as a clearing or cleaning reads it, right before it starts. When it cannot be used its sentence is shown instead, and nothing runs.
+    fn list_for_clean(&mut self) -> Option<clean::protect::Protected> {
+        let read = match &self.cleanup.list_file {
+            Ok(file) => {
+                clean::protect::load_for_clean_from(file).map_err(|e| util::plain_error(e.as_ref()))
+            }
+            Err(e) => Err(e.clone()),
+        };
+        match read {
+            Ok(list) => Some(list),
+            Err(sentence) => {
+                self.log.push(sentence.clone());
+                self.status = sentence;
+                None
+            }
+        }
+    }
+
     fn start_analyse(&mut self, ctx: &egui::Context) {
+        let Some(protected) = self.list_for_clean() else {
+            return;
+        };
         self.status = "Analysing what can be cleaned...".to_string();
         self.cleanup.analysis_jobs = 2;
-        let protected = self.cleanup.protected.clone();
+        let for_traces = protected.clone();
         self.spawn(ctx, move || {
             let (places, analysis) =
                 clean::analyse_this_pc(&protected, clean::RECYCLE_DAYS, clean::Asked::default());
             Msg::Analysed(Box::new((places, analysis)))
         });
-        let protected = self.cleanup.protected.clone();
+        let protected = for_traces;
         self.spawn(ctx, move || {
             let places = clean::traces::TracePlaces::this_pc();
             let shell = clean::traces::shell_for(&places);
@@ -623,17 +666,22 @@ impl OxidizeApp {
             return;
         };
         let places = places.clone();
+        let Some(protected) = self.list_for_clean() else {
+            self.cleanup.drop_look_tick();
+            return;
+        };
         self.status = "Looking for build output...".to_string();
-        let protected = self.cleanup.protected.clone();
         self.spawn(ctx, move || {
             Msg::BuildFound(Box::new(clean::build_output_this_pc(&places, &protected)))
         });
     }
 
     fn start_clear_traces(&mut self, ctx: &egui::Context) {
+        let Some(protected) = self.list_for_clean() else {
+            return;
+        };
         self.status = "Clearing usage traces...".to_string();
         self.log.push("Clearing usage traces".to_string());
-        let protected = self.cleanup.protected.clone();
         self.spawn(ctx, move || {
             let places = clean::traces::TracePlaces::this_pc();
             let shell = clean::traces::shell_for(&places);
@@ -662,6 +710,12 @@ impl OxidizeApp {
     }
 
     fn start_clean(&mut self, ctx: &egui::Context, choice: clean::Choice) {
+        if self.cleanup.analysis.is_none() {
+            return;
+        }
+        let Some(protected) = self.list_for_clean() else {
+            return;
+        };
         let Some((places, analysis)) = self.cleanup.analysis.take() else {
             return;
         };
@@ -671,7 +725,6 @@ impl OxidizeApp {
             "Cleaning {}",
             count(choice.categories.len(), "category", "categories")
         ));
-        let protected = self.cleanup.protected.clone();
         let make_backups = self.make_backups;
         self.spawn(ctx, move || {
             Msg::Cleaned(clean::clean_this_pc(
@@ -1382,7 +1435,10 @@ fn scanning_status(name: &str) -> String {
 
 /// One line on how a complete removal ended, for the status bar.
 fn complete_status(name: &str, out: &Outcome, dry_run: bool) -> String {
-    if dry_run {
+    if let Some(stop) = out.would_stop.as_ref().filter(|_| dry_run) {
+        // The protected list would keep the uninstaller from starting: the run's own sentence.
+        format!("dry run: {stop}")
+    } else if dry_run {
         format!(
             "dry run: {} of {name} would be removed",
             count(out.selected.len(), "item", "items")
@@ -4062,6 +4118,57 @@ mod tests {
         assert_eq!(app.jobs, 0);
     }
 
+    #[test]
+    fn a_list_with_a_line_that_names_no_folder_stops_every_clearing_and_cleaning() {
+        let ctx = egui::Context::default();
+        let dir =
+            std::env::temp_dir().join(format!("oxidize-gui-broken-list-{}", std::process::id()));
+        let file = dir.join(r"Oxidize\protected.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for (lines, why) in [
+            (
+                "C:\\Keep\nWork\\Keep\n",
+                "is not a full path with a drive letter",
+            ),
+            (
+                "%OXIDIZE_NEVER_SET%\\Keep\n",
+                "names a variable that is not set",
+            ),
+            ("C:\\\n", "is a whole drive"),
+        ] {
+            std::fs::write(&file, lines).unwrap();
+            let mut app = OxidizeApp::blank(cleanup::Cleanup::from_file(Ok(file.clone())));
+            // The panel opens and names the line; the list it shows is what could be read.
+            let broken = app.cleanup.broken.clone().unwrap_or_default();
+            assert!(broken.contains(why), "{broken}");
+            assert!(app.cleanup.unreadable.is_none());
+            app.cleanup
+                .take_analysis(clean::Places::default(), cleanup::tests::analysis());
+            app.cleanup.slate.found = Some(Vec::new());
+            app.start_clear_traces(&ctx);
+            assert_eq!(app.status, broken);
+            app.start_clean(&ctx, clean::Choice::default());
+            assert_eq!(app.status, broken);
+            assert!(app.cleanup.analysis.is_some(), "the analysis stays");
+            app.start_analyse(&ctx);
+            assert_eq!(app.status, broken);
+            assert_eq!(app.jobs, 0, "nothing ran");
+            // Saving from the window keeps the line it could not read.
+            app.cleanup.new_protected = dir.join("Also").display().to_string();
+            app.cleanup.add_protected();
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert!(saved.contains(lines.lines().last().unwrap()), "{saved}");
+        }
+        // A list that cannot be read: a folder where the file should be.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+        let mut app = OxidizeApp::blank(cleanup::Cleanup::from_file(Ok(file.clone())));
+        app.start_clear_traces(&ctx);
+        assert!(app.status.contains("cannot be read"), "{}", app.status);
+        assert_eq!(app.jobs, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An analysis with the build output row ticked to look, as a click
     /// leaves it before the look runs.
     fn ticked_to_look(app: &mut OxidizeApp) {
@@ -4680,6 +4787,7 @@ mod tests {
             }],
             would_close: Vec::new(),
             would_end: Vec::new(),
+            would_stop: None,
             vendor: VendorStep::Skip {
                 reason: "installed for this user only".to_string(),
             },
@@ -5963,10 +6071,12 @@ mod tests {
             folders: Vec::new(),
             program: None,
         };
-        let e = uninstall::run_with(
+        let e = uninstall::start(
             &plan,
             std::process::Stdio::null(),
             std::process::Stdio::null(),
+            None,
+            String::new,
         )
         .unwrap_err();
         let shown = window_error(&format!("Uninstall failed: {e:#}"));

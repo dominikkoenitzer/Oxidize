@@ -44,6 +44,10 @@ pub struct Cli {
     /// File the elevated run writes its stdout to. `--elevate` sets it.
     #[arg(long, hide = true, value_name = "PATH")]
     pub result_file: Option<std::path::PathBuf>,
+
+    /// The protected list of the user whose run this is. Oxidize's own start as administrator sets it; only an elevated run takes it.
+    #[arg(long, hide = true, value_name = "PATH")]
+    pub protected_list: Option<std::path::PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -648,6 +652,7 @@ mod tests {
             .is_none());
         let help = Cli::command().render_long_help().to_string();
         assert!(!help.contains("result-file"), "{help}");
+        assert!(!help.contains("protected-list"), "{help}");
         assert!(help.contains("--elevate"));
     }
 

@@ -16,7 +16,7 @@ use crate::model::{Leftover, Package, Program, ScanReport, ScanTarget};
 use crate::orphans::{self, OrphanReport};
 use crate::packages::{PackageStore, RemovalOutcome, WindowsPackageStore};
 use crate::safety::{self, DeletionOutcome, SafetyContext};
-use crate::uninstall::{self, Ran, UninstallPlan};
+use crate::uninstall::{self, Done, Ran, Started, UninstallPlan};
 use crate::{registry, scanner, system};
 
 /// This PC, read only.
@@ -90,17 +90,22 @@ pub const ENTRY_WAIT: Duration = Duration::from_secs(120);
 
 impl Remove for Remover {
     fn uninstall(&self, plan: &UninstallPlan) -> Result<Ran> {
-        let status = uninstall::run_for(plan, Stdio::null(), Stdio::null(), UNINSTALLER_RUN)?;
-        Ok(Ran::of(status, plan.is_msi, || {
-            format!(
-                "is still running after {} minutes; its leftovers stay until it has finished",
-                UNINSTALLER_RUN.as_secs() / 60
-            )
-        }))
+        uninstall::start(
+            plan,
+            Stdio::null(),
+            Stdio::null(),
+            Some(UNINSTALLER_RUN),
+            || {
+                format!(
+                    "is still running after {} minutes; its leftovers stay until it has finished",
+                    UNINSTALLER_RUN.as_secs() / 60
+                )
+            },
+        )
     }
 
-    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan) -> bool {
-        uninstall::wait_for_completion(program, plan, ENTRY_WAIT)
+    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan, started: &Started) -> Done {
+        uninstall::wait_for_completion(program, plan, ENTRY_WAIT, started)
     }
 
     fn remove_app(&self, app: &Package, before: &mut dyn FnMut() -> Result<()>) -> Result<bool> {

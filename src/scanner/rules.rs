@@ -95,10 +95,115 @@ pub(super) fn version_is_own(
     only_mine && (!name_in_use || carries_mine)
 }
 
-/// The words of a name in lower case, a version without its leading `v` and
-/// an architecture written one way: `x64` for `64-bit`, `amd64` or `win64`.
+/// Lower case with the accents taken off, whether a letter carries them or they follow it as a separate mark: `Français` and `Franc\u{327}ais` are `francais`.
+pub(super) fn fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars().flat_map(char::to_lowercase) {
+        match c {
+            _ if is_mark(c) => {}
+            'ß' => out.push_str("ss"),
+            'æ' | 'ǣ' | 'ǽ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'þ' => out.push_str("th"),
+            'ø' | 'ǿ' => out.push('o'),
+            'ł' | 'ŀ' => out.push('l'),
+            'đ' | 'ð' => out.push('d'),
+            'ħ' => out.push('h'),
+            'ŧ' => out.push('t'),
+            'ı' => out.push('i'),
+            'ς' => out.push('σ'),
+            _ => out.push(plain_letter(c)),
+        }
+    }
+    out
+}
+
+/// An accent written as a mark of its own after the letter it belongs to, or the sign that joins two Indic letters, which would cut a word in two.
+fn is_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{300}'..='\u{36f}'
+            | '\u{483}'..='\u{489}'
+            | '\u{94d}'
+            | '\u{9cd}'
+            | '\u{a4d}'
+            | '\u{acd}'
+            | '\u{b4d}'
+            | '\u{bcd}'
+            | '\u{c4d}'
+            | '\u{ccd}'
+            | '\u{d4d}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
+/// A lower-case letter without its accents, as Unicode decomposes it; any other character as it is.
+fn plain_letter(c: char) -> char {
+    if c.is_ascii() {
+        return c;
+    }
+    PLAIN_LETTERS
+        .iter()
+        .find(|(_, marked)| marked.contains(c))
+        .map_or(c, |(plain, _)| *plain)
+}
+
+/// Each plain letter with the lower-case letters that are it with accents, Latin, Greek and Cyrillic, from the canonical decompositions of Unicode 16.
+const PLAIN_LETTERS: &[(char, &str)] = &[
+    ('a', "àáâãäåāăąǎǟǡǻȁȃȧḁạảấầẩẫậắằẳẵặ"),
+    ('b', "ḃḅḇ"),
+    ('c', "çćĉċčḉ"),
+    ('d', "ďḋḍḏḑḓ"),
+    ('e', "èéêëēĕėęěȅȇȩḕḗḙḛḝẹẻẽếềểễệ"),
+    ('f', "ḟ"),
+    ('g', "ĝğġģǧǵḡ"),
+    ('h', "ĥȟḣḥḧḩḫẖ"),
+    ('i', "ìíîïĩīĭįǐȉȋḭḯỉị"),
+    ('j', "ĵǰ"),
+    ('k', "ķǩḱḳḵ"),
+    ('l', "ĺļľḷḹḻḽ"),
+    ('m', "ḿṁṃ"),
+    ('n', "ñńņňǹṅṇṉṋ"),
+    ('o', "òóôõöōŏőơǒǫǭȍȏȫȭȯȱṍṏṑṓọỏốồổỗộớờởỡợ"),
+    ('p', "ṕṗ"),
+    ('r', "ŕŗřȑȓṙṛṝṟ"),
+    ('s', "śŝşšșṡṣṥṧṩ"),
+    ('t', "ţťțṫṭṯṱẗ"),
+    ('u', "ùúûüũūŭůűųưǔǖǘǚǜȕȗṳṵṷṹṻụủứừửữự"),
+    ('v', "ṽṿ"),
+    ('w', "ŵẁẃẅẇẉẘ"),
+    ('x', "ẋẍ"),
+    ('y', "ýÿŷȳẏẙỳỵỷỹ"),
+    ('z', "źżžẑẓẕ"),
+    ('α', "άἀἁἂἃἄἅἆἇὰάᾀᾁᾂᾃᾄᾅᾆᾇᾰᾱᾲᾳᾴᾶᾷ"),
+    ('ε', "έἐἑἒἓἔἕὲέ"),
+    ('η', "ήἠἡἢἣἤἥἦἧὴήᾐᾑᾒᾓᾔᾕᾖᾗῂῃῄῆῇ"),
+    ('ι', "ΐίϊἰἱἲἳἴἵἶἷὶίῐῑῒΐῖῗ"),
+    ('ο', "όὀὁὂὃὄὅὸό"),
+    ('ρ', "ῤῥ"),
+    ('υ', "ΰϋύὐὑὒὓὔὕὖὗὺύῠῡῢΰῦῧ"),
+    ('ω', "ώὠὡὢὣὤὥὦὧὼώᾠᾡᾢᾣᾤᾥᾦᾧῲῳῴῶῷ"),
+    ('а', "ӑӓ"),
+    ('г', "ѓ"),
+    ('е', "ѐёӗ"),
+    ('ж', "ӂӝ"),
+    ('з', "ӟ"),
+    ('и', "йѝӣӥ"),
+    ('к', "ќ"),
+    ('о', "ӧ"),
+    ('у', "ўӯӱӳ"),
+    ('ч', "ӵ"),
+    ('ы', "ӹ"),
+    ('э', "ӭ"),
+    ('і', "ї"),
+];
+
+/// The words of a name in lower case without accents, a version without its leading `v` and an architecture written one way: `x64` for `64-bit`, `amd64` or `win64`.
 fn name_words(name: &str) -> Vec<String> {
-    let mut lower = name.to_lowercase();
+    let mut lower = fold(name);
     for (bits, arch) in [
         ("64-bit", " x64 "),
         ("32-bit", " x86 "),
@@ -122,6 +227,7 @@ fn name_words(name: &str) -> Vec<String> {
 
 /// The words without the publisher's, unless nothing else is left.
 fn without_publisher(words: Vec<String>, publisher: &[String]) -> Vec<String> {
+    let publisher: Vec<String> = publisher.iter().map(|p| fold(p)).collect();
     if words.iter().any(|w| !publisher.contains(w)) {
         words
             .into_iter()
@@ -232,7 +338,7 @@ pub(super) fn twin_installed(own: &str, others: &[String], publisher: &[String])
     others.iter().any(|other| is_twin(own, other, publisher))
 }
 
-/// Words a per-user or per-machine copy adds to its name: "(User)", "for jdoe".
+/// Words a per-user or per-machine copy adds to its name: "(User)", "for jdoe", and the entry some installers add for the uninstall alone: "(remove only)".
 const COPY_WORDS: &[&str] = &[
     "user",
     "users",
@@ -247,10 +353,17 @@ const COPY_WORDS: &[&str] = &[
     "permachine",
     "allusers",
     "machinewide",
+    "system",
+    "systemwide",
+    "admin",
+    "administrator",
+    "remove",
+    "only",
+    "uninstall",
+    "and",
 ];
 
-/// Words that say how a copy is built, packaged or released, not which program
-/// it is: the packaging noise of `util::NOISE_WORDS`, and a preview's words.
+/// Words that say how a copy is built, packaged, released or sold, not which program it is: the packaging noise of `util::NOISE_WORDS`, a preview's and a channel's words, and the words of an edition.
 const PACKAGE_WORDS: &[&str] = &[
     "version",
     "edition",
@@ -277,32 +390,283 @@ const PACKAGE_WORDS: &[&str] = &[
     "insiders",
     "nightly",
     "canary",
+    "esr",
+    "lts",
+    "ltsc",
+    "ltsb",
+    "daily",
+    "weekly",
+    "candidate",
+    "channel",
+    "public",
+    "tech",
+    "ce",
+    "ee",
+    "small",
+    "long",
+    "term",
+    "longterm",
+    "extended",
+    "support",
+    "stable",
+    "unstable",
+    "mainline",
+    "dev",
+    "devel",
+    "developer",
+    "developers",
+    "rc",
+    "rtm",
+    "ga",
+    "final",
+    "pre",
+    "prerelease",
+    "early",
+    "access",
+    "eap",
+    "snapshot",
+    "testing",
+    "experimental",
+    "technical",
+    "next",
+    "latest",
+    "edge",
+    "classic",
+    "legacy",
+    "community",
+    "enterprise",
+    "business",
+    "corporate",
+    "education",
+    "educational",
+    "edu",
+    "academic",
+    "student",
+    "students",
+    "home",
+    "personal",
+    "family",
+    "standard",
+    "std",
+    "team",
+    "teams",
+    "ultimate",
+    "deluxe",
+    "gold",
+    "platinum",
+    "advanced",
+    "basic",
+    "essential",
+    "essentials",
+    "express",
+    "starter",
+    "lite",
+    "light",
+    "full",
+    "complete",
+    "trial",
+    "demo",
+    "evaluation",
+    "eval",
+    "oem",
+    "retail",
+    "volume",
+    "portable",
+    "standalone",
+    "offline",
+    "online",
+    "web",
+    "desktop",
+    "server",
+    "workstation",
+    "client",
+    "launcher",
 ];
 
-/// Words of a language pack and languages written out: "Lumen - German Language Pack".
+/// Words of a language pack, and languages written out, in English and in their own spelling and script: "Lumen - German Language Pack", "Lumen (Türkçe)".
 const LANGUAGE_WORDS: &[&str] = &[
     "language",
     "languages",
+    "lang",
     "pack",
     "languagepack",
     "langpack",
     "mui",
+    "locale",
+    "localized",
+    "localised",
+    "localization",
+    "localisation",
+    "translation",
+    "translations",
+    "multilingual",
+    "multilanguage",
+    "international",
+    "intl",
     "english",
     "german",
-    "deutsch",
     "french",
-    "francais",
     "spanish",
-    "espanol",
     "italian",
-    "italiano",
     "portuguese",
+    "brazilian",
     "dutch",
     "polish",
     "russian",
     "japanese",
     "chinese",
+    "simplified",
+    "traditional",
     "korean",
+    "arabic",
+    "hebrew",
+    "persian",
+    "farsi",
+    "turkish",
+    "swedish",
+    "danish",
+    "norwegian",
+    "finnish",
+    "icelandic",
+    "czech",
+    "slovak",
+    "slovenian",
+    "slovene",
+    "hungarian",
+    "romanian",
+    "bulgarian",
+    "serbian",
+    "croatian",
+    "bosnian",
+    "ukrainian",
+    "belarusian",
+    "greek",
+    "estonian",
+    "latvian",
+    "lithuanian",
+    "catalan",
+    "basque",
+    "galician",
+    "irish",
+    "welsh",
+    "albanian",
+    "macedonian",
+    "georgian",
+    "armenian",
+    "kazakh",
+    "thai",
+    "vietnamese",
+    "indonesian",
+    "malay",
+    "filipino",
+    "hindi",
+    "bengali",
+    "tamil",
+    "urdu",
+    "latin",
+    "cyrillic",
+    "brazil",
+    "portugal",
+    "united",
+    "states",
+    "kingdom",
+    "america",
+    "deutschland",
+    "österreich",
+    "schweiz",
+    "suisse",
+    "españa",
+    "méxico",
+    "france",
+    "belgique",
+    "canada",
+    "australia",
+    "россия",
+    "简体",
+    "繁體",
+    "繁体",
+    "中文版",
+    "日本語版",
+    "简体中文版",
+    "繁體中文版",
+    "한국어판",
+    "हिन्दी",
+    "தமிழ்",
+    "sprachpaket",
+    "sprache",
+    "deutsches",
+    "deutsche",
+    "русская",
+    "версия",
+    "idioma",
+    "langue",
+    "lingua",
+    "taal",
+    "språk",
+    "deutsch",
+    "français",
+    "español",
+    "castellano",
+    "italiano",
+    "português",
+    "brasil",
+    "brasileiro",
+    "nederlands",
+    "polski",
+    "русский",
+    "日本語",
+    "中文",
+    "简体中文",
+    "繁體中文",
+    "繁体中文",
+    "한국어",
+    "العربية",
+    "עברית",
+    "فارسی",
+    "türkçe",
+    "svenska",
+    "dansk",
+    "norsk",
+    "bokmål",
+    "nynorsk",
+    "suomi",
+    "íslenska",
+    "čeština",
+    "slovenčina",
+    "slovenščina",
+    "magyar",
+    "română",
+    "български",
+    "српски",
+    "srpski",
+    "hrvatski",
+    "bosanski",
+    "українська",
+    "беларуская",
+    "ελληνικά",
+    "eesti",
+    "latviešu",
+    "lietuvių",
+    "català",
+    "euskara",
+    "galego",
+    "gaeilge",
+    "cymraeg",
+    "shqip",
+    "македонски",
+    "ქართული",
+    "հայերեն",
+    "қазақ",
+    "ไทย",
+    "tiếng",
+    "việt",
+    "bahasa",
+    "indonesia",
+    "melayu",
+    "tagalog",
+    "हिंदी",
+    "বাংলা",
+    "اردو",
     "enu",
     "deu",
     "fra",
@@ -314,39 +678,108 @@ const LANGUAGE_WORDS: &[&str] = &[
     "cht",
     "ptb",
     "rus",
+    "ptg",
+    "nld",
+    "plk",
+    "csy",
+    "trk",
+    "sve",
+    "dan",
+    "nor",
+    "fin",
+    "hun",
+    "ell",
+    "heb",
+    "ara",
+    "tha",
+    "ukr",
+    "hans",
+    "hant",
+    "latn",
+    "cyrl",
 ];
+
+/// Is `word`, as `name_words` gives it, one of `list`, the accents taken off both?
+fn listed(list: &[&str], word: &str) -> bool {
+    // The lists are written in lower case, so only a word with other letters needs folding.
+    list.iter().any(|l| {
+        if l.is_ascii() {
+            *l == word
+        } else {
+            fold(l) == word
+        }
+    })
+}
 
 /// A language tag such as `en`, `de` or `us` in "en-US", or a language written out.
 fn is_language(word: &str) -> bool {
-    LANGUAGE_TAGS.contains(&word) || LANGUAGE_WORDS.contains(&word)
+    LANGUAGE_TAGS.contains(&word) || listed(LANGUAGE_WORDS, word)
+}
+
+/// A word that says which copy, edition, release or language a name is, not which program.
+fn is_copy_word(word: &str) -> bool {
+    is_language(word)
+        || listed(COPY_WORDS, word)
+        || listed(PACKAGE_WORDS, word)
+        || is_tagged_version(word)
+}
+
+/// A release channel glued to its number, or a version with one: `rc1`, `rc.1`, `beta2`, `126.0a1`, `5.0b2`.
+fn is_tagged_version(word: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "rc", "beta", "alpha", "pre", "preview", "dev", "nightly", "b", "a",
+    ];
+    let numbered = |rest: &str| {
+        let rest = rest.trim_start_matches(['.', '-', '_']);
+        rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+    };
+    let digits = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let (lead, tail) = word.split_at(word.len() - digits.len());
+    TAGS.iter().any(|tag| {
+        let glued = |w: &str| {
+            w.strip_prefix(tag)
+                .is_some_and(|rest| numbered(rest) && rest.chars().any(|c| c.is_ascii_digit()))
+        };
+        glued(word)
+            || (!lead.is_empty()
+                && lead.starts_with(|c: char| c.is_ascii_digit())
+                && (glued(tail) || tail == *tag))
+    })
 }
 
 /// Is `other` the program's name, versions, architectures, languages, the
-/// words of a copy, the packaging noise and the publisher's words aside? A
-/// name made of the publisher's words alone keeps them: "Lumen" by Lumen Labs.
+/// words of a copy or an edition, the packaging noise and the publisher's
+/// words aside? A name made of the publisher's words alone keeps them:
+/// "Lumen" by Lumen Labs. A name made of such words alone, the publisher's aside, keeps its own full name: "Team" is no copy of "Lumen Team".
 fn is_twin(own: &str, other: &str, publisher: &[String]) -> bool {
-    let core = |name: &str| {
+    // The words that say which program it is; those in `keep` are never taken off.
+    let words = |name: &str, keep: &[String]| -> Vec<String> {
         let all = name_words(name);
         // "for jdoe": the account a per-user copy is for.
-        let cut = all.iter().position(|w| w == "for").unwrap_or(all.len());
-        let words: Vec<String> = all[..cut]
+        let cut = all
             .iter()
-            .filter(|w| {
-                !is_version(w)
-                    && !is_arch(w)
-                    && !is_language(w)
-                    && !COPY_WORDS.contains(&w.as_str())
-                    && !PACKAGE_WORDS.contains(&w.as_str())
-            })
+            .position(|w| matches!(w.as_str(), "for" | "fur" | "pour" | "para"))
+            .unwrap_or(all.len());
+        all[..cut]
+            .iter()
+            .filter(|w| !is_version(w) && !is_arch(w) && (keep.contains(w) || !is_copy_word(w)))
             .cloned()
-            .collect();
+            .collect()
+    };
+    let core = |words: Vec<String>| {
         let mut words = without_publisher(words, publisher);
         words.sort();
         words.dedup();
         words
     };
-    let mine = core(own);
-    !mine.is_empty() && core(other) == mine
+    let publisher_words: Vec<String> = publisher.iter().map(|p| fold(p)).collect();
+    let keep = if words(own, &[]).iter().all(|w| publisher_words.contains(w)) {
+        name_words(own)
+    } else {
+        Vec::new()
+    };
+    let mine = core(words(own, &keep));
+    !mine.is_empty() && core(words(other, &keep)) == mine
 }
 
 /// Language tags as a program's name carries them, `en`, `de` or the `us` of
@@ -355,7 +788,8 @@ const LANGUAGE_TAGS: &[&str] = &[
     "ar", "bg", "br", "ca", "ch", "cn", "cs", "da", "de", "el", "en", "es", "et", "eu", "fa", "fi",
     "fr", "gb", "gl", "he", "hk", "hr", "hu", "it", "ja", "jp", "ko", "kr", "lv", "mx", "nb", "nl",
     "nn", "no", "pl", "pt", "ro", "ru", "sk", "sl", "sr", "sv", "th", "tr", "tw", "uk", "us", "vi",
-    "zh",
+    "zh", "se", "dk", "cz", "gr", "ua", "vn", "il", "au", "nz", "ie", "sg", "za", "cl", "co", "pe",
+    "ve", "ph", "kz", "rs", "ba", "lu", "ae", "sa", "eg", "mo", "cy", "ga", "si",
 ];
 
 /// Does `name` prove nothing of this program because another installed
@@ -550,6 +984,78 @@ pub(super) const OTHER_COPY_ROWS: &[(&str, &str)] = &[
     ("Lumen", "Lumen (32 bit)"),
     ("Lumen (64-bit)", "Lumen (32 bit)"),
     ("Lumen 2023 (x64)", "Lumen 2023 (32-bit)"),
+    // An edition, a channel or a support line that stays beside the normal one.
+    ("Lumen", "Lumen ESR"),
+    ("Lumen", "Lumen LTS"),
+    ("Lumen", "Lumen Dev"),
+    ("Lumen", "Lumen Developer Edition"),
+    ("Lumen", "Lumen RC"),
+    ("Lumen", "Lumen Community"),
+    ("Lumen", "Lumen Enterprise"),
+    ("Lumen", "Lumen Portable"),
+    ("Lumen", "Lumen (remove only)"),
+    ("Lumen", "Lumen Business"),
+    ("Lumen", "Lumen Education"),
+    ("Lumen", "Lumen Home"),
+    ("Lumen", "Lumen Personal"),
+    ("Lumen", "Lumen Standard"),
+    ("Lumen", "Lumen Student"),
+    ("Lumen", "Lumen Team"),
+    ("Lumen", "Lumen Ultimate"),
+    ("Lumen", "Lumen Stable"),
+    ("Lumen ESR", "Lumen"),
+    ("Lumen", "Lumen Extended Support Release"),
+    ("Lumen", "Lumen Long Term Support"),
+    ("Lumen", "Lumen Lite"),
+    ("Lumen", "Lumen Express"),
+    ("Lumen", "Lumen Trial"),
+    ("Lumen", "Lumen Early Access"),
+    ("Lumen", "Lumen Classic"),
+    ("Lumen", "Lumen Server"),
+    ("Lumen", "Lumen Launcher"),
+    // A language as installers write it: with its accents, with a separate mark, in its own script.
+    ("Lumen", "Lumen (Français)"),
+    ("Lumen", "Lumen (Türkçe)"),
+    ("Lumen", "Lumen (Svenska)"),
+    ("Lumen", "Lumen (Franc\u{327}ais)"),
+    ("Lumen", "Lumen (Tu\u{308}rkc\u{327}e)"),
+    ("Lumen", "Lumen (Español)"),
+    ("Lumen", "Lumen (Português (Brasil))"),
+    ("Lumen", "Lumen (Čeština)"),
+    ("Lumen", "Lumen (Norsk bokmål)"),
+    ("Lumen", "Lumen (Русский)"),
+    ("Lumen", "Lumen (Українська)"),
+    ("Lumen", "Lumen (Ελληνικά)"),
+    ("Lumen", "Lumen (日本語)"),
+    ("Lumen", "Lumen (简体中文)"),
+    ("Lumen", "Lumen (繁體中文)"),
+    ("Lumen", "Lumen (한국어)"),
+    ("Lumen", "Lumen (العربية)"),
+    ("Lumen", "Lumen (עברית)"),
+    ("Lumen", "Lumen (ไทย)"),
+    ("Lumen", "Lumen (Tiếng Việt)"),
+    ("Lumen", "Lumen - Turkish"),
+    ("Lumen", "Lumen (Swedish)"),
+    ("Lumen (Türkçe)", "Lumen (Svenska)"),
+    // A language with its region, a locale code, a channel glued to its number, a script's own suffix.
+    ("Lumen", "Lumen (Portuguese (Brazil))"),
+    ("Lumen", "Lumen (Deutsch (Deutschland))"),
+    ("Lumen", "Lumen (English (United States))"),
+    ("Lumen", "Lumen (中文(简体))"),
+    ("Lumen", "Lumen (sv-SE)"),
+    ("Lumen", "Lumen (cs-CZ)"),
+    ("Lumen", "Lumen LTSC"),
+    ("Lumen", "Lumen Daily"),
+    ("Lumen", "Lumen Release Candidate"),
+    ("Lumen", "Lumen Public Beta"),
+    ("Lumen", "Lumen Home and Student"),
+    ("Lumen", "Lumen RC1"),
+    ("Lumen", "Lumen 2.0.0-rc.1"),
+    ("Lumen", "Lumen Nightly 126.0a1"),
+    ("Lumen", "Lumen 日本語版"),
+    ("Lumen", "Lumen (हिन्दी)"),
+    ("Lumen", "Lumen - Deutsches Sprachpaket"),
+    ("Lumen", "Lumen für jdoe"),
 ];
 
 /// Removed program, the program that stays: the removed one's full name is still its own.
@@ -1088,6 +1594,56 @@ mod tests {
             &["Lumen Viewer".to_string()],
             &[]
         ));
+    }
+
+    #[test]
+    fn a_name_made_of_edition_words_alone_keeps_its_own_full_name() {
+        let brightway = ["brightway".to_string()];
+        // Its own full name stays its own beside other programs.
+        assert!(own_beside("Team", "Team", &["Lumen"]));
+        assert!(own_beside("Team", "Team", &["Team Viewer"]));
+        assert!(own_beside("Studio Home", "Studio Home", &["Studio"]));
+        assert!(own_beside("Studio Home", "Studio Home", &["Studio Pro"]));
+        assert!(!twin_installed(
+            "Team",
+            &["Team Viewer".to_string()],
+            &brightway
+        ));
+        // A second copy of it is still known as one.
+        assert!(twin_installed(
+            "Team",
+            &["Team (User)".to_string()],
+            &brightway
+        ));
+        assert!(twin_installed("Team", &["Team".to_string()], &brightway));
+        assert!(twin_installed("Home", &["Home x64".to_string()], &[]));
+        assert!(!own_beside("Team", "Team", &["Team (User)"]));
+        // Accents on both sides, precomposed or with a separate mark.
+        assert!(twin_installed(
+            "Lumen (Français)",
+            &["Lumen (Franc\u{327}ais)".to_string()],
+            &brightway
+        ));
+        assert!(twin_installed(
+            "Lume\u{301}n",
+            &["Lumén (de)".to_string()],
+            &brightway
+        ));
+    }
+
+    #[test]
+    fn every_listed_word_is_one_word_without_accents() {
+        let lists = [COPY_WORDS, PACKAGE_WORDS, LANGUAGE_WORDS, LANGUAGE_TAGS];
+        for word in lists.iter().flat_map(|l| l.iter()) {
+            assert_eq!(name_words(word), [fold(word)], "{word}");
+            assert_eq!(fold(&fold(word)), fold(word), "{word}");
+        }
+        assert_eq!(fold("Français"), "francais");
+        assert_eq!(fold("Franc\u{327}ais"), "francais");
+        assert_eq!(fold("TÜRKÇE"), "turkce");
+        assert_eq!(fold("Tiếng Việt"), "tieng viet");
+        assert_eq!(fold("Ελληνικά"), fold("ΕΛΛΗΝΙΚΆ"));
+        assert_eq!(fold("Straße"), "strasse");
     }
 
     #[test]

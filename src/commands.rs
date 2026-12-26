@@ -1305,6 +1305,8 @@ fn complete_json(
     if dry_run {
         json_out["would_close"] = json!(out.would_close);
         json_out["would_end"] = json!(out.would_end);
+        // Why the uninstaller would not start because of the protected list, in a new field.
+        json_out["would_stop"] = json!(out.would_stop);
         json_out["would_remove"] = json!(out.selected);
         // What goes because the removal leaves it empty, in new fields.
         let (folders, keys) = out
@@ -1344,6 +1346,10 @@ fn complete_json(
 fn print_complete(name: &str, out: &complete::Outcome, dry_run: bool) {
     let v = &out.verdict;
     if dry_run {
+        if let Some(stop) = &out.would_stop {
+            println!();
+            term::warn(stop);
+        }
         if !out.would_close.is_empty() {
             println!();
             println!("{}", term::dim("would close"));
@@ -1465,32 +1471,38 @@ impl complete::Pc for CliPc<'_> {
         // Someone clicking through it gets all the time they need; one that
         // runs on its own is not waited for longer than the flow allows.
         let attended = !plan.unattended && !self.g.yes && !self.g.json;
-        let status = if attended {
-            Some(uninstall::run(plan)?)
-        } else if self.g.json {
-            // With --json our output is the result; the uninstaller gets none.
-            uninstall::run_for(plan, Stdio::null(), Stdio::null(), self.wait)?
-        } else {
-            uninstall::run_for(plan, Stdio::inherit(), Stdio::inherit(), self.wait)?
+        // With --json our output is the result; the uninstaller gets none.
+        let io = || {
+            if self.g.json {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            }
         };
-        let ran = uninstall::Ran::of(status, plan.is_msi, || {
+        let max = (!attended).then_some(self.wait);
+        let ran = uninstall::start(plan, io(), io(), max, || {
             format!("was still running after {} s", self.wait.as_secs())
-        });
+        })?;
         if !self.g.json {
             println!("Uninstaller {}.", ran.said);
         }
         Ok(ran)
     }
 
-    fn wait_until_gone(&self, program: &Program, plan: &uninstall::UninstallPlan) -> bool {
+    fn wait_until_gone(
+        &self,
+        program: &Program,
+        plan: &uninstall::UninstallPlan,
+        started: &uninstall::Started,
+    ) -> uninstall::Done {
         if !self.g.json && !plan.is_msi && uninstall::still_installed(program) {
             println!("{}", term::dim("waiting for the uninstaller to finish"));
         }
-        let gone = uninstall::wait_for_completion(program, plan, self.wait);
-        if !self.g.json && gone {
+        let done = uninstall::wait_for_completion(program, plan, self.wait, started);
+        if !self.g.json && done == uninstall::Done::Gone {
             println!("{} is no longer registered.", program.display_name);
         }
-        gone
+        done
     }
 
     fn remove(&self, items: &[Leftover], label: &str) -> Result<DeletionOutcome> {
@@ -1597,9 +1609,18 @@ fn run_uninstall_keep(
 
     let mut gone = false;
     if g.dry_run {
+        // As the run would: a missing uninstaller file is told before the list is looked at.
+        let stop = (!already_gone && uninstall::missing_program(plan).is_none())
+            .then(|| uninstall::stop_for(plan))
+            .flatten();
         if !g.json {
             println!("{}", term::dim("dry run: the uninstaller was not started"));
+            if let Some(stop) = &stop {
+                term::warn(&stop.0);
+            }
         }
+        // Why the real run would not start it, in a new field; that run looks again all the same.
+        json_out["would_stop"] = json!(stop.map(|s| s.0));
     } else if already_gone {
         if !g.json {
             println!("{name} is no longer registered, so its uninstaller was not started.");
@@ -1609,28 +1630,27 @@ fn run_uninstall_keep(
         json_out["still_installed"] = json!(false);
     } else {
         // With --json our output is the result; the uninstaller gets none.
-        let ran = if g.json {
-            let null = std::process::Stdio::null;
-            let status = uninstall::run_for(plan, null(), null(), complete::VENDOR_WAIT)?;
-            uninstall::Ran::of(status, plan.is_msi, || {
-                format!(
-                    "was still running after {} s",
-                    complete::VENDOR_WAIT.as_secs()
-                )
-            })
+        let (io, max): (fn() -> std::process::Stdio, _) = if g.json {
+            (std::process::Stdio::null, Some(complete::VENDOR_WAIT))
         } else {
-            uninstall::Ran {
-                said: uninstall::describe_exit(uninstall::run(plan)?, plan.is_msi),
-                ended: true,
-            }
+            (std::process::Stdio::inherit, None)
         };
+        let ran = uninstall::start(plan, io(), io(), max, || {
+            format!(
+                "was still running after {} s",
+                complete::VENDOR_WAIT.as_secs()
+            )
+        })?;
         if !g.json {
             println!("Uninstaller {}.", ran.said);
         }
         if uninstall::still_installed(program) && !plan.is_msi && !g.json {
             println!("{}", term::dim("waiting for the uninstaller to finish"));
         }
-        gone = ran.gone(|| uninstall::wait_for_completion(program, plan, Duration::from_secs(120)));
+        // An entry of the protected list gone once it is done, or a wait that ran out, ends it here.
+        gone = ran.gone(|| {
+            uninstall::wait_for_completion(program, plan, Duration::from_secs(120), ran.started())
+        })?;
         json_out["uninstaller"] = json!(ran.said);
         json_out["still_installed"] = json!(!gone);
         if !g.json {
@@ -2974,7 +2994,8 @@ fn print_cleaned(done: &[Cleaned], freed: u64) {
 /// path is on it.
 fn cmd_protect(args: &ProtectArgs, g: &Global) -> Result<()> {
     let file = clean::protect::file_path()?;
-    let list = clean::protect::load_from(&file)?;
+    // A person checks here whether a folder is safe: a list that cannot be used says so, as every removal does.
+    let list = clean::protect::load_for_removal()?;
     let Some(path) = &args.check else {
         if g.json {
             println!(
@@ -3588,6 +3609,49 @@ fn store_app_named<'a>(packages: &'a [Package], target: &str) -> Option<&'a Pack
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protect_and_its_check_refuse_a_list_that_cannot_be_used() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_command_test");
+        let file = dir.join(r"Oxidize\protected.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        crate::clean::protect::use_test_list(&file);
+        let g = Global::from_cli(&Cli::try_parse_from(["oxidize", "protect"]).unwrap());
+        let check = ProtectArgs {
+            check: Some(dir.join("Keep").display().to_string()),
+        };
+        let list = ProtectArgs { check: None };
+        for (lines, why) in [
+            (
+                "C:\\Keep\nWork\\Keep\n",
+                "is not a full path with a drive letter",
+            ),
+            (
+                "%OXIDIZE_NEVER_SET%\\Keep\n",
+                "names a variable that is not set",
+            ),
+            ("C:\\\n", "is a whole drive"),
+        ] {
+            std::fs::write(&file, lines).unwrap();
+            for args in [&check, &list] {
+                let e = cmd_protect(args, &g).unwrap_err().to_string();
+                assert!(e.starts_with("Nothing is removed: line "), "{e}");
+                assert!(e.contains(why), "{e}");
+            }
+        }
+        // A list that cannot be read: a folder where the file should be.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+        for args in [&check, &list] {
+            let e = cmd_protect(args, &g).unwrap_err().to_string();
+            assert!(e.contains("cannot be read"), "{e}");
+        }
+        // A good list as before.
+        std::fs::remove_dir_all(&file).unwrap();
+        std::fs::write(&file, format!("{}\n", dir.join("Keep").display())).unwrap();
+        assert!(cmd_protect(&check, &g).is_ok());
+        assert!(cmd_protect(&list, &g).is_ok());
+    }
     use crate::model::{Hive, LeftoverKind, RegistrySource, RegistryView};
     use crate::packages::fake::{package, FakePackageStore};
     use crate::safety::ItemOutcome;
@@ -4375,6 +4439,7 @@ mod tests {
                 Vec::new()
             },
             would_end: Vec::new(),
+            would_stop: None,
             vendor: complete::VendorStep::Skip {
                 reason: "installed for this user only".to_string(),
             },

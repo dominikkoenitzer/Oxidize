@@ -169,7 +169,8 @@ pub fn relaunch_elevated() -> Result<()> {
     use windows::Win32::Foundation::CloseHandle;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let process = shell_runas(&elevated_params(None, &args))?;
+    let list = crate::clean::protect::users_list_path();
+    let process = shell_runas(&elevated_params(list.as_deref(), None, &args))?;
     unsafe {
         let _ = CloseHandle(process);
     }
@@ -185,7 +186,8 @@ pub fn run_elevated(result_file: Option<&Path>) -> Result<i32> {
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let process = shell_runas(&elevated_params(result_file, &args))?;
+    let list = crate::clean::protect::users_list_path();
+    let process = shell_runas(&elevated_params(list.as_deref(), result_file, &args))?;
     let mut code = 1u32;
     let read = unsafe {
         WaitForSingleObject(process, INFINITE);
@@ -241,16 +243,29 @@ fn shell_runas(params: &str) -> Result<windows::Win32::Foundation::HANDLE> {
     Ok(info.hProcess)
 }
 
-/// The arguments of an elevated run: the result file first, so it comes
-/// before the subcommand and any `--`, then ours unchanged.
+/// The arguments of an elevated run: the user's protected list first, then the result file, so both come before the subcommand and any `--`, then ours unchanged but for a list handed to this run, which the new one replaces.
 #[cfg(windows)]
-fn elevated_params(result_file: Option<&Path>, args: &[String]) -> String {
-    let mut all = Vec::with_capacity(args.len() + 2);
+fn elevated_params(list: Option<&Path>, result_file: Option<&Path>, args: &[String]) -> String {
+    let mut all = Vec::with_capacity(args.len() + 4);
+    if let Some(path) = list {
+        all.push(quote_arg("--protected-list"));
+        all.push(quote_arg(&path.to_string_lossy()));
+    }
     if let Some(path) = result_file {
         all.push(quote_arg("--result-file"));
         all.push(quote_arg(&path.to_string_lossy()));
     }
-    all.extend(args.iter().map(|a| quote_arg(a)));
+    let mut rest = args.iter();
+    let mut ours = true;
+    while let Some(a) = rest.next() {
+        // After `--` every argument is a name of the command's own.
+        ours &= a != "--";
+        if ours && a == "--protected-list" && list.is_some() {
+            rest.next();
+            continue;
+        }
+        all.push(quote_arg(a));
+    }
     all.join(" ")
 }
 
@@ -1367,15 +1382,22 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let params = elevated_params(Some(path), &args);
+        // The user's list goes first, a blank and an umlaut in its path.
+        let list = Path::new(r"C:\Users\Example Üser\AppData\Local\Oxidize\protected.txt");
+        let params = elevated_params(Some(list), Some(path), &args);
         let argv = split_like_windows(&format!("oxidize.exe {params}"));
         assert_eq!(
             argv[1..3],
+            ["--protected-list".to_string(), list.display().to_string()]
+        );
+        assert_eq!(
+            argv[3..5],
             ["--result-file".to_string(), path.display().to_string()]
         );
-        assert_eq!(argv[3..], args[..]);
+        assert_eq!(argv[5..], args[..]);
 
         let cli = Cli::try_parse_from(&argv).unwrap();
+        assert_eq!(cli.protected_list.as_deref(), Some(list));
         assert_eq!(cli.result_file.as_deref(), Some(path));
         assert!(cli.json && cli.yes && cli.elevate);
         let Commands::Uninstall(u) = cli.command else {
@@ -1386,8 +1408,27 @@ mod tests {
             ["Example Player", r#"Odd "quoted" name\"#, "--not-a-flag"]
         );
 
-        // Without a result file the arguments go through unchanged.
-        let argv = split_like_windows(&format!("oxidize.exe {}", elevated_params(None, &args)));
+        // A list handed to this run is replaced, never given twice.
+        let mut again = vec![
+            "--protected-list".to_string(),
+            r"C:\Old\protected.txt".to_string(),
+        ];
+        again.extend(args.iter().cloned());
+        let argv = split_like_windows(&format!(
+            "oxidize.exe {}",
+            elevated_params(Some(list), None, &again)
+        ));
+        assert_eq!(
+            argv[1..3],
+            ["--protected-list".to_string(), list.display().to_string()]
+        );
+        assert_eq!(argv[3..], args[..]);
+
+        // Without a result file or a list the arguments go through unchanged.
+        let argv = split_like_windows(&format!(
+            "oxidize.exe {}",
+            elevated_params(None, None, &args)
+        ));
         assert_eq!(argv[1..], args[..]);
     }
 

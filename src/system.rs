@@ -12,6 +12,8 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use winreg::RegValue;
 
 use crate::model::{environment_key, Hive, FIREWALL_RULES_KEY};
+
+mod links;
 use crate::registry;
 use crate::util;
 
@@ -257,6 +259,26 @@ pub fn in_windows_dir(p: &Path) -> bool {
 /// rights or for any other reason, is not missing.
 pub fn is_missing(p: &Path) -> bool {
     matches!(p.try_exists(), Ok(false))
+        && links::look(p, &disk_entry, &volume_available) == links::Look::Missing
+}
+
+/// "Not found" as Windows says it: no such file, no such folder. A network path that does not answer or a drive that is not ready cannot tell.
+fn not_found(e: &io::Error) -> bool {
+    if cfg!(windows) {
+        matches!(e.raw_os_error(), Some(2 | 3))
+    } else {
+        e.kind() == io::ErrorKind::NotFound
+    }
+}
+
+/// What the disk says of `p`, a link at its end not followed. A junction and a mounted folder are links here, as a symbolic link is.
+fn disk_entry(p: &Path) -> links::Entry {
+    match fs::symlink_metadata(p) {
+        Err(e) if not_found(&e) => links::Entry::NotFound,
+        Err(_) => links::Entry::Unreadable,
+        Ok(m) if m.file_type().is_symlink() => links::Entry::Link(fs::read_link(p).ok()),
+        Ok(_) => links::Entry::Plain,
+    }
 }
 
 /// Is the drive or share this path sits on mounted? A path on an unplugged
@@ -929,6 +951,23 @@ pub fn running_exes() -> Vec<PathBuf> {
     out
 }
 
+/// Every running process: its id, the id of the one that started it, and its image when known.
+pub fn process_tree() -> Vec<(u32, Option<u32>, Option<PathBuf>)> {
+    let Some(sys) = process_table() else {
+        return Vec::new();
+    };
+    sys.processes()
+        .iter()
+        .map(|(pid, p)| {
+            (
+                pid.as_u32(),
+                p.parent().map(|parent| parent.as_u32()),
+                p.exe().map(Path::to_path_buf),
+            )
+        })
+        .collect()
+}
+
 /// Every running process with a known image path.
 /// This process and the ones that started it are never listed: ending the
 /// terminal or the run that waits for an elevated one would lose the result.
@@ -1255,9 +1294,151 @@ pub fn end_processes(_procs: &[crate::complete::Running]) -> Vec<crate::complete
     Vec::new()
 }
 
+/// Does this process run as the user signed in to this session, the owner of its shell? None when that cannot be told: no shell, or its owner cannot be read.
+#[cfg(windows)]
+pub fn runs_as_session_user() -> Option<bool> {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mine = token_user_sid(unsafe { GetCurrentProcess() })?;
+    let theirs = session_user_sid()?;
+    Some(mine == theirs)
+}
+
+#[cfg(not(windows))]
+pub fn runs_as_session_user() -> Option<bool> {
+    Some(true)
+}
+
+/// `%LOCALAPPDATA%` of the user signed in to this session, as Windows keeps it for that user's logon. None when it cannot be told.
+#[cfg(windows)]
+pub fn session_user_local_appdata() -> Option<PathBuf> {
+    let sid = session_user_sid()?;
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_USERS)
+        .open_subkey(format!(r"{sid}\Volatile Environment"))
+        .ok()?;
+    let dir: String = key.get_value("LOCALAPPDATA").ok()?;
+    let dir = PathBuf::from(dir);
+    dir.is_absolute().then_some(dir)
+}
+
+#[cfg(not(windows))]
+pub fn session_user_local_appdata() -> Option<PathBuf> {
+    None
+}
+
+/// The user of the process that owns this session's shell window.
+#[cfg(windows)]
+fn session_user_sid() -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+    unsafe {
+        let shell = GetShellWindow();
+        if shell.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(shell, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let sid = token_user_sid(process);
+        let _ = CloseHandle(process);
+        sid
+    }
+}
+
+/// The user of a process's token, written `S-1-5-21-...`.
+#[cfg(windows)]
+fn token_user_sid(process: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
+        GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        // Eight-byte words, so the TOKEN_USER at its start is aligned.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        let read = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            len,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        read.ok()?;
+        let sid = (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let authority = GetSidIdentifierAuthority(sid);
+        let count = GetSidSubAuthorityCount(sid);
+        if authority.is_null() || count.is_null() {
+            return None;
+        }
+        let value = (*authority)
+            .Value
+            .iter()
+            .fold(0u64, |a, b| (a << 8) | u64::from(*b));
+        let mut text = format!("S-1-{value}");
+        for i in 0..u32::from(*count) {
+            text.push_str(&format!("-{}", *GetSidSubAuthority(sid, i)));
+        }
+        Some(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_through_a_junction_into_a_drive_that_is_not_there_is_not_missing() {
+        let root = crate::backup::TestDir::new("oxidize_missing_link_test");
+        fs::create_dir_all(&*root).unwrap();
+        let junction = |link: &Path, to: &Path| {
+            let made = Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(to)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        };
+        // A drive letter that is not in use.
+        let free = ('D'..='Z')
+            .rev()
+            .map(|l| PathBuf::from(format!("{l}:\\")))
+            .find(|d| !d.exists())
+            .expect("a free drive letter");
+        let unplugged = root.join("Unplugged");
+        junction(&unplugged, &free.join("Lumen"));
+        assert!(!is_missing(&unplugged.join("lumen.exe")));
+        // A folder deleted on a drive that is there stays missing.
+        let gone = root.join("Gone");
+        fs::create_dir_all(&gone).unwrap();
+        let deleted = root.join("Deleted");
+        junction(&deleted, &gone);
+        fs::remove_dir(&gone).unwrap();
+        assert!(is_missing(&deleted.join("lumen.exe")));
+        // A link to a link is followed to its end.
+        let chain = root.join("Chain");
+        junction(&chain, &unplugged);
+        assert!(!is_missing(&chain.join("lumen.exe")));
+        let chain_gone = root.join("ChainGone");
+        junction(&chain_gone, &deleted);
+        assert!(is_missing(&chain_gone.join("lumen.exe")));
+        // Two links that lead to each other: cannot tell.
+        let (a, b) = (root.join("LoopA"), root.join("LoopB"));
+        junction(&a, &b);
+        junction(&b, &a);
+        assert!(!is_missing(&a.join("lumen.exe")));
+        // A plain missing path.
+        assert!(is_missing(&root.join(r"Plain\lumen.exe")));
+    }
 
     #[test]
     fn a_rule_names_the_networks_it_is_limited_to() {

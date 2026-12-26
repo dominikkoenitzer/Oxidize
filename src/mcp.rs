@@ -35,7 +35,7 @@ use crate::hunter::HunterMatch;
 use crate::model::{Confidence, Group, Leftover, Package, Program, ScanReport, ScanTarget};
 use crate::orphans::OrphanReport;
 use crate::safety::{self, DeletionOutcome, ItemStatus};
-use crate::uninstall::{Ran, UninstallPlan};
+use crate::uninstall::{Done, Ran, Started, UninstallPlan};
 
 pub use machine::{Remover, ThisPc};
 
@@ -66,8 +66,8 @@ pub trait Inspect: Send + Sync {
 pub trait Remove: Send + Sync {
     /// Run a program's uninstaller and wait for it; says how it went.
     fn uninstall(&self, plan: &UninstallPlan) -> Result<Ran>;
-    /// Wait for the program to leave the Uninstall list; true once it has.
-    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan) -> bool;
+    /// Wait until the uninstaller is done: its entry gone and nothing that looks like it running. `Ran::gone` takes the answer and looks again.
+    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan, started: &Started) -> Done;
     /// Remove a Store app; true once Windows no longer lists it. `before`
     /// runs once the app is cleared to go, right before Windows removes it;
     /// an error from it stops the removal.
@@ -694,10 +694,19 @@ fn apply_step(
                 out["uninstaller"] = json!(format!("not started, {reason}"));
                 Ok(true)
             } else {
-                r.uninstall(uninstaller).map(|ran| {
-                    out["uninstaller"] = json!(ran.said);
-                    ran.gone(|| r.wait_until_gone(program, uninstaller))
-                })
+                match r.uninstall(uninstaller) {
+                    Ok(ran) => {
+                        out["uninstaller"] = json!(ran.said);
+                        // A listed entry it took, or a wait that ran out, ends the step here.
+                        let gone =
+                            ran.gone(|| r.wait_until_gone(program, uninstaller, ran.started()));
+                        if gone.is_err() {
+                            out["still_installed"] = json!(registered(m, program));
+                        }
+                        gone
+                    }
+                    Err(e) => Err(e),
+                }
             }
         }
         PlanStep::Store { app, .. } => {
@@ -1246,19 +1255,22 @@ mod tests {
         fn uninstall(&self, plan: &UninstallPlan) -> Result<Ran> {
             self.log(format!("uninstall {}", plan.display()));
             if self.never_ends {
-                return Ok(Ran {
-                    said: "is still running after 30 minutes".to_string(),
-                    ended: false,
-                });
+                return Ok(Ran::noted(
+                    "is still running after 30 minutes",
+                    false,
+                    Vec::new(),
+                ));
             }
-            Ok(Ran {
-                said: "exited with code 0".to_string(),
-                ended: true,
-            })
+            Ok(Ran::noted("exited with code 0", true, Vec::new()))
         }
-        fn wait_until_gone(&self, program: &Program, _plan: &UninstallPlan) -> bool {
+        fn wait_until_gone(
+            &self,
+            program: &Program,
+            _plan: &UninstallPlan,
+            _started: &Started,
+        ) -> Done {
             self.log(format!("wait {}", program.display_name));
-            true
+            Done::Gone
         }
         fn remove_app(
             &self,

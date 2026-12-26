@@ -674,7 +674,8 @@ pub(super) fn scan_stale_uninstall_entries(target: &ScanTarget, snap: &Snapshot)
                 .is_none_or(|(key, source)| !(p.registry_key == *key && p.source == *source))
         })
         .filter_map(|p| {
-            let (conf, reason) = stale_uninstall_entry(p, loc, Path::exists)?;
+            // A file behind a link into a drive that is not there is no missing file.
+            let (conf, reason) = stale_uninstall_entry(p, loc, |f| !system::is_missing(f))?;
             let subpath = format!(r"{}\{}", p.source.view.uninstall_base(), p.registry_key);
             Some(Leftover::reg_key(p.source.hive, subpath, conf, reason))
         })

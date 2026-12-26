@@ -21,6 +21,12 @@ fn main() {
             finish(Err(e), cli.json);
         }
     }
+    if let Some(path) = &cli.protected_list {
+        // Started by --elevate: the user's list holds beside this account's.
+        if let Err(e) = oxidize::clean::protect::hand_over(path.clone()) {
+            finish(Err(e), cli.json);
+        }
+    }
     term::init(cli.no_color || cli.json);
     let json = cli.json;
 

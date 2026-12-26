@@ -28,6 +28,8 @@ pub struct Cleanup {
     /// analysed, cleaned or written over it: the empty list in its place
     /// protects nothing.
     pub unreadable: Option<String>,
+    /// The sentence naming a line of the list that names no folder. The panel still opens; clearing and cleaning refuse until it is mended.
+    pub broken: Option<String>,
     /// The folder being typed into the protected list.
     pub new_protected: String,
     /// A problem reading or saving the protected list.
@@ -116,6 +118,7 @@ impl Cleanup {
             Ok(p) => (p, None),
             Err(e) => (protect::Protected::default(), Some(e)),
         };
+        let broken = list_file.as_deref().ok().and_then(broken_line);
         Cleanup {
             analysis: None,
             ticked: Vec::new(),
@@ -125,6 +128,7 @@ impl Cleanup {
             protect_error: unreadable.clone(),
             list_file,
             unreadable,
+            broken,
             new_protected: String::new(),
             refused: None,
             slate: Slate::default(),
@@ -276,9 +280,9 @@ impl Cleanup {
         }
     }
 
-    fn add_protected(&mut self) {
+    pub(crate) fn add_protected(&mut self) {
         let entry = self.new_protected.trim().to_string();
-        if entry.is_empty() || !self.can_change_list() {
+        if entry.is_empty() || !self.can_change_list() || !self.read_again() {
             return;
         }
         // A refused folder stays in the field, so it can be put right.
@@ -297,8 +301,27 @@ impl Cleanup {
     }
 
     fn remove_protected(&mut self, entry: &str) {
-        if self.can_change_list() && self.protected.remove(entry) {
+        if self.can_change_list() && self.read_again() && self.protected.remove(entry) {
             self.save_protected();
+        }
+    }
+
+    /// Read the file again right before a change is saved over it, so a line written there since the window read it is kept. False when it cannot be read.
+    fn read_again(&mut self) -> bool {
+        let Ok(file) = &self.list_file else {
+            return false;
+        };
+        match protect::load_from(file) {
+            Ok(list) => {
+                self.protected = list;
+                true
+            }
+            Err(e) => {
+                let why = util::plain_error(e.as_ref());
+                self.protect_error = Some(why.clone());
+                self.unreadable = Some(why);
+                false
+            }
         }
     }
 
@@ -311,6 +334,7 @@ impl Cleanup {
         };
         // A refusal such as "Already protected." may no longer hold.
         self.refused = None;
+        self.broken = self.list_file.as_deref().ok().and_then(broken_line);
         // An analysis made before the list changed may hold what is now
         // protected; the cleaning checks the list again, but the numbers on
         // screen would be wrong.
@@ -332,9 +356,19 @@ impl Cleanup {
         self.protect_error
             .as_deref()
             .into_iter()
+            .chain(
+                self.broken
+                    .as_deref()
+                    .filter(|b| self.protect_error.as_deref() != Some(*b)),
+            )
             .chain(refused)
             .collect()
     }
+}
+
+/// The sentence of the first line of the list in `file` that names no folder; a file that cannot be read is told apart, as `unreadable`.
+fn broken_line(file: &std::path::Path) -> Option<String> {
+    protect::line_problem(file)
 }
 
 /// The question before a cleaning.
@@ -1161,6 +1195,7 @@ pub(crate) mod tests {
             protected: protect::Protected::default(),
             list_file: Ok(std::env::temp_dir().join("oxidize-gui-test-protected.txt")),
             unreadable: None,
+            broken: None,
             new_protected: String::new(),
             protect_error: None,
             refused: None,
@@ -1172,6 +1207,29 @@ pub(crate) mod tests {
             cleaning: false,
             analysis_jobs: 0,
         }
+    }
+
+    #[test]
+    fn a_save_from_the_panel_keeps_what_was_written_to_the_file_since() {
+        let dir = std::env::temp_dir().join(format!("oxidize-gui-reread-{}", std::process::id()));
+        let file = dir.join(r"Oxidize\protected.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "C:\\Example Keep\n").unwrap();
+        let mut state = Cleanup::from_file(Ok(file.clone()));
+        // Written in another editor after the window read the list.
+        std::fs::write(&file, "C:\\Example Keep\nC:\\Example Thesis\nWork\\Odd\n").unwrap();
+        state.new_protected = r"C:\Example Also".to_string();
+        state.add_protected();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        for line in [
+            r"C:\Example Keep",
+            r"C:\Example Thesis",
+            r"Work\Odd",
+            r"C:\Example Also",
+        ] {
+            assert!(saved.lines().any(|l| l == line), "{saved}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
