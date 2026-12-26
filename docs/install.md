@@ -54,8 +54,8 @@ records every step, and `oxidize restore` replays it in reverse.
 `oxidize backups` lists the backups, newest first. With `--json` each entry's
 `id` is its folder name, and `oxidize restore <id>` takes it as an exact
 match; a part of the name or of the program's name works too when only one
-backup matches it. `restore` asks first, Enter means yes; `-y` skips the
-question. `oxidize backups --delete <name>` deletes one backup and
+backup matches it. `restore` asks first, Enter means yes, or no for a
+backup restored before; `-y` skips the question. `oxidize backups --delete <name>` deletes one backup and
 `oxidize backups --clear` deletes them all.
 
 To remove Oxidize, delete `oxidize-gui.exe` and `oxidize.exe`, then the folder

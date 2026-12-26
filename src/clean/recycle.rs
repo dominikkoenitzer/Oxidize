@@ -124,7 +124,7 @@ pub fn select(
     let mut out = Vec::new();
     for item in items {
         let age = now.duration_since(item.deleted).unwrap_or_default();
-        if protected.covers(&item.info) || protected.covers(Path::new(&item.original)) {
+        if protected.covers(&item.info) || protected.touches(Path::new(&item.original)) {
             super::files::add(kept, KeptReason::Protected, 1, item.bytes);
         } else if age < min_age {
             super::files::add(
@@ -147,8 +147,16 @@ pub fn select(
 pub fn delete(items: &[BinItem], protected: &Protected, kept: &mut Vec<Kept>) -> (u64, usize) {
     let mut freed = 0;
     let mut gone = 0;
+    // The list read again now; one that cannot be used keeps every item.
+    let now_listed = super::protect::load_for_clean().ok();
     for item in items {
-        if protected.covers(&item.info) || protected.covers(Path::new(&item.original)) {
+        let listed_now = now_listed
+            .as_ref()
+            .is_none_or(|l| l.covers(&item.info) || l.touches(Path::new(&item.original)));
+        if listed_now
+            || protected.covers(&item.info)
+            || protected.touches(Path::new(&item.original))
+        {
             super::files::add(kept, KeptReason::Protected, 1, item.bytes);
             continue;
         }
@@ -316,6 +324,40 @@ pub(crate) mod tests {
         for bad in [&v2[..20], &[9u8; 40][..], &[][..]] {
             assert!(parse_info(bad).is_none());
         }
+    }
+
+    #[test]
+    fn a_deleted_folder_that_holds_a_protected_path_stays() {
+        let bin = fixture("bin_holds_protected");
+        fs::create_dir_all(bin.join("$RFFFFFF").join("Keep")).unwrap();
+        fs::write(
+            bin.join("$RFFFFFF").join("Keep").join("thesis.docx"),
+            vec![1u8; 70],
+        )
+        .unwrap();
+        let deleted = SystemTime::now() - Duration::from_secs(40 * 86_400);
+        fs::write(bin.join("$IFFFFFF"), info_v2(70, deleted, r"C:\Work")).unwrap();
+        let protected = Protected::new([r"C:\Work\Keep".to_string()]);
+        let mut kept = Vec::new();
+        let month = Duration::from_secs(30 * 86_400);
+        let all = items(&bin);
+        let chosen = select(all, month, &protected, SystemTime::now(), &mut kept);
+        assert!(chosen.is_empty());
+        assert_eq!(
+            kept,
+            [Kept {
+                reason: KeptReason::Protected,
+                count: 1,
+                bytes: 70
+            }]
+        );
+        let mut kept = Vec::new();
+        assert_eq!(delete(&items(&bin), &protected, &mut kept), (0, 0));
+        assert!(bin
+            .join("$RFFFFFF")
+            .join("Keep")
+            .join("thesis.docx")
+            .exists());
     }
 
     #[test]

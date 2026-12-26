@@ -25,7 +25,7 @@
     "windows": "Windows"
   },
   "hero": {
-    "lede": "Uninstall programs from your PC and clear out what they leave behind. One button removes a program completely, and with backups on, Undo brings it all back.",
+    "lede": "Uninstall programs from your PC and clear out what they leave behind. One button removes a program completely, and with backups on, Undo brings back what Oxidize removed.",
     "notes": [
       "Windows 10 and 11, 64-bit. One file, nothing to install. The command line is <a href=\"/download/cli\">oxidize.exe</a>.",
       "If Windows says it protected your PC, click More info, then Run anyway."
@@ -107,7 +107,7 @@
       "label": "Undo",
       "title": "A removal can be undone",
       "body": [
-        "Turn on Back up before deleting, and registry keys are exported and files are moved into a backup folder before anything is deleted. Undo puts every item back, and the log names each one. Without a backup a removal is permanent, and the window says so before you confirm."
+        "Turn on Back up before deleting, and registry keys are exported and files are moved into a backup folder before anything is deleted. Undo puts back every item Oxidize removed, unless something newer is in its place, and the log names each one. What the program's own uninstaller removed is not in the backup. Without a backup a removal is permanent, and the window says so before you confirm."
       ],
       "main": {
         "name": "f4",
@@ -198,10 +198,11 @@
     }
   },
   "new": {
-    "version": "0.2.23",
+    "version": "0.2.24",
     "items": [
-      "A process with no window that runs from the program's own install folder no longer stops <code>oxidize uninstall</code>; once the removal is confirmed, it is ended by its id.",
-      "A scan of a beta or other second build now keeps the main build's items when the second build is a Store app, and for a folder that sits directly in a scanned root."
+      "Oxidize is stricter about what it removes by itself. What is found by its name alone waits for you, and a folder that shares only a part of the name is rated low.",
+      "Folders on your protected list are now kept by every removal, not only by a cleaning.",
+      "Office documents, photos, films and sound in a program's data folder stay unless you say yes to them."
     ]
   },
   "requirements": [

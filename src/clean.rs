@@ -16,6 +16,7 @@ pub mod dead;
 pub mod dumps;
 pub mod files;
 pub mod jumplist;
+pub mod old_windows;
 pub mod protect;
 pub mod recycle;
 pub mod temp_root;
@@ -24,14 +25,18 @@ pub mod windows;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::ser::SerializeStruct;
 use serde::Serialize;
 
+use crate::documents;
 use crate::model::{Confidence, Leftover, LeftoverKind, Program};
 use crate::orphans::OrphanFolder;
+use crate::reach::Reach;
 use crate::safety::{self, ItemStatus, SafetyContext};
+use crate::scanner::again::Seen;
 use crate::{scanner, util};
 
 use files::{Candidate, Rule};
@@ -117,7 +122,9 @@ impl Category {
     pub fn about(self) -> &'static str {
         match self {
             Category::Temp => "files in your temp folder and Windows' own not changed for 7 days",
-            Category::CrashDumps => "memory dumps of programs that crashed, and queued error reports",
+            Category::CrashDumps => {
+                "memory dumps of programs that crashed and queued error reports, not changed for 7 days"
+            }
             Category::RecycleBin => "items you deleted, on every drive",
             Category::BrowserCache => {
                 "cached pages, scripts and shaders; never cookies, history, sessions or logins"
@@ -129,7 +136,7 @@ impl Category {
                 "update files kept to share with other PCs, removed by Windows' own cmdlet"
             }
             Category::WindowsOld => {
-                "the Windows from before the last upgrade; once it is gone there is no going back to it"
+                "the Windows from before the last upgrade; once it is gone there is no going back to it, and it can hold the only copy of a person's documents"
             }
             Category::Orphans => "folders no installed program claims",
             Category::BuildOutput => {
@@ -169,6 +176,10 @@ pub enum KeptReason {
     Uncommitted,
     /// In a git checkout git could not be asked about.
     CheckoutUnknown,
+    /// Claimed by a program that was installed after the folder was shown.
+    Changed,
+    /// Documents of a person's in the folder of a removed program.
+    Documents,
     Failed(String),
     /// Not deleted, as the backup folder could not be made.
     NoBackup(safety::BackupRefused),
@@ -191,6 +202,8 @@ impl KeptReason {
             KeptReason::LeftOut => "left_out",
             KeptReason::Uncommitted => "uncommitted",
             KeptReason::CheckoutUnknown => "checkout_unknown",
+            KeptReason::Changed => "changed",
+            KeptReason::Documents => "documents",
             // Scripts read a backup refusal as the failure it always was.
             KeptReason::Failed(_) | KeptReason::NoBackup(_) => "failed",
         }
@@ -211,6 +224,8 @@ impl KeptReason {
             KeptReason::LeftOut => "left out as asked".to_string(),
             KeptReason::Uncommitted => "in a git checkout with uncommitted work".to_string(),
             KeptReason::CheckoutUnknown => "in a git checkout git could not check".to_string(),
+            KeptReason::Changed => safety::CHANGED.to_string(),
+            KeptReason::Documents => "documents of your own".to_string(),
             KeptReason::Failed(e) => e.clone(),
             // Each front end says why and what to do in its own words.
             KeptReason::NoBackup(_) => "not deleted without a backup".to_string(),
@@ -288,6 +303,9 @@ pub struct OrphanItem {
     /// Proven dead by the analysis, as `dead` tells it, and so free to be
     /// deleted outright.
     pub proven_dead: bool,
+    /// What was installed when it was found unclaimed, to ask once more right before it goes.
+    #[serde(skip)]
+    pub seen: Option<Arc<Seen>>,
 }
 
 /// What the analysis found in one category.
@@ -327,6 +345,9 @@ pub struct Finding {
     /// whether they run right before anything goes.
     #[serde(skip)]
     browsers: Vec<browsers::Browser>,
+    /// Temp only: the temp folders walked, to ask again which of their folders a program runs from.
+    #[serde(skip)]
+    temp_roots: Vec<PathBuf>,
 }
 
 impl Finding {
@@ -346,6 +367,7 @@ impl Finding {
             build_folders: Vec::new(),
             work: Work::None,
             browsers: Vec::new(),
+            temp_roots: Vec::new(),
         }
     }
 
@@ -367,6 +389,11 @@ impl Finding {
         self.count += walk.files();
         for k in walk.kept {
             self.keep(k.reason, k.count, k.bytes);
+        }
+        for note in walk.unsure {
+            if !self.notes.contains(&note) {
+                self.notes.push(note);
+            }
         }
         match &mut self.work {
             Work::Files(groups) => groups.push((walk.candidates, rule)),
@@ -409,13 +436,19 @@ impl Finding {
                     .push(format!("{} is not among the dumps found", p.display()));
             }
         }
+        // A name that matches nothing may be misspelt, and the dumps it was meant for would go.
+        let mut unmatched = false;
         for name in skip {
             if !self.dumps.iter().any(|d| of(d, name)) {
-                self.notes.push(format!("no dumps of {name} were found"));
+                unmatched = true;
+                self.notes.push(format!(
+                    "none of the dumps that would go is of {name}, so all of them stay"
+                ));
             }
         }
         let leave = |d: &dumps::Dump| {
-            (!only.is_empty() && !only.iter().any(|p| same(p, &d.path)))
+            unmatched
+                || (!only.is_empty() && !only.iter().any(|p| same(p, &d.path)))
                 || skip.iter().any(|name| of(d, name))
         };
         let (left, staying): (Vec<_>, Vec<_>) =
@@ -465,6 +498,8 @@ pub struct Analysis {
     pub recycle_bin_days: u64,
     /// The protected folders as the user wrote them.
     pub protected: Vec<String>,
+    /// The run is not under the account that is signed in, so what belongs to an account is left out.
+    pub machine_only: bool,
 }
 
 impl Analysis {
@@ -525,6 +560,21 @@ impl Analysis {
             folders,
             outright: Vec::new(),
         }
+    }
+
+    /// The orphan folders at Medium that a choice leaves, which `--medium`
+    /// would take. Counted only when the folders of removed programs were
+    /// asked for by name.
+    pub fn orphans_waiting(&self, named: &[Category], choice: &Choice) -> usize {
+        if !named.contains(&Category::Orphans) {
+            return 0;
+        }
+        self.finding(Category::Orphans).map_or(0, |f| {
+            f.folders
+                .iter()
+                .filter(|o| o.confidence == Confidence::Medium && !choice.folders.contains(&o.path))
+                .count()
+        })
     }
 
     /// Have the chosen orphan folders that the analysis proved dead deleted
@@ -664,6 +714,8 @@ pub struct Places {
     pub system_drive: Option<PathBuf>,
     /// Where stale build output is looked for: the user's profile.
     pub build_roots: Vec<PathBuf>,
+    /// The places of the accounts are left out, as the run is not under the one signed in.
+    pub machine_only: bool,
 }
 
 /// A folder or file of dumps, and which of its files count.
@@ -677,6 +729,27 @@ const DUMPS: &[&str] = &["dmp", "mdmp", "hdmp"];
 
 impl Places {
     pub fn this_pc() -> Places {
+        Self::everywhere().within(&Reach::now())
+    }
+
+    /// These places less those of an account, for a run that does not reach them.
+    fn within(self, reach: &Reach) -> Places {
+        if !reach.machine_only() {
+            return self;
+        }
+        Places {
+            user_temp: None,
+            user_dumps: Vec::new(),
+            recycle_bins: Vec::new(),
+            local_appdata: None,
+            roaming_appdata: None,
+            build_roots: Vec::new(),
+            machine_only: true,
+            ..self
+        }
+    }
+
+    fn everywhere() -> Places {
         let env = scanner::env_dir;
         let windir = crate::system::windows_dir();
         let local = env("LOCALAPPDATA");
@@ -718,7 +791,7 @@ impl Places {
         Places {
             user_temp: Some(std::env::temp_dir()),
             windows_temp: Some(windir.join("Temp")),
-            temp_check: TempCheck::this_pc().clone(),
+            temp_check: TempCheck::this_pc(),
             user_dumps,
             machine_dumps,
             recycle_bins: recycle::current_sid()
@@ -729,6 +802,7 @@ impl Places {
             windows_old: windows::windows_old(),
             system_drive: windir.ancestors().last().map(Path::to_path_buf),
             build_roots: env("USERPROFILE").into_iter().collect(),
+            machine_only: false,
         }
     }
 }
@@ -786,11 +860,13 @@ pub fn analyse(places: &Places, opts: &Options) -> Analysis {
             .collect::<Vec<_>>()
     });
     findings.sort_by_key(|f| f.category);
+    say_once(findings.iter_mut().map(|f| &mut f.notes));
     Analysis {
         findings,
         elevated: opts.elevated,
         recycle_bin_days: opts.recycle_bin_days,
         protected: opts.protected.entries().to_vec(),
+        machine_only: places.machine_only,
     }
 }
 
@@ -798,7 +874,7 @@ fn temp(places: &Places, opts: &Options) -> Finding {
     let mut f = Finding::new(Category::Temp);
     f.preselected = true;
     let rule = Rule {
-        min_age: Some(Duration::from_secs(TEMP_DAYS * DAY)),
+        min_age: Some(days_ago(TEMP_DAYS)),
         extensions: None,
         probe_in_use: true,
     };
@@ -822,8 +898,10 @@ fn temp(places: &Places, opts: &Options) -> Finding {
         .as_ref()
         .filter(|root| fit(root, &mut f, " (TMP and TEMP name the temp folder)"));
     if let Some(root) = user_temp {
-        let walk = files::walk(root, &rule, opts.protected, opts.now);
+        let busy = busy_folders(std::slice::from_ref(root), opts.running);
+        let walk = files::walk_except(root, &rule, opts.protected, opts.now, None, &busy);
         f.take_walk(walk, rule);
+        f.temp_roots.push(root.clone());
     }
     if let Some(root) = &places.windows_temp {
         // The user's own temp folder can be Windows' one or sit inside it on
@@ -835,16 +913,39 @@ fn temp(places: &Places, opts: &Options) -> Finding {
         let inside = user.filter(|u| protect::under(u, &windows));
         if !counted && root.is_dir() && fit(root, &mut f, "") {
             admin_walk(&mut f, root, rule, opts, inside.as_deref());
+            f.temp_roots.push(root.clone());
         }
     }
     f
 }
 
+/// The folders right in one of the temp folders `roots` from which one of `running` runs, by their keys.
+fn busy_folders(roots: &[PathBuf], running: &[PathBuf]) -> Vec<String> {
+    let running: Vec<String> = running.iter().map(|exe| protect::key_of(exe)).collect();
+    let mut busy = Vec::new();
+    for root in roots.iter().map(|r| protect::key_of(r)) {
+        for exe in running.iter().filter(|exe| protect::under(exe, &root)) {
+            let below = exe[root.len()..].trim_start_matches('\\');
+            if let Some((folder, _)) = below.split_once('\\') {
+                busy.push(protect::child_key(&root, std::ffi::OsStr::new(folder)));
+            }
+        }
+    }
+    busy.sort();
+    busy.dedup();
+    busy
+}
+
 /// Walk a machine-wide folder, all but `skip`. Without administrator rights
 /// it is only counted, as what would need them.
 fn admin_walk(f: &mut Finding, root: &Path, rule: Rule, opts: &Options, skip: Option<&str>) {
+    // Of the machine's folders only Temp holds folders of programs.
+    let busy = match f.category {
+        Category::Temp => busy_folders(&[root.to_path_buf()], opts.running),
+        _ => Vec::new(),
+    };
     if opts.elevated {
-        let walk = files::walk_except(root, &rule, opts.protected, opts.now, skip);
+        let walk = files::walk_except(root, &rule, opts.protected, opts.now, skip, &busy);
         f.take_walk(walk, rule);
         return;
     }
@@ -852,7 +953,7 @@ fn admin_walk(f: &mut Finding, root: &Path, rule: Rule, opts: &Options, skip: Op
         probe_in_use: false,
         ..rule
     };
-    let walk = files::walk_except(root, &looked, opts.protected, opts.now, skip);
+    let walk = files::walk_except(root, &looked, opts.protected, opts.now, skip, &busy);
     let (count, bytes) = (walk.files(), walk.bytes());
     for k in walk.kept {
         f.keep(k.reason, k.count, k.bytes);
@@ -868,7 +969,7 @@ fn crash_dumps(places: &Places, opts: &Options) -> Finding {
     f.preselected = true;
     for spot in &places.user_dumps {
         let rule = Rule {
-            min_age: None,
+            min_age: Some(days_ago(TEMP_DAYS)),
             extensions: spot.extensions,
             probe_in_use: true,
         };
@@ -879,7 +980,7 @@ fn crash_dumps(places: &Places, opts: &Options) -> Finding {
     }
     for spot in &places.machine_dumps {
         let rule = Rule {
-            min_age: None,
+            min_age: Some(days_ago(TEMP_DAYS)),
             extensions: spot.extensions,
             probe_in_use: true,
         };
@@ -1033,6 +1134,8 @@ fn windows_old(places: &Places, opts: &Options) -> Finding {
         "removing it ends the way back to the Windows you upgraded from; choose it only on purpose"
             .into(),
     );
+    f.notes.push(old_windows::MAY_HOLD.into());
+    f.notes.extend(old_windows::persons(dir).note());
     if opts.elevated {
         f.bytes = bytes;
         f.count = 1;
@@ -1140,6 +1243,12 @@ pub fn score_orphans(
         .iter()
         .map(|(name, publisher)| scanner::name_only_target_with(name, publisher.as_deref(), snap))
         .collect();
+    let then = snap.installed();
+    let seen_for: Vec<Arc<Seen>> = targets
+        .iter()
+        .map(|t| Arc::new(Seen::of_unclaimed(Some(t), then.clone())))
+        .collect();
+    let seen_alone = Arc::new(Seen::of_unclaimed(None, then));
     folders
         .iter()
         .map(|f| {
@@ -1150,14 +1259,16 @@ pub fn score_orphans(
                 .unwrap_or_default();
             let best = targets
                 .iter()
-                .filter_map(|t| {
-                    scanner::folder_score(&name, t)
-                        .map(|(c, why)| (c, format!("{why}, a program that was removed")))
+                .zip(&seen_for)
+                .filter_map(|(t, seen)| {
+                    let (c, why) = scanner::folder_score(&name, t)?;
+                    Some((c, format!("{why}, a program that was removed"), seen))
                 })
-                .min_by_key(|(c, _)| *c);
-            let (confidence, reason) = best.unwrap_or((
+                .min_by_key(|(c, ..)| *c);
+            let (confidence, reason, seen) = best.unwrap_or((
                 Confidence::Low,
                 "no installed program claims it".to_string(),
+                &seen_alone,
             ));
             OrphanItem {
                 needs_admin: safety::needs_elevation(&[folder_leftover(&f.path, f.size_bytes)]),
@@ -1167,9 +1278,24 @@ pub fn score_orphans(
                 confidence,
                 reason,
                 proven_dead: false,
+                seen: Some(seen.clone()),
             }
         })
         .collect()
+}
+
+/// The folder as the removal takes it, with what was installed when it was found.
+fn orphan_leftover(o: &OrphanItem) -> Leftover {
+    let mut item = Leftover::fs(
+        LeftoverKind::Directory,
+        o.path.clone(),
+        o.confidence,
+        o.reason.clone(),
+        Some(o.bytes),
+        o.bytes == 0,
+    );
+    item.seen = o.seen.clone();
+    item
 }
 
 fn folder_leftover(path: &Path, bytes: u64) -> Leftover {
@@ -1348,9 +1474,22 @@ pub fn clean(analysis: &Analysis, choice: &Choice, opts: &CleanOptions) -> Vec<C
                         .filter(|b| browsers::is_running(b, &running))
                         .collect()
                 };
+                // The same for a program started from a folder in Temp.
+                let busy = if f.temp_roots.is_empty() {
+                    Vec::new()
+                } else {
+                    busy_folders(&f.temp_roots, &opts.tools.running_exes())
+                };
                 for (candidates, rule) in groups {
                     let mut left = Vec::new();
                     for cand in candidates {
+                        let in_use = |b: &String| cand.key == *b || protect::under(&cand.key, b);
+                        if busy.iter().any(in_use) {
+                            if !cand.dir {
+                                c.keep(KeptReason::InUse, 1, cand.bytes);
+                            }
+                            continue;
+                        }
                         match started
                             .iter()
                             .find(|b| crate::system::path_under(&cand.path, &b.data))
@@ -1369,6 +1508,11 @@ pub fn clean(analysis: &Analysis, choice: &Choice, opts: &CleanOptions) -> Vec<C
                     for k in done.kept {
                         c.keep(k.reason, k.count, k.bytes);
                     }
+                    for note in done.unsure {
+                        if !c.notes.contains(&note) {
+                            c.notes.push(note);
+                        }
+                    }
                 }
             }
             Work::Bin(items) => {
@@ -1385,9 +1529,25 @@ pub fn clean(analysis: &Analysis, choice: &Choice, opts: &CleanOptions) -> Vec<C
         for k in &f.kept {
             c.keep(k.reason.clone(), k.count, k.bytes);
         }
+        let met: Vec<String> = f
+            .notes
+            .iter()
+            .filter(|n| protect::Checker::is_note(n) && !c.notes.contains(n))
+            .cloned()
+            .collect();
+        c.notes.extend(met);
         out.push(c);
     }
+    say_once(out.iter_mut().map(|c| &mut c.notes));
     out
+}
+
+/// Each note on an entry of the list that cannot be checked once per run, where it is met first.
+fn say_once<'a>(notes: impl Iterator<Item = &'a mut Vec<String>>) {
+    let mut said = std::collections::HashSet::new();
+    for n in notes {
+        n.retain(|note| !protect::Checker::is_note(note) || said.insert(note.clone()));
+    }
 }
 
 fn run_tool(f: &Finding, dir: Option<&Path>, c: &mut Cleaned, opts: &CleanOptions) {
@@ -1474,14 +1634,7 @@ fn clean_folders(f: &Finding, choice: &Choice, c: &mut Cleaned, opts: &CleanOpti
             c.keep(KeptReason::Protected, 1, o.bytes);
             continue;
         }
-        let item = Leftover::fs(
-            LeftoverKind::Directory,
-            o.path.clone(),
-            o.confidence,
-            o.reason.clone(),
-            Some(o.bytes),
-            o.bytes == 0,
-        );
+        let item = orphan_leftover(o);
         if choice.outright.contains(&o.path) {
             if o.confidence == Confidence::High && dead::proven_dead(&o.path, opts.now, &running) {
                 gone += remove_dirs(&[(item, o.bytes)], false, false, c);
@@ -1571,6 +1724,12 @@ fn remove_dirs(
                         removed += 1;
                     }
                     ItemStatus::Failed(e) => c.keep(KeptReason::Failed(e.clone()), 1, *bytes),
+                    ItemStatus::Changed => c.keep(KeptReason::Changed, 1, *bytes),
+                    ItemStatus::DocumentsKept(stay) => {
+                        let stays = documents::bytes(stay);
+                        c.freed += bytes.saturating_sub(stays);
+                        c.keep(KeptReason::Documents, stay.len(), stays);
+                    }
                     ItemStatus::AlreadyGone | ItemStatus::WouldRemove => {}
                 }
             }

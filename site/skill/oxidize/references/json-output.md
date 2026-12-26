@@ -18,11 +18,11 @@ A run that fails before it has a result prints one object instead:
 | `not_found` | 1 | no installed program, Store app or backup answers to the name |
 | `ambiguous` | 1 | several programs, apps or backups answer to the name; `message` lists them with their ids |
 | `usage` | 2 | the command does not take a flag it was given, such as `--dry-run` with `mcp` |
-| `still_installed` | 3 | the program is still installed after its uninstall |
+| `still_installed` | 3 | the uninstaller ended, but the program is still registered after the wait for its entry to go |
 | `incomplete` | 4 | an item failed or something is left |
 | `cancelled` | 5 | a question was answered no, `--json` ran without `-y`, or the Windows prompt of `--elevate` was declined |
 
-A run that already printed its result prints no error object. It only exits with the code from this table: an uninstall that leaves the program installed (3), a removal, restore or `backups --clear` with a failed item (4), a question answered no (5).
+A run that already printed its result prints no error object. It only exits with the code from this table: an uninstall whose uninstaller ended while the program stays registered (3), a wait for the uninstaller that ran out (1, with `error`), a removal, restore or `backups --clear` with a failed item (4), a question answered no (5).
 
 ## Shared values
 
@@ -86,6 +86,7 @@ Enum values, exactly as printed:
 | `subpath` | string or null |
 | `value_name` | string or null, set when the item is one registry value |
 | `name` | string or null: service name, task path or PATH entry text |
+| `protected` | string, left out unless the user's protected list keeps this file or folder: why, in one sentence. Such an item is never removed |
 
 ### ScanReport
 
@@ -101,18 +102,25 @@ Enum values, exactly as printed:
   "removed": 0,
   "already_gone": 0,
   "failed": 0,
+  "changed": 0,
+  "documents": { "count": 0, "bytes": 0, "paths": [] },
   "backup": "2026-01-01 120000 Example Player",
   "permanent": false,
+  "emptied_folders": [],
+  "emptied_keys": [],
   "items": [
     { "path": "...", "status": "removed", "error": null }
   ]
 }
 ```
 
-- `status` is `"removed"`, `"removed_after_restart"` for a service Windows only marked for deletion, `"gone"`, `"failed"`, or `"would_remove"` in a dry run; `error` is set when it failed. `removed` counts both kinds of removal.
+- `status` is `"removed"`, `"removed_after_restart"` for a service Windows only marked for deletion, `"gone"`, `"failed"`, `"changed"` for an item that stayed because it is not what the list showed any more, `"documents_kept"` for a folder or file that stays for the user's own documents in it, also in a dry run, or `"would_remove"` in a dry run; `error` is set when it failed. `removed` counts both kinds of removal.
+- `changed` counts the items that stayed as changed; they are in none of the other counts.
+- `documents` is what stays of the user's own documents, with every path. The rest of their folder goes. An item with `"documents_kept"` is in none of the other counts.
 - `backup` is the backup name for `oxidize restore`, or null without `--backup`.
 - `permanent` is true when no backup was kept, so nothing can be restored.
-- In a dry run, `items` lists every item that would go, `attempted` and `already_gone` both hold their number, `removed` and `failed` are 0 and `backup` is null.
+- `emptied_folders` and `emptied_keys` name a vendor folder or registry key that held nothing but the removed items and was removed with them; they are not in `items` or `removed`. A dry run names the same ones the real run would remove.
+- In a dry run, `items` lists every item that would go, `attempted` holds their number, `removed`, `already_gone` and `failed` are 0 and `backup` is null.
 - Declined, which is every run with `--json` and without `-y`: all counts 0, `backup` null, `items` empty, exit code 5.
 - `null` when nothing reached the confidence level.
 
@@ -122,7 +130,7 @@ Enum values, exactly as printed:
 
 ## list
 
-An array. Each entry is a Program with `"kind": "program"` in front, or a Package with `"kind": "store"` and `"protected"`: the reason the app is never removed, or null when it may go. Reasons: `"part of Windows"`, `"a framework other apps run on"`, `"a resource package of another app"`, `"a bundle, not an app"`, `"belongs to a program; uninstall the program instead"`, `"a Windows component Oxidize keeps"`, `"<name> depends on it"`.
+An array. Each entry is a Program with `"kind": "program"` in front and `"qualified_id"` added, the id that picks this one entry where another has the same `registry_key`: `HKCU\ID`, `HKLM\ID` or `HKLM\WOW6432Node\ID`, which `uninstall` and `scan` take; or a Package with `"kind": "store"` and `"protected"`: the reason the app is never removed, or null when it may go. Reasons: `"part of Windows"`, `"a framework other apps run on"`, `"a resource package of another app"`, `"a bundle, not an app"`, `"belongs to a program; uninstall the program instead"`, `"a Windows component Oxidize keeps"`, `"<name> depends on it"`.
 
 ## uninstall, one program
 
@@ -133,37 +141,42 @@ An object:
 | `kind` | `"program"` |
 | `program` | Program |
 | `command` | string, the uninstall command line |
-| `uninstaller_step` | whether the uninstaller runs: `{ "action": "run", "silent": bool, "reason" }` or `{ "action": "skip", "reason" }`. Reasons to run: `"Windows Installer product"`, `"installed for all users"`, `"no folder of its own is known"`, `"owns something machine-wide"`, `"asked for"` (with `--use-uninstaller`). Reasons to skip: `"installed for this user only; Oxidize removes all of it"`, `"no longer registered"`. |
+| `uninstaller_step` | whether the uninstaller runs: `{ "action": "run", "silent": bool, "reason" }` or `{ "action": "skip", "reason" }`. Reasons to run: `"Windows Installer product"`, `"installed for all users"`, `"no folder of its own is known"`, `"its folder is asked about and may stay"`, `"owns something machine-wide"`, `"asked for"` (with `--use-uninstaller`). Reasons to skip: `"installed for this user only; Oxidize removes all of it"`, `"no longer registered"`. |
 | `level` | the lowest confidence removed, see above |
 | `report` | ScanReport, what the removal works from. In a dry run, everything a scan finds as if the program were gone. |
 | `seconds` | number, how long the run took |
 | `would_close` | dry run only: `[{ "pid", "exe" }]`, the processes that would be closed |
 | `would_end` | dry run only: `[{ "pid", "exe" }]`, those of `would_close` with no window that run from the program's own install folder, which the confirmed run ends by id |
+| `would_stop` | dry run only: string or null, why the protected list would stop the run before the uninstaller starts: a folder it may delete is, holds or lies in a listed entry, a link in it leads into one or cannot be checked, or the list cannot be used. The run would still close and end what `would_close` and `would_end` name, then stop, and nothing in `would_remove` would go. The run looks again all the same |
 | `would_remove` | dry run only: `[Leftover]`, every item that would go |
+| `would_empty_folders` | dry run only: `[string]`, the folders that would go too because the removal leaves them empty |
+| `would_empty_keys` | dry run only: `[string]`, the vendor keys that would go too because the removal leaves them empty |
 | `closed` | missing in a dry run: `[{ "pid", "exe", "how" }]`. `how` is `"closed"` (it closed by itself), `"ended"` (no window, from the program's own install folder, ended by id once confirmed), `"running"` (still running after three seconds, or never asked for want of a window) or `"failed"` (it could not be asked or ended), the last with an `error`. One with no window to be asked through has `"windowless": true`. Any process not `"closed"` or `"ended"` stops the run before the uninstaller, and `error` names it. |
 | `uninstaller` | missing in a dry run. `"skipped, <reason>"`, or how it ended: `"finished"`, `"finished, a reboot is required"`, `"finished, a reboot has been started"`, `"reported the product as not installed (1605)"`, `"was cancelled (1602)"`, `"found another installation in progress (1618)"`, `"exited with code N"`, `"ended without an exit code"` or `"was still running after N s"`. `null` when it could not start; `error` says why. |
 | `still_installed` | bool, missing in a dry run |
 | `remaining` | `[Leftover]`, missing in a dry run: the items at the chosen level that the second scan still found |
 | `below_level` | number, missing in a dry run: the items found below the chosen level |
 | `kept` | `[Leftover]`, missing in a dry run: those items, with their reasons |
+| `unseen` | `[Leftover]`, missing in a dry run: what was on no list before the removal began, so it stayed; also among `remaining` |
+| `machine_only` | bool: true when the run was under another account than the one signed in, so it covered only what belongs to the whole PC |
 | `nothing_left` | bool, missing in a dry run: the program is gone, every item went and nothing at the chosen level is left |
 | `removal` | Removal. In a real run, missing when nothing reached the level or the run stopped before the removal. |
 | `error` | string, sometimes missing: why the run stopped early |
 | `error_chain` | string, sometimes missing: the whole error with every cause, when it says more than `error`; `error` is then the plain sentence |
 | `cancelled` | `true`, sometimes missing: the leftover question was answered no |
 
-The exit code is 0 when `nothing_left` is true, 3 when `still_installed` is true, 4 when an item failed or `remaining` is not empty, 1 with an `error`, and 5 when cancelled.
+The exit code is 0 when `nothing_left` is true, 1 with an `error`, 3 when `still_installed` is true otherwise, 4 when an item failed or `remaining` is not empty, and 5 when cancelled. A wait for the uninstaller that ran out always ends the run with the `error` "The uninstaller may still be running: ...", exit code 1, no longer 3, and nothing more is removed; `uninstaller` then reads `"was still running after N s"`, or `"finished"` when its first process ended while a copy it started was still running.
 
 Cancelled, which is every run with `--json` and without `-y` or `--dry-run`: `{ "kind", "program", "command", "cancelled": true }`, exit code 5.
 
-With `--keep`: `{ "kind", "program", "command", "uninstaller", "still_installed", "report" }`, without `uninstaller` and `still_installed` in a dry run. `report` holds the leftovers, or the footprint while the program is still registered, which exits with 3.
+With `--keep`: `{ "kind", "program", "command", "uninstaller", "still_installed", "report" }`, in a dry run with `would_stop` in place of `uninstaller` and `still_installed`. `report` holds the leftovers, or the footprint while the program is still registered, which exits with 3.
 
 ## uninstall, one Store app
 
 `{ "kind": "store", "program": Package, "command", "closed", "uninstaller", "still_installed", "may_come_back", "report", "removal" }`
 
 - `command` is `remove package <full_name> for this user`.
-- `closed` lists what ran from the app's install folder and was closed first, as for a program. A dry run has `would_close` instead, and `would_stay` for the processes in it without a window, which cannot be asked and would stop the removal unless the user closes them first.
+- `closed` lists what ran from the app's install folder and was closed first, as for a program. A dry run has `would_close` instead, and `would_stay` for the processes in it without a window, which cannot be asked and would stop the removal unless the user closes them first. A dry run also has `would_stop`: why the protected list would stop the removal, which Windows deletes the app's data folder with, or null.
 - `uninstaller` is `"removed by Windows"` or `"not started, no longer registered"`. It and `still_installed` are missing in a dry run.
 - `may_come_back` is present once the app was removed: Windows may bring it back, as it installs the app for every new account.
 - `removal` is missing when the report is empty, with `--keep`, or while the app is still registered.
@@ -172,10 +185,12 @@ With `--keep`: `{ "kind", "program", "command", "uninstaller", "still_installed"
 ## uninstall, several names
 
 ```
-{ "programs": [ ... ], "uninstalled": 1, "failed": 0, "cancelled": false }
+{ "programs": [ ... ], "uninstalled": 1, "failed": 0, "cancelled": false, "untouched": [] }
 ```
 
 Each entry of `programs` is the one-program or Store app object plus `"failed": bool`. A program that stopped with an error is `{ "kind", "program", "command", "error", "failed": true }`, with `error_chain` as above. A program counts as failed when it stopped with an error, is still registered afterwards, has a leftover that failed, or has something left at the chosen level. The batch exits with the code of the first program that failed.
+
+The batch notes the protected list at its start and looks again before each later program. A listed entry gone or no longer readable since then, or an uninstaller still running when the wait ran out, stops the batch after that program: no further uninstaller, Store app removal or leftover removal starts. `programs` holds only what ran, and `untouched` the programs and Store apps not started, each `{ "kind", "program", "command" }` in the order they would have run; it is empty when the batch ran to its end, and its entries count neither in `uninstalled` nor in `failed`. A program whose uninstaller the protected list keeps from starting fails on its own, and the batch goes on.
 
 Cancelled: every entry is `{ "kind", "program", "command", "cancelled": true }`, `uninstalled` and `failed` are 0, `cancelled` is true, exit code 5.
 
@@ -210,7 +225,7 @@ Without `--yes`, or with `--dry-run`:
   "chosen": [category], "chosen_folders": [path], "chosen_outright": [path], "chosen_bytes": number }
 ```
 
-`category` is one of `"temp"`, `"crash-dumps"`, `"recycle-bin"`, `"browser-cache"`, `"component-store"`, `"delivery-optimization"`, `"windows-old"`, `"orphans"`, `"build-output"`. A Finding is `{ "category", "bytes", "count", "size_known", "kept": [Kept], "notes": [string], "needs_admin", "preselected" }`, plus `"folders"` for `orphans`: each `{ "path", "bytes", "modified", "confidence", "reason", "needs_admin", "proven_dead" }`, `"dumps"` for `crash-dumps`: each `{ "path", "bytes", "files", "program" }`, with `program` null where the name does not say it, and `"build_folders"` for `build-output`: each `{ "path", "bytes", "unchanged_days", "checkout" }`, with `checkout` the git checkout it lies in or null. Each of the three is left out when empty. `"skipped": true` marks a category that was not looked into as it was not asked for: `build-output` without `--build-output`; such a finding is empty, and `skipped` is left out otherwise. `proven_dead` is true only with `--delete-dead`. `chosen_outright` holds the chosen folders that go without a backup, filled only with `--delete-dead`. `backup` is true with `--backup`; when false, every chosen folder of a removed program is deleted for good. `size_known` is false for the component store, whose cleanup only DISM can size. A Kept is `{ "code", "reason", "count", "bytes" }`, with `code` one of `"recent"`, `"recently_deleted"`, `"in_use"`, `"protected"`, `"repository"`, `"access_denied"`, `"unreadable"`, `"needs_admin"`, `"running"`, `"pinned"`, `"left_out"`, `"uncommitted"`, `"checkout_unknown"`, `"failed"`.
+`category` is one of `"temp"`, `"crash-dumps"`, `"recycle-bin"`, `"browser-cache"`, `"component-store"`, `"delivery-optimization"`, `"windows-old"`, `"orphans"`, `"build-output"`. A Finding is `{ "category", "bytes", "count", "size_known", "kept": [Kept], "notes": [string], "needs_admin", "preselected" }`, plus `"folders"` for `orphans`: each `{ "path", "bytes", "modified", "confidence", "reason", "needs_admin", "proven_dead" }`, `"dumps"` for `crash-dumps`: each `{ "path", "bytes", "files", "program" }`, with `program` null where the name does not say it, and `"build_folders"` for `build-output`: each `{ "path", "bytes", "unchanged_days", "checkout" }`, with `checkout` the git checkout it lies in or null. Each of the three is left out when empty. `"skipped": true` marks a category that was not looked into as it was not asked for: `build-output` without `--build-output`; such a finding is empty, and `skipped` is left out otherwise. `proven_dead` is always false and `chosen_outright` always empty; both are kept for scripts that read them. `backup` is true with `--backup`; when false, every chosen folder of a removed program is deleted for good. `size_known` is false for the component store, whose cleanup only DISM can size. A Kept is `{ "code", "reason", "count", "bytes" }`, with `code` one of `"recent"`, `"recently_deleted"`, `"in_use"`, `"changed"`, `"protected"`, `"repository"`, `"access_denied"`, `"unreadable"`, `"needs_admin"`, `"running"`, `"pinned"`, `"left_out"`, `"uncommitted"`, `"checkout_unknown"`, `"failed"`.
 
 With `--yes`:
 
@@ -224,7 +239,7 @@ With `--yes`:
 
 ```
 { "backup": Backup,
-  "items": [ { "path", "ok", "error" } ] }
+  "items": [ { "path", "ok", "differs", "error" } ] }
 ```
 
-In a dry run, `ok` means the item's saved copy is still there, and the exit code is 0. Otherwise an item with `"ok": false` makes the exit code 4. With `--json` and without `-y` or `--dry-run`, nothing is restored and the run prints an error with the code `cancelled`, exit code 5.
+`differs` is true for an item that stayed because something else is there now; `ok` is then false and `error` says what. In a dry run, `ok` means the item's saved copy is still there, and the exit code is 0. Otherwise an item with `"ok": false` makes the exit code 4. With `--json` and without `-y` or `--dry-run`, nothing is restored and the run prints an error with the code `cancelled`, exit code 5.

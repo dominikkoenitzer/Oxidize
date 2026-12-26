@@ -15,7 +15,7 @@ macro_rules! println {
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::json;
 
@@ -26,6 +26,7 @@ use crate::cli::{
     BackupsArgs, CleanArgs, Cli, Commands, LevelOpts, ListArgs, OrphansArgs, ProtectArgs,
     RestoreArgs, ScanArgs, SortKey, TraceArgs, UninstallArgs,
 };
+use crate::documents::{self, Document};
 use crate::exit::{self, Failure};
 use crate::model::{
     Confidence, Group, Leftover, Package, Program, ScanReport, ScanTarget, SignatureKind,
@@ -33,6 +34,7 @@ use crate::model::{
 use crate::packages::{
     self, package_guard, PackageStore, Refusal, RemovalOutcome, WindowsPackageStore,
 };
+use crate::reach::{Reach, MACHINE_ONLY};
 use crate::safety::{DeletionOutcome, ItemOutcome, ItemStatus, SafetyContext};
 use crate::{
     complete, hunter, orphans, registry, restore, safety, scanner, system, term, uninstall, util,
@@ -74,6 +76,32 @@ impl Global {
             return false;
         }
         term::confirm(question, default_yes)
+    }
+
+    /// The question that is only about a person's own documents. `-y` is the yes to the rest and never to them, so with it, as with JSON, nothing is asked and they stay.
+    fn documents_question(&self, found: &[Document]) -> Option<String> {
+        let asks = !self.yes && !self.json && !self.dry_run;
+        documents::question(found, self.backup).filter(|_| asks)
+    }
+
+    /// The documents that may go with a Store app: those in its data folder, once their own question was answered yes. None where nothing is asked, or where the app stays anyway.
+    fn agreed_app_documents(
+        &self,
+        app: &Package,
+        local: Option<&std::path::Path>,
+        ask: impl Fn(&str) -> bool,
+    ) -> Vec<Document> {
+        // A folder that cannot be read stops the removal itself.
+        let found = app_documents(app, local).unwrap_or_default();
+        if self.documents_question(&found).is_none() || package_stop(app, local).is_some() {
+            return Vec::new();
+        }
+        list_documents(&found, "in its data folder");
+        println!();
+        match documents::app_question(&found) {
+            Some(q) if ask(&q) => found,
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -157,7 +185,7 @@ pub(crate) fn list_rows(
 ) -> Result<Vec<Listed>> {
     let mut rows: Vec<Listed> = Vec::new();
     if !args.store {
-        rows.extend(programs.into_iter().map(Listed::Program));
+        rows.extend(programs.into_iter().map(|p| Listed::Program(p.into())));
     }
     match packages {
         Ok(packages) => rows.extend(store_rows(&packages, args.system)),
@@ -181,13 +209,40 @@ pub(crate) fn list_rows(
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(crate) enum Listed {
-    Program(Program),
+    Program(ListedProgram),
     Store {
         #[serde(flatten)]
         package: Package,
         /// Why the guard keeps the app, `None` when it may go.
         protected: Option<Refusal>,
     },
+}
+
+/// A program as `list` prints it: its fields, and the id that picks this one
+/// entry where another has the same registry id, as `HKCU\ID`.
+#[derive(Debug, Serialize)]
+pub(crate) struct ListedProgram {
+    #[serde(flatten)]
+    program: Program,
+    qualified_id: String,
+}
+
+impl From<Program> for ListedProgram {
+    fn from(program: Program) -> Self {
+        let qualified_id = qualified_id(&program);
+        ListedProgram {
+            program,
+            qualified_id,
+        }
+    }
+}
+
+impl std::ops::Deref for ListedProgram {
+    type Target = Program;
+
+    fn deref(&self) -> &Program {
+        &self.program
+    }
 }
 
 impl Listed {
@@ -644,6 +699,9 @@ pub(crate) fn plan_batch(
     Ok(planned)
 }
 
+/// The state of a step of a batch that a stop left untouched.
+const NOT_STARTED: &str = "not started";
+
 /// Why the guard keeps a Store app, as one line.
 fn kept(app: &Package, reason: &Refusal) -> String {
     format!("{} stays: {reason}", app.display_name)
@@ -769,6 +827,7 @@ fn uninstall_batch(
                     "uninstalled": 0,
                     "failed": 0,
                     "cancelled": true,
+                    "untouched": [],
                 }))?
             );
         } else {
@@ -777,8 +836,28 @@ fn uninstall_batch(
         return Err(Failure::cancelled("Cancelled.", true).into());
     }
 
-    let mut runs = Vec::with_capacity(n);
-    for (i, ((step, target), ends)) in batch.iter().zip(targets).zip(ends).enumerate() {
+    let (mut targets, mut ends) = (targets, ends);
+    let mut runs: Vec<ProgramRun> = Vec::with_capacity(n);
+    // One note for the whole batch: an entry gone or unreadable since its start stops it before the next step, whoever took it.
+    let noted = if g.dry_run {
+        Vec::new()
+    } else {
+        // A list that cannot be read stops every removal, so no step of the batch starts.
+        clean::protect::existing_entries()
+            .map_err(|e| uninstall::ProtectedStop(format!("Nothing was uninstalled: {e:#}")))?
+    };
+    let mut between: Option<anyhow::Error> = None;
+    let look = || match uninstall::check_after(&noted) {
+        Ok(()) => uninstall::End::Ran,
+        Err(e) => {
+            let end = uninstall::end_of(&e);
+            between = Some(e);
+            end
+        }
+    };
+    // A listed entry gone, or a wait that ran out, ends the batch: nothing after it starts.
+    let untouched = uninstall::run_until_stopped(n, look, |i| {
+        let (step, target, ends) = (&batch[i], targets[i].take(), std::mem::take(&mut ends[i]));
         if !g.json {
             println!();
             println!(
@@ -792,7 +871,7 @@ fn uninstall_batch(
                 term::error(&util::plain_error(e.as_ref()));
             }
         };
-        // One failing does not stop the others.
+        // One failing does not stop the others, unless it ends the batch.
         let run = match step {
             Step::Program(b) => {
                 let target = target.unwrap_or_else(|| scanner::build_target(&b.program));
@@ -824,39 +903,87 @@ fn uninstall_batch(
                 run_package(env, app, already_gone, keep, levels, g, &mut closed).unwrap_or_else(
                     |e| {
                         failed(&e);
-                        ProgramRun::stopped_package(app, &e, &closed)
+                        stopped_app(env, app, &e, &closed)
                     },
                 )
             }
         };
+        let end = run.end;
         runs.push(run);
+        end
+    });
+    // What was found gone between two steps is told with the step it followed.
+    if let (Some(e), Some(last)) = (between, runs.last_mut()) {
+        failed_after(&e, g);
+        last.ended_with(&e);
     }
+    let untouched: Vec<&Step> = untouched.into_iter().map(|i| &batch[i]).collect();
 
     if g.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&batch_json(&runs, g.dry_run))?
+            serde_json::to_string_pretty(&batch_json(&runs, &untouched, g.dry_run))?
         );
     } else {
-        print_batch_summary(&runs, g.dry_run);
+        print_batch_summary(&runs, &untouched, g.dry_run);
     }
     let failed: Vec<&ProgramRun> = runs.iter().filter(|r| r.failed(g.dry_run)).collect();
     if let Some(first) = failed.first() {
         // The batch exits like the first run that failed.
         let first = first.failure(g.json);
-        let message = format!(
+        let mut message = format!(
             "{} of {} did not uninstall cleanly",
             failed.len(),
             kinds(programs, apps)
         );
+        if !untouched.is_empty() {
+            message.push_str(&format!(", {} not started", untouched.len()));
+        }
         return Err(Failure::new(first.code, first.exit, message, g.json).into());
     }
     Ok(())
 }
 
+/// A listed entry found gone or unreadable between two steps, said as a step's own error is.
+fn failed_after(e: &anyhow::Error, g: &Global) {
+    if !g.json {
+        term::error(&util::plain_error(e.as_ref()));
+    }
+}
+
+/// A Store app whose run ended in `e`, after closing `closed`. A listed entry gone after Windows removed the app still counts the app as gone.
+fn stopped_app(
+    env: &StoreEnv,
+    app: &Package,
+    e: &anyhow::Error,
+    closed: &[complete::Closed],
+) -> ProgramRun {
+    let mut run = ProgramRun::stopped_package(app, e, closed);
+    if run.end == uninstall::End::ListedGone {
+        run.gone = env.store.is_registered(&app.family_name).is_ok_and(|r| !r);
+        run.json["still_installed"] = json!(!run.gone);
+        if run.gone {
+            run.json["uninstaller"] = json!("removed by Windows");
+        }
+    }
+    run
+}
+
+/// A step of a batch that never started, as JSON: what `programs` would have named.
+fn untouched_json(step: &Step) -> serde_json::Value {
+    match step {
+        Step::Program(b) => {
+            json!({ "kind": "program", "program": b.program, "command": b.plan.display() })
+        }
+        Step::Store(app) => {
+            json!({ "kind": "store", "program": app, "command": package_command(app) })
+        }
+    }
+}
+
 /// A batch as JSON: every program's own result in the order they ran, each
-/// with `failed`, then the counts.
-fn batch_json(runs: &[ProgramRun], dry_run: bool) -> serde_json::Value {
+/// with `failed`, then the counts, then the steps a stop left `untouched`.
+fn batch_json(runs: &[ProgramRun], untouched: &[&Step], dry_run: bool) -> serde_json::Value {
     let programs: Vec<_> = runs
         .iter()
         .map(|r| {
@@ -870,15 +997,24 @@ fn batch_json(runs: &[ProgramRun], dry_run: bool) -> serde_json::Value {
         "uninstalled": runs.iter().filter(|r| r.gone).count(),
         "failed": runs.iter().filter(|r| r.failed(dry_run)).count(),
         "cancelled": false,
+        "untouched": untouched.iter().map(|s| untouched_json(s)).collect::<Vec<_>>(),
     })
 }
 
-/// One line per program: its state, its leftovers, its backup.
-fn print_batch_summary(runs: &[ProgramRun], dry_run: bool) {
+/// One line per program: its state, its leftovers, its backup; then those a stop left `untouched`.
+fn print_batch_summary(runs: &[ProgramRun], untouched: &[&Step], dry_run: bool) {
     println!();
     println!("{}", term::bold("Summary"));
-    let name_w = column_width(runs.iter().map(|r| r.name.as_str()), 40);
-    let state_w = column_width(runs.iter().map(|r| r.state(dry_run)), 16);
+    let names = runs
+        .iter()
+        .map(|r| r.name.as_str())
+        .chain(untouched.iter().map(|s| s.name()));
+    let name_w = column_width(names, 40);
+    let states = runs
+        .iter()
+        .map(|r| r.state(dry_run))
+        .chain(untouched.iter().map(|_| NOT_STARTED));
+    let state_w = column_width(states, 16);
     for r in runs {
         let state = fit(r.state(dry_run), state_w);
         let state = if r.failed(dry_run) {
@@ -898,8 +1034,21 @@ fn print_batch_summary(runs: &[ProgramRun], dry_run: bool) {
         }
         println!("{line}");
     }
+    for step in untouched {
+        let state = fit(NOT_STARTED, state_w);
+        println!("  {}  {}", fit(step.name(), name_w), term::dim(&state));
+    }
+    if let (Some(last), false) = (runs.last(), untouched.is_empty()) {
+        println!();
+        let names: Vec<&str> = untouched.iter().map(|s| s.name()).collect();
+        term::warn(&format!(
+            "The batch stopped after {}, so nothing more was started: {}.",
+            last.name,
+            names.join(", ")
+        ));
+    }
     println!();
-    let n = runs.len();
+    let n = runs.len() + untouched.len();
     if dry_run {
         println!("{}", term::dim("dry run: nothing was changed"));
         return;
@@ -909,6 +1058,9 @@ fn print_batch_summary(runs: &[ProgramRun], dry_run: bool) {
     let mut parts = vec![format!("{gone} of {n} uninstalled")];
     if failed > 0 {
         parts.push(format!("{failed} failed"));
+    }
+    if !untouched.is_empty() {
+        parts.push(format!("{} {NOT_STARTED}", untouched.len()));
     }
     println!("{}", parts.join(", "));
     if runs
@@ -1050,6 +1202,8 @@ struct ProgramRun {
     error: Option<String>,
     /// Items at the chosen level the second scan still found.
     left: usize,
+    /// How it ended for the runs after it in a batch.
+    end: uninstall::End,
 }
 
 impl ProgramRun {
@@ -1066,6 +1220,7 @@ impl ProgramRun {
             removal: None,
             error: Some(error),
             left: 0,
+            end: uninstall::end_of(e),
         }
     }
 
@@ -1086,7 +1241,21 @@ impl ProgramRun {
             removal: None,
             error: Some(error),
             left: 0,
+            end: uninstall::end_of(e),
         }
+    }
+
+    /// A listed entry found gone or unreadable after this run ended: it ends the batch here, with its words beside the run's own.
+    fn ended_with(&mut self, e: &anyhow::Error) {
+        let (plain, chain) = error_parts(e);
+        let error = match self.error.take() {
+            Some(own) => format!("{own} {plain}"),
+            None => plain,
+        };
+        self.json["error"] = json!(error);
+        set_error_chain(&mut self.json, chain);
+        self.error = Some(error);
+        self.end = uninstall::end_of(e);
     }
 
     /// An error, an entry still registered after its uninstaller, a
@@ -1126,7 +1295,9 @@ impl ProgramRun {
     /// incomplete removal (exit 4), or a plain error.
     fn failure(&self, reported: bool) -> Failure {
         let why = self.why_failed();
-        if self.error.is_some() {
+        if self.json["cancelled"] == json!(true) {
+            Failure::cancelled("Cancelled.", reported)
+        } else if self.error.is_some() {
             Failure::new("error", exit::ERROR, why, reported)
         } else if !self.gone {
             Failure::still_installed(why, reported)
@@ -1155,10 +1326,14 @@ impl ProgramRun {
         match &self.removal {
             Some(o) if dry_run => format!(
                 "{} would be removed",
-                plural(o.attempted, "leftover", "leftovers")
+                plural(
+                    o.attempted + o.emptied_parents.len() + o.emptied_keys.len(),
+                    "leftover",
+                    "leftovers",
+                )
             ),
             // Removal was offered and declined.
-            Some(o) if o.attempted == 0 => {
+            Some(o) if o.attempted == 0 && o.documents.is_empty() => {
                 format!("{} kept", plural(self.found, "leftover", "leftovers"))
             }
             Some(o) => {
@@ -1173,6 +1348,9 @@ impl ProgramRun {
                 if o.failed > 0 {
                     parts.push(format!("{} failed", o.failed));
                 }
+                parts.extend(kept_part(o.kept));
+                parts
+                    .extend(documents::count_text(&o.documents).map(|what| format!("{what} kept")));
                 parts.join(", ")
             }
             None if self.found == 0 => "no leftovers".to_string(),
@@ -1221,6 +1399,7 @@ fn run_uninstall(
         level,
         dry_run: g.dry_run,
         use_uninstaller: how.use_uninstaller,
+        shown: None,
     };
     let out = complete::remove_completely(&pc, program, target, plan, &opts);
     let v = &out.verdict;
@@ -1244,7 +1423,13 @@ fn run_uninstall(
         found: out.report.total(),
         removal: out.removal.clone(),
         error: out.error.clone(),
-        left: v.remaining.len(),
+        // What changed since it was shown stays on purpose, and is named.
+        left: v
+            .remaining
+            .iter()
+            .filter(|l| !out.removal.as_ref().is_some_and(|o| o.stayed(l)))
+            .count(),
+        end: out.end,
     })
 }
 
@@ -1267,12 +1452,26 @@ fn complete_json(
         "uninstaller_step": out.vendor,
         "level": level.label(),
         "report": out.report,
+        "machine_only": out.report.machine_only,
         "seconds": (out.seconds * 10.0).round() / 10.0,
     });
     if dry_run {
         json_out["would_close"] = json!(out.would_close);
         json_out["would_end"] = json!(out.would_end);
+        // Why the uninstaller would not start because of the protected list, in a new field.
+        json_out["would_stop"] = json!(out.would_stop);
         json_out["would_remove"] = json!(out.selected);
+        // What goes because the removal leaves it empty, in new fields.
+        let (folders, keys) = out
+            .removal
+            .as_ref()
+            .map(|o| (o.emptied_parents.clone(), o.emptied_keys.clone()))
+            .unwrap_or_default();
+        json_out["would_empty_folders"] = json!(folders
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>());
+        json_out["would_empty_keys"] = json!(keys);
     } else {
         json_out["closed"] = json!(out.closed);
         json_out["uninstaller"] = match (&out.vendor, &out.uninstaller) {
@@ -1284,6 +1483,8 @@ fn complete_json(
         json_out["remaining"] = json!(v.remaining);
         json_out["below_level"] = json!(v.below_level);
         json_out["kept"] = json!(v.kept);
+        // Found after the start only, so it was not removed; also among `remaining`.
+        json_out["unseen"] = json!(out.unseen);
         json_out["nothing_left"] = json!(out.complete());
     }
     if out.removal.is_some() {
@@ -1300,6 +1501,10 @@ fn complete_json(
 fn print_complete(name: &str, out: &complete::Outcome, dry_run: bool) {
     let v = &out.verdict;
     if dry_run {
+        if let Some(stop) = &out.would_stop {
+            println!();
+            term::warn(stop);
+        }
         if !out.would_close.is_empty() {
             println!();
             println!("{}", term::dim("would close"));
@@ -1340,9 +1545,17 @@ fn print_complete(name: &str, out: &complete::Outcome, dry_run: bool) {
             "{name} is still registered. The uninstaller may have been cancelled or is still running."
         ));
     }
+    say_part(out.report.machine_only);
+    if let Some(kept) = out.removal.as_ref().and_then(|o| kept_part(o.kept)) {
+        println!("{kept}");
+    }
+    print_documents(out.removal.as_ref().map_or(&[], |o| &o.documents));
     if !v.remaining.is_empty() {
         println!("{}", term::bold("Still there"));
         print_items(&v.remaining, true);
+    }
+    if let Some(line) = unseen_line(name, &out.unseen) {
+        println!("{line}");
     }
     if v.below_level > 0 {
         println!(
@@ -1361,6 +1574,24 @@ fn print_complete(name: &str, out: &complete::Outcome, dry_run: bool) {
     }
 }
 
+/// What stays because it was on no list when the removal began, and the command that removes it.
+fn unseen_line(name: &str, unseen: &[Leftover]) -> Option<String> {
+    let flag = match unseen.iter().map(|l| l.confidence).max()? {
+        Confidence::High => "",
+        Confidence::Medium => " --medium",
+        Confidence::Low => " --all",
+    };
+    let n = plural(unseen.len(), "item", "items");
+    let (was, stays, them) = if unseen.len() == 1 {
+        ("was", "stays", "it")
+    } else {
+        ("were", "stay", "them")
+    };
+    Some(format!(
+        "{n} {was} not on the list before the removal and {stays}. Remove {them}: oxidize scan \"{name}\" --remove{flag}"
+    ))
+}
+
 /// This PC for the command line: says what it does as it goes and asks
 /// before it removes anything, unless told yes.
 struct CliPc<'a> {
@@ -1374,6 +1605,10 @@ struct CliPc<'a> {
 }
 
 impl complete::Pc for CliPc<'_> {
+    fn only_lists(&self) -> bool {
+        self.g.dry_run
+    }
+
     fn scan(&self, target: &ScanTarget, installed: bool) -> ScanReport {
         match self.first.borrow_mut().take() {
             Some(snap) => scanner::scan_with(target, installed, &snap),
@@ -1421,51 +1656,60 @@ impl complete::Pc for CliPc<'_> {
         // Someone clicking through it gets all the time they need; one that
         // runs on its own is not waited for longer than the flow allows.
         let attended = !plan.unattended && !self.g.yes && !self.g.json;
-        let status = if attended {
-            Some(uninstall::run(plan)?)
-        } else if self.g.json {
-            // With --json our output is the result; the uninstaller gets none.
-            uninstall::run_for(plan, Stdio::null(), Stdio::null(), self.wait)?
-        } else {
-            uninstall::run_for(plan, Stdio::inherit(), Stdio::inherit(), self.wait)?
+        // With --json our output is the result; the uninstaller gets none.
+        let io = || {
+            if self.g.json {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            }
         };
-        let ran = uninstall::Ran::of(status, plan.is_msi, || {
+        let max = (!attended).then_some(self.wait);
+        let ran = uninstall::start(plan, io(), io(), max, || {
             format!("was still running after {} s", self.wait.as_secs())
-        });
+        })?;
         if !self.g.json {
             println!("Uninstaller {}.", ran.said);
         }
         Ok(ran)
     }
 
-    fn wait_until_gone(&self, program: &Program, plan: &uninstall::UninstallPlan) -> bool {
+    fn wait_until_gone(
+        &self,
+        program: &Program,
+        plan: &uninstall::UninstallPlan,
+        started: &uninstall::Started,
+    ) -> uninstall::Done {
         if !self.g.json && !plan.is_msi && uninstall::still_installed(program) {
             println!("{}", term::dim("waiting for the uninstaller to finish"));
         }
-        let gone = uninstall::wait_for_completion(program, plan, self.wait);
-        if !self.g.json && gone {
+        let done = uninstall::wait_for_completion(program, plan, self.wait, started);
+        if !self.g.json && done == uninstall::Done::Gone {
             println!("{} is no longer registered.", program.display_name);
         }
-        gone
+        done
     }
 
     fn remove(&self, items: &[Leftover], label: &str) -> Result<DeletionOutcome> {
         if !self.g.json {
             render_report(&ScanReport {
+                machine_only: false,
                 program_name: label.to_string(),
                 installed: false,
                 items: items.to_vec(),
             });
         }
         if self.g.dry_run {
-            // The list above already says what would go and why.
+            // The list above says what would go and why; the folders and keys it empties come after it.
             let outcome = safety::remove_leftovers(items, label, &self.g.safety())?;
             if !self.g.json {
+                print_documents(&outcome.documents);
+                let emptied = print_emptied(&outcome.emptied_parents, &outcome.emptied_keys);
                 println!();
                 println!(
                     "{}",
                     term::dim(&would_remove_line(
-                        &plural(items.len(), "item", "items"),
+                        &plural(outcome.attempted + emptied, "item", "items"),
                         self.g.backup
                     ))
                 );
@@ -1487,6 +1731,7 @@ impl complete::Pc for CliPc<'_> {
             println!();
             println!("{}", term::dim("found once the files were gone"));
             render_report(&ScanReport {
+                machine_only: false,
                 program_name: label.to_string(),
                 installed: false,
                 items: items.to_vec(),
@@ -1552,9 +1797,18 @@ fn run_uninstall_keep(
 
     let mut gone = false;
     if g.dry_run {
+        // As the run would: a missing uninstaller file is told before the list is looked at.
+        let stop = (!already_gone && uninstall::missing_program(plan).is_none())
+            .then(|| uninstall::stop_for(plan))
+            .flatten();
         if !g.json {
             println!("{}", term::dim("dry run: the uninstaller was not started"));
+            if let Some(stop) = &stop {
+                term::warn(&stop.0);
+            }
         }
+        // Why the real run would not start it, in a new field; that run looks again all the same.
+        json_out["would_stop"] = json!(stop.map(|s| s.0));
     } else if already_gone {
         if !g.json {
             println!("{name} is no longer registered, so its uninstaller was not started.");
@@ -1564,29 +1818,42 @@ fn run_uninstall_keep(
         json_out["still_installed"] = json!(false);
     } else {
         // With --json our output is the result; the uninstaller gets none.
-        let ran = if g.json {
-            let null = std::process::Stdio::null;
-            let status = uninstall::run_for(plan, null(), null(), complete::VENDOR_WAIT)?;
-            uninstall::Ran::of(status, plan.is_msi, || {
-                format!(
-                    "was still running after {} s",
-                    complete::VENDOR_WAIT.as_secs()
-                )
-            })
+        let (io, max): (fn() -> std::process::Stdio, _) = if g.json {
+            (std::process::Stdio::null, Some(complete::VENDOR_WAIT))
         } else {
-            uninstall::Ran {
-                said: uninstall::describe_exit(uninstall::run(plan)?, plan.is_msi),
-                ended: true,
-            }
+            (std::process::Stdio::inherit, None)
         };
+        let ran = uninstall::start(plan, io(), io(), max, || {
+            format!(
+                "was still running after {} s",
+                complete::VENDOR_WAIT.as_secs()
+            )
+        })?;
         if !g.json {
             println!("Uninstaller {}.", ran.said);
         }
         if uninstall::still_installed(program) && !plan.is_msi && !g.json {
             println!("{}", term::dim("waiting for the uninstaller to finish"));
         }
-        gone = ran.gone(|| uninstall::wait_for_completion(program, plan, Duration::from_secs(120)));
+        // An entry of the protected list gone once it is done, or a wait that ran out, ends it here.
+        let looked = ran.gone(|| {
+            uninstall::wait_for_completion(program, plan, Duration::from_secs(120), ran.started())
+        });
         json_out["uninstaller"] = json!(ran.said);
+        gone = match looked {
+            Ok(gone) => gone,
+            Err(e) => {
+                // What ran and whether the program is still registered are kept beside the error.
+                let mut run = ProgramRun::stopped(program, plan, &e);
+                run.gone = !uninstall::still_installed(program);
+                run.json["uninstaller"] = json!(ran.said);
+                run.json["still_installed"] = json!(!run.gone);
+                if !g.json {
+                    term::error(&util::plain_error(e.as_ref()));
+                }
+                return Ok(run);
+            }
+        };
         json_out["still_installed"] = json!(!gone);
         if !g.json {
             if gone {
@@ -1615,6 +1882,7 @@ fn run_uninstall_keep(
         removal: None,
         error: None,
         left: 0,
+        end: uninstall::End::Ran,
     })
 }
 
@@ -1756,7 +2024,7 @@ fn uninstall_package(
         Ok(run) => run,
         Err(e) => {
             if g.json {
-                let stopped = ProgramRun::stopped_package(app, &e, &closed);
+                let stopped = stopped_app(env, app, &e, &closed);
                 println!("{}", serde_json::to_string_pretty(&stopped.json)?);
                 return Err(exit::reported(e));
             }
@@ -1798,6 +2066,12 @@ fn run_package(
             .iter()
             .filter(|p| !(env.has_window)(p.pid))
             .collect();
+        // What the removal would stop with because of the protected list, asked the same way.
+        let local = env.local_appdata.as_deref();
+        let stop = package_stop(app, local)
+            .map(|stop| stop.0)
+            .or_else(|| documents_stop(app, local, &[]).map(|stop| stop.0));
+        let found = app_documents(app, local).unwrap_or_default();
         if !g.json {
             if !would_close.is_empty() {
                 println!("{}", term::dim("would close"));
@@ -1817,9 +2091,16 @@ fn run_package(
                     "dry run: the app was not removed; Windows deletes its data folder with it"
                 )
             );
+            print_documents(&found);
+            if let Some(stop) = &stop {
+                term::warn(stop);
+            }
         }
+        json_out["documents"] = documents_json(&found);
         json_out["would_stay"] = json!(would_stay);
         json_out["would_close"] = json!(would_close);
+        // Why the real removal would stop, in a new field as for a program; that run looks again.
+        json_out["would_stop"] = json!(stop);
     } else if already_gone {
         if !g.json {
             println!("{name} is no longer registered, so it was not removed again.");
@@ -1828,7 +2109,9 @@ fn run_package(
         json_out["uninstaller"] = json!("not started, no longer registered");
         json_out["still_installed"] = json!(false);
     } else {
-        let removed = remove_package(env.store, app, &mut || {
+        let local = env.local_appdata.as_deref();
+        let agreed = g.agreed_app_documents(app, local, |q| term::confirm(q, false));
+        let removed = remove_package(env.store, app, local, &agreed, &mut || {
             *closed = close_app(env, app, g);
             match complete::still_running(closed) {
                 Some(e) => bail!("{e}"),
@@ -1873,6 +2156,7 @@ fn run_package(
             );
         }
         ScanReport {
+            machine_only: false,
             program_name: name.clone(),
             installed: true,
             items: Vec::new(),
@@ -1894,9 +2178,21 @@ fn run_package(
     json_out["report"] = json!(report);
 
     let mut removal = None;
+    let mut error = None;
     if !installed && !report.is_empty() && !keep {
-        removal = remove_from_report(&report, name, levels, g)?;
-        json_out["removal"] = removal_json(&removal);
+        // The app is gone either way; a failed leftover removal is its error.
+        match remove_from_report(&report, name, levels, g) {
+            Ok(r) => {
+                removal = r;
+                json_out["removal"] = removal_json(&removal);
+            }
+            Err(e) => {
+                let (plain, chain) = error_parts(&e);
+                json_out["error"] = json!(plain);
+                set_error_chain(&mut json_out, chain);
+                error = Some(plain);
+            }
+        }
     }
     Ok(ProgramRun {
         name: name.clone(),
@@ -1904,8 +2200,9 @@ fn run_package(
         gone,
         found: report.total(),
         removal,
-        error: None,
+        error,
         left: 0,
+        end: uninstall::End::Ran,
     })
 }
 
@@ -1918,6 +2215,7 @@ pub(crate) fn store_app_leftovers(
 ) -> ScanReport {
     let target = packages::scan_target(app);
     ScanReport {
+        machine_only: false,
         program_name: app.display_name.clone(),
         installed: false,
         items: packages::leftovers(app, local_appdata, scan_by_name(&target)),
@@ -1930,15 +2228,33 @@ pub(crate) fn store_app_leftovers(
 pub(crate) fn remove_package(
     store: &dyn PackageStore,
     app: &Package,
+    local_appdata: Option<&std::path::Path>,
+    agreed: &[Document],
     before: &mut dyn FnMut() -> Result<()>,
 ) -> Result<RemovalOutcome> {
     let installed = store.list()?;
     if let Err(reason) = package_guard(app, &installed) {
         bail!("{}", kept(app, &reason));
     }
+    // Windows deletes the app's own data folder with it; the dry run reads the same stop.
+    if let Some(stop) = package_stop(app, local_appdata) {
+        return Err(stop.into());
+    }
+    if let Some(stop) = documents_stop(app, local_appdata, agreed) {
+        return Err(stop.into());
+    }
+    let listed = clean::protect::existing_entries()
+        .map_err(|e| uninstall::ProtectedStop(format!("The app was not removed: {e:#}")))?;
     // Only an app that may go is closed, and one that stays keeps it.
     before()?;
-    store.remove(app)
+    // The app can have saved something while it closed.
+    if let Some(stop) = documents_stop(app, local_appdata, agreed) {
+        return Err(stop.into());
+    }
+    let outcome = store.remove(app);
+    // A listed entry gone, or one that cannot be read now, wins over what the removal said.
+    uninstall::check_after(&listed)?;
+    outcome
 }
 
 /// Whether Windows may bring a removed app back: it is provisioned for new
@@ -1949,6 +2265,68 @@ fn may_come_back(store: &dyn PackageStore, app: &Package) -> bool {
         app.family_name
             .to_ascii_lowercase()
             .ends_with("_8wekyb3d8bbwe")
+    })
+}
+
+/// A Store app stays, as documents of a person's that nobody said yes to would go with it. An error of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DocumentsStop(pub String);
+
+impl std::fmt::Display for DocumentsStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DocumentsStop {}
+
+/// The documents of a person's in the app's data folder, outside its cache and temp folders.
+fn app_documents(app: &Package, local: Option<&std::path::Path>) -> Result<Vec<Document>> {
+    let local = local.context("the folder of the apps' data is not known")?;
+    let place = packages::data_place(local, &app.family_name)
+        .context("the app's data folder could not be looked into")?;
+    match place {
+        Some(folder) => documents::in_app_data(&folder),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Why the app stays for the documents in its data folder, read now: Windows deletes them with it, and all but the `agreed` ones were not said yes to.
+pub(crate) fn documents_stop(
+    app: &Package,
+    local_appdata: Option<&std::path::Path>,
+    agreed: &[Document],
+) -> Option<DocumentsStop> {
+    let left: Vec<Document> = match app_documents(app, local_appdata) {
+        Ok(found) => found.into_iter().filter(|d| !agreed.contains(d)).collect(),
+        Err(e) => return Some(DocumentsStop(format!("The app was not removed: {e:#}"))),
+    };
+    let what = documents::count_text(&left)?;
+    let first = left[0].path.display();
+    let which = match left.len() {
+        1 => format!("{first}"),
+        n => format!("{first} and {} more", n - 1),
+    };
+    Some(DocumentsStop(format!(
+        "The app was not removed: Windows would delete {what} with it: {which}. Without a yes to them alone, which only a terminal without -y asks for, the app stays"
+    )))
+}
+
+/// Why the protected list keeps a Store app from being removed, read now: Windows deletes its data folder under `local_appdata` with it, and a list that cannot be used stops it too.
+pub(crate) fn package_stop(
+    app: &Package,
+    local_appdata: Option<&std::path::Path>,
+) -> Option<uninstall::ProtectedStop> {
+    if let Some(why) = Reach::now().refuses_app(app) {
+        return Some(uninstall::ProtectedStop(why));
+    }
+    let data =
+        local_appdata.and_then(|local| packages::data_place(local, &app.family_name).ok()?);
+    let folders: Vec<PathBuf> = data.into_iter().collect();
+    uninstall::protected_stop(&folders).or_else(|| {
+        clean::protect::existing_entries()
+            .err()
+            .map(|e| uninstall::ProtectedStop(format!("The app was not removed: {e:#}")))
     })
 }
 
@@ -2069,6 +2447,7 @@ fn cmd_orphans(args: &OrphansArgs, g: &Global) -> Result<()> {
     }
 
     if !g.json {
+        say_part(report.machine_only);
         println!("{}", term::bold("Folders no installed program claims"));
         if report.folders.is_empty() {
             println!("  {}", term::dim("none"));
@@ -2297,7 +2676,7 @@ fn restore_question(info: &backup::BackupInfo) -> (String, bool) {
             );
             (
                 format!(
-                    "{} was already restored ({when}). Restoring it again writes its settings back over any change made since. Restore {items} again?",
+                    "{} was already restored ({when}). What was changed since stays as it is. Restore {items} again?",
                     info.name
                 ),
                 false,
@@ -2340,6 +2719,8 @@ fn restore_json(
                 "path": i.path,
                 "ok": i.result.is_ok(),
                 "error": i.result.as_ref().err(),
+                // Something else is there now, and it stayed.
+                "differs": i.differs.is_some(),
             })
         })
         .collect();
@@ -2362,7 +2743,12 @@ fn cmd_restore(args: &RestoreArgs, g: &Global) -> Result<()> {
         term::info("Cancelled.");
         return Err(Failure::cancelled("Cancelled.", true).into());
     }
-    let items = restore::restore(&info, g.dry_run)?;
+    let mut replace = std::collections::BTreeSet::new();
+    if !g.dry_run && !g.yes && !g.json {
+        let found = restore::restore(&info, true)?;
+        replace = replace_what_differs(&found, |q| term::confirm(q, false));
+    }
+    let items = restore::restore_replacing(&info, g.dry_run, &replace)?;
     let failed = items.iter().filter(|i| i.result.is_err()).count();
     let incomplete = || {
         Failure::incomplete(
@@ -2394,6 +2780,9 @@ fn cmd_restore(args: &RestoreArgs, g: &Global) -> Result<()> {
                 ok += 1;
                 println!("  {}  {}", term::green("restored"), i.path);
             }
+            Err(e) if i.differs.is_some() => {
+                println!("  {}  {}  {}", term::dim("kept    "), i.path, term::dim(e));
+            }
             Err(e) => {
                 println!("  {}  {}  {}", term::red("failed  "), i.path, term::dim(e));
             }
@@ -2405,9 +2794,7 @@ fn cmd_restore(args: &RestoreArgs, g: &Global) -> Result<()> {
         return Ok(());
     } else {
         let mut parts = vec![format!("{ok} restored")];
-        if failed > 0 {
-            parts.push(format!("{failed} failed"));
-        }
+        parts.extend(not_restored(&items));
         println!("{}", parts.join(", "));
         if failed == 0 {
             println!(
@@ -2433,53 +2820,87 @@ fn dry_restore_summary(items: &[restore::RestoreItem]) -> String {
         "{} would be restored",
         plural(items.len() - failed, "item", "items")
     );
-    if failed > 0 {
-        line.push_str(&format!(", {failed} failed"));
+    for part in not_restored(items) {
+        line.push_str(&format!(", {part}"));
     }
     line
+}
+
+/// How many items did not go back: those that stay as they are now, and those that failed.
+pub fn not_restored(items: &[restore::RestoreItem]) -> Vec<String> {
+    let kept = items.iter().filter(|i| i.differs.is_some()).count();
+    let failed = items.iter().filter(|i| i.result.is_err()).count() - kept;
+    let mut parts = Vec::new();
+    if kept > 0 {
+        parts.push(format!("{kept} kept, different now"));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    parts
+}
+
+/// Ask for each entry that is different now whether the backup's goes over it. Every question names its entry, and `--yes` answers none of them.
+fn replace_what_differs(
+    items: &[restore::RestoreItem],
+    mut ask: impl FnMut(&str) -> bool,
+) -> std::collections::BTreeSet<usize> {
+    items
+        .iter()
+        .filter_map(|i| Some((i, i.differs?, i.result.as_ref().err()?)))
+        .filter(|(i, _, why)| ask(&format!("{}: {why}. Write the backup over it?", i.path)))
+        .map(|(_, at, _)| at)
+        .collect()
 }
 
 // clean
 // -----
 
+/// Said when a script still gives `--delete-dead`.
+const DELETE_DEAD: &str = "--delete-dead deletes nothing by itself any more; --orphans with --medium takes the folders of removed programs.";
+
 fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
     if args.traces {
         return cmd_clean_traces(g);
     }
-    let protected = clean::protect::load()?;
+    let protected = clean::protect::load_for_clean()?;
+    if args.delete_dead {
+        term::warn(DELETE_DEAD);
+    }
     if !g.json {
         term::info("Analysing...");
     }
     let asked = clean::Asked {
         build_output: args.build_output,
-        dead: args.delete_dead,
+        dead: false,
     };
     let (places, mut analysis) = clean::analyse_this_pc(&protected, args.recycle_bin_days, asked);
     analysis.narrow_dumps(&args.dumps(), &args.skip_dumps_of);
     let named = args.named();
-    let mut choice = if named.is_empty() {
+    let choice = if named.is_empty() {
         analysis.default_choice()
     } else {
         analysis.choice(&named, args.levels.threshold())
     };
-    if args.delete_dead {
-        analysis.delete_dead(&mut choice);
-    }
     let run = g.yes && !g.dry_run;
+    let waiting = analysis.orphans_waiting(&named, &choice);
 
     if g.json && !run {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&clean_plan_json(&analysis, &choice, g.backup))?
-        );
+        let mut plan = clean_plan_json(&analysis, &choice, g.backup);
+        plan["orphans_waiting"] = json!(waiting);
+        println!("{}", serde_json::to_string_pretty(&plan)?);
         return Ok(());
     }
     if !g.json {
+        say_part(analysis.machine_only);
         print_clean_analysis(&analysis, &choice, &named);
     }
     if !run {
         if !g.json {
             print_clean_hints(&analysis, &choice, g.dry_run, g.backup);
+            if g.dry_run {
+                print_waiting_line(waiting, args.levels.level.is_some());
+            }
         }
         return Ok(());
     }
@@ -2492,11 +2913,14 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
                     "cleaned": [],
                     "freed": 0,
                     "summary": clean::Summary::default(),
+                    "machine_only": analysis.machine_only,
+                    "orphans_waiting": waiting,
                 }))?
             );
         } else {
             println!();
             println!("Nothing chosen can be cleaned.");
+            print_waiting_line(waiting, args.levels.level.is_some());
         }
         return Ok(());
     }
@@ -2513,10 +2937,13 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
                 "cleaned": done,
                 "freed": freed,
                 "summary": clean::cleaned_summary(&done),
+                "machine_only": analysis.machine_only,
+                "orphans_waiting": waiting,
             }))?
         );
     } else {
         print_cleaned(&done, freed);
+        print_waiting_line(waiting, args.levels.level.is_some());
     }
     let failed = done.iter().filter(|c| c.failed()).count();
     if failed > 0 {
@@ -2532,7 +2959,18 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
 /// `oxidize clean --traces`: show the usage traces, or clear them with
 /// `--yes`.
 fn cmd_clean_traces(g: &Global) -> Result<()> {
-    let protected = clean::protect::load()?;
+    let protected = clean::protect::load_for_clean()?;
+    let reach = Reach::now();
+    if reach.machine_only() {
+        // These lists are all an account's own.
+        if g.json {
+            let none = json!({ "traces": [], "count": 0, "bytes": 0, "machine_only": true });
+            println!("{}", serde_json::to_string_pretty(&none)?);
+        } else {
+            say_part(true);
+        }
+        return Ok(());
+    }
     let places = traces::TracePlaces::this_pc();
     let shell = traces::shell_for(&places);
     let run = g.yes && !g.dry_run;
@@ -2775,6 +3213,31 @@ fn orphans_backup_line(choice: &Choice, backup: bool) -> Option<&'static str> {
         )
 }
 
+/// The line that ends a clean of the folders of removed programs while some
+/// wait at Medium, or none when nothing waits.
+/// With `--level` given, `--medium` would clash with it, so the line names
+/// `--level medium` there.
+fn waiting_line(waiting: usize, level_given: bool) -> Option<String> {
+    (waiting > 0).then(|| {
+        format!(
+            "{} of removed programs {} at medium confidence. Take them: {}",
+            plural(waiting, "folder", "folders"),
+            if waiting == 1 { "waits" } else { "wait" },
+            if level_given {
+                "use --level medium instead of --level high"
+            } else {
+                "add --medium"
+            }
+        )
+    })
+}
+
+fn print_waiting_line(waiting: usize, level_given: bool) {
+    if let Some(line) = waiting_line(waiting, level_given) {
+        println!("{}", term::dim(&line));
+    }
+}
+
 /// The hint for the folders proven dead, which skip the backup a clean makes.
 fn dead_folders_line(dead: usize, backup: bool) -> String {
     let dead = plural(dead, "folder", "folders");
@@ -2871,21 +3334,34 @@ fn print_cleaned(done: &[Cleaned], freed: u64) {
 /// path is on it.
 fn cmd_protect(args: &ProtectArgs, g: &Global) -> Result<()> {
     let file = clean::protect::file_path()?;
-    let list = clean::protect::load_from(&file)?;
+    // A note behind a path makes its line name another folder; said on stderr before the list is used, the line keeps its meaning.
+    for listed in clean::protect::list_files().unwrap_or_else(|_| vec![file.clone()]) {
+        for note in clean::protect::note_problems(&listed) {
+            term::warn(&note);
+        }
+    }
+    // A person checks here whether a folder is safe: a list that cannot be used says so, as every removal does.
+    let list = clean::protect::load_for_removal()?;
+    // Run as another account, the signed-in user's list holds too: name every file the entries come from.
+    let files = clean::protect::list_files()?;
+    let shown = files
+        .iter()
+        .map(|f| f.display().to_string())
+        .collect::<Vec<_>>()
+        .join(" and ");
     let Some(path) = &args.check else {
         if g.json {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&json!({ "file": file, "entries": list.entries() }))?
+                serde_json::to_string_pretty(
+                    &json!({ "file": file, "files": files, "entries": list.entries() })
+                )?
             );
         } else if list.is_empty() {
             println!("Nothing is protected yet.");
             println!(
                 "{}",
-                term::dim(&format!(
-                    "Folders listed in {} are never cleaned.",
-                    file.display()
-                ))
+                term::dim(&format!("Folders listed in {shown} are never cleaned."))
             );
         } else {
             for e in list.entries() {
@@ -2895,9 +3371,8 @@ fn cmd_protect(args: &ProtectArgs, g: &Global) -> Result<()> {
             println!(
                 "{}",
                 term::dim(&format!(
-                    "{} protected, listed in {}",
-                    list.entries().len(),
-                    file.display()
+                    "{} protected, listed in {shown}",
+                    list.entries().len()
                 ))
             );
         }
@@ -2908,6 +3383,8 @@ fn cmd_protect(args: &ProtectArgs, g: &Global) -> Result<()> {
     }
     let answer = protect_check(&list, path);
     if g.json {
+        let mut answer = serde_json::to_value(&answer)?;
+        answer["files"] = json!(files);
         println!("{}", serde_json::to_string_pretty(&answer)?);
         return Ok(());
     }
@@ -2924,6 +3401,7 @@ fn cmd_protect(args: &ProtectArgs, g: &Global) -> Result<()> {
             println!("  {e}");
         }
     }
+    println!("{}", term::dim(&format!("Checked against {shown}.")));
     Ok(())
 }
 
@@ -3013,6 +3491,7 @@ fn print_trailer(prefix: &str, size: &str, reason: &str) {
 
 fn render_report(report: &ScanReport) {
     println!();
+    say_part(report.machine_only);
     if report.installed {
         println!(
             "{}  {}",
@@ -3070,12 +3549,19 @@ fn remove_from_report(
     remove_items(&selected, label, g).map(Some)
 }
 
+/// Say that a run under another account covers only a part of the PC.
+fn say_part(machine_only: bool) {
+    if machine_only {
+        term::warn(MACHINE_ONLY);
+    }
+}
+
 /// The leftovers a removal at `levels` acts on.
 pub(crate) fn selected_leftovers(report: &ScanReport, levels: &LevelOpts) -> Vec<Leftover> {
     let threshold = levels.threshold();
     report
         .all()
-        .filter(|l| l.confidence <= threshold)
+        .filter(|l| l.confidence <= threshold && l.protected.is_none())
         .cloned()
         .collect()
 }
@@ -3112,7 +3598,7 @@ fn would_remove_line(what: &str, backup: bool) -> String {
 
 /// Items were selected and none was tried: the question was answered no.
 fn declined(selected: usize, o: &DeletionOutcome, dry_run: bool) -> bool {
-    !dry_run && selected > 0 && o.attempted == 0
+    !dry_run && selected > 0 && o.attempted == 0 && o.kept == 0 && o.documents.is_empty()
 }
 
 fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<DeletionOutcome> {
@@ -3131,11 +3617,13 @@ fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<Deleti
             for item in &outcome.items {
                 println!("{}", item_line(item));
             }
+            print_documents(&outcome.documents);
+            let emptied = print_emptied(&outcome.emptied_parents, &outcome.emptied_keys);
             println!();
             println!(
                 "{}",
                 term::dim(&would_remove_line(
-                    &plural(selected.len(), "item", "items"),
+                    &plural(outcome.attempted + emptied, "item", "items"),
                     g.backup
                 ))
             );
@@ -3143,18 +3631,23 @@ fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<Deleti
         return Ok(outcome);
     }
 
+    // The folders and keys the removal empties go too, so the question names them.
+    let (folders, keys) = safety::would_empty(selected, ctx.keep_emptied_parents);
+    let mut emptied = 0;
     if !g.json {
+        print_documents(&documents::in_items(selected));
+        emptied = print_emptied(&folders, &keys);
         println!();
     }
     let question = if ctx.make_backups {
         format!(
             "Remove {}? Backups are kept for restore.",
-            plural(selected.len(), "item", "items")
+            plural(selected.len() + emptied, "item", "items")
         )
     } else {
         format!(
             "Remove {} permanently?",
-            plural(selected.len(), "item", "items")
+            plural(selected.len() + emptied, "item", "items")
         )
     };
     // Enter means yes while a backup is kept, and no when it is not.
@@ -3165,11 +3658,55 @@ fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<Deleti
         return Ok(DeletionOutcome::default());
     }
 
-    let outcome = safety::remove_leftovers(selected, label, &ctx)?;
+    let mut outcome = safety::remove_leftovers(selected, label, &ctx)?;
     if !g.json {
         print_outcome(&outcome);
     }
+    let question = g.documents_question(&outcome.documents);
+    if question.is_some_and(|q| term::confirm(&q, false)) {
+        let later = safety::remove_documents(selected, label, &ctx, &outcome)?;
+        print_outcome(&later);
+        outcome.absorb_documents(later);
+    }
     Ok(outcome)
+}
+
+/// Name the documents of a person's that a removal leaves, by themselves: how many, how big and which.
+fn print_documents(found: &[Document]) {
+    list_documents(found, "in a data folder stay");
+}
+
+fn list_documents(found: &[Document], what_of_them: &str) {
+    let Some(what) = documents::count_text(found) else {
+        return;
+    };
+    println!();
+    println!("{}", term::bold(&format!("{what} {what_of_them}")));
+    for d in found {
+        println!(
+            "  {}  {}",
+            d.path.display(),
+            term::dim(&util::human_size(d.bytes))
+        );
+    }
+}
+
+/// Name each folder and key that goes because the removal leaves it empty,
+/// before anything goes. Says how many there are.
+fn print_emptied(folders: &[PathBuf], keys: &[String]) -> usize {
+    let verb = term::dim("would remove");
+    for p in folders {
+        println!("  {verb}  {}  {}", p.display(), term::dim("emptied folder"));
+    }
+    for k in keys {
+        println!("  {verb}  {k}  {}", term::dim("emptied key"));
+    }
+    folders.len() + keys.len()
+}
+
+/// How many items stayed since they changed, for a line that counts what became of the rest.
+fn kept_part(kept: usize) -> Option<String> {
+    (kept > 0).then(|| format!("{kept} kept, {}", safety::CHANGED))
 }
 
 /// One item of a removal as a line of output.
@@ -3190,6 +3727,21 @@ fn item_line(item: &ItemOutcome) -> String {
             term::dim(e)
         ),
         ItemStatus::WouldRemove => format!("  {}  {}", term::dim("would remove"), item.path),
+        ItemStatus::Changed => format!(
+            "  {}  {}  {}",
+            term::dim("kept   "),
+            item.path,
+            term::dim(safety::CHANGED)
+        ),
+        ItemStatus::DocumentsKept(stay) => format!(
+            "  {}  {}  {}",
+            term::dim("kept   "),
+            item.path,
+            term::dim(&format!(
+                "only {}",
+                documents::count_text(stay).unwrap_or_default()
+            ))
+        ),
     }
 }
 
@@ -3197,28 +3749,29 @@ fn print_outcome(outcome: &DeletionOutcome) {
     for item in &outcome.items {
         println!("{}", item_line(item));
     }
+    // A dry run names the emptied folders and keys the real run removes.
+    let verb = if outcome.dry_run {
+        term::dim("would remove")
+    } else {
+        term::green("removed")
+    };
     for p in &outcome.emptied_parents {
         println!(
             "  {}  {}  {}",
-            term::green("removed"),
+            verb,
             p.display(),
             term::dim("emptied folder")
         );
     }
     for k in &outcome.emptied_keys {
-        println!(
-            "  {}  {}  {}",
-            term::green("removed"),
-            k,
-            term::dim("emptied key")
-        );
+        println!("  {}  {}  {}", verb, k, term::dim("emptied key"));
     }
     println!();
+    let emptied = outcome.emptied_parents.len() + outcome.emptied_keys.len();
     if outcome.dry_run {
-        println!("{} would be removed", outcome.attempted);
+        println!("{} would be removed", outcome.attempted + emptied);
         return;
     }
-    let emptied = outcome.emptied_parents.len() + outcome.emptied_keys.len();
     let mut parts = vec![format!("{} removed", outcome.deleted + emptied)];
     if outcome.skipped > 0 {
         parts.push(format!("{} already gone", outcome.skipped));
@@ -3226,6 +3779,8 @@ fn print_outcome(outcome: &DeletionOutcome) {
     if outcome.failed > 0 {
         parts.push(format!("{} failed", outcome.failed));
     }
+    parts.extend(kept_part(outcome.kept));
+    parts.extend(documents::count_text(&outcome.documents).map(|what| format!("{what} kept")));
     println!("{}", parts.join(", "));
     if outcome.failed > 0 && !safety::is_elevated() {
         println!(
@@ -3241,6 +3796,14 @@ fn print_outcome(outcome: &DeletionOutcome) {
     }
 }
 
+fn documents_json(found: &[Document]) -> serde_json::Value {
+    json!({
+        "count": found.len(),
+        "bytes": documents::bytes(found),
+        "paths": found.iter().map(|d| d.path.display().to_string()).collect::<Vec<_>>(),
+    })
+}
+
 pub(crate) fn removal_json(outcome: &Option<DeletionOutcome>) -> serde_json::Value {
     match outcome {
         None => json!(null),
@@ -3249,8 +3812,13 @@ pub(crate) fn removal_json(outcome: &Option<DeletionOutcome>) -> serde_json::Val
             "removed": o.deleted,
             "already_gone": o.skipped,
             "failed": o.failed,
+            "changed": o.kept,
+            // They are never part of the yes to the rest.
+            "documents": documents_json(&o.documents),
             "backup": o.backup_name,
             "permanent": o.permanent,
+            "emptied_folders": o.emptied_parents.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "emptied_keys": o.emptied_keys,
             "items": o.items.iter().map(|i| json!({
                 "path": i.path,
                 "status": match &i.status {
@@ -3259,6 +3827,8 @@ pub(crate) fn removal_json(outcome: &Option<DeletionOutcome>) -> serde_json::Val
                     ItemStatus::AlreadyGone => "gone",
                     ItemStatus::Failed(_) => "failed",
                     ItemStatus::WouldRemove => "would_remove",
+                    ItemStatus::Changed => "changed",
+                    ItemStatus::DocumentsKept(_) => "documents_kept",
                 },
                 "error": match &i.status { ItemStatus::Failed(e) => Some(e.as_str()), _ => None },
             })).collect::<Vec<_>>(),
@@ -3306,8 +3876,10 @@ fn resolve_target<'a>(
 /// Programs and Store apps side by side: an exact id (a program's registry
 /// id; an app's family, full or identity name), then an exact name, then a
 /// unique part of a name. A name both kinds answer to equally well is
-/// ambiguous; neither wins. Store apps signed as part of Windows and programs
-/// hidden from the list answer only to their exact id or name.
+/// ambiguous; neither wins. So is an id several entries have, in two hives or
+/// both views: its hive and view before it pick one (see `qualified_id`).
+/// Store apps signed as part of Windows and programs hidden from the list
+/// answer only to their exact id or name.
 pub(crate) fn resolve_any<'a>(
     programs: &'a [Program],
     packages: &'a [Package],
@@ -3319,19 +3891,22 @@ pub(crate) fn resolve_any<'a>(
             "give a name; an empty one would match everything".to_string(),
         ));
     }
-    let program_id = programs
+    let program_ids: Vec<&Program> = programs
         .iter()
-        .find(|p| p.id().eq_ignore_ascii_case(target));
+        .filter(|p| {
+            p.id().eq_ignore_ascii_case(target) || qualified_id(p).eq_ignore_ascii_case(target)
+        })
+        .collect();
     let app_id = packages.iter().find(|a| {
         [&a.family_name, &a.full_name, &a.name]
             .iter()
             .any(|id| id.eq_ignore_ascii_case(target))
     });
-    match (program_id, app_id) {
-        (Some(p), None) => return Ok(Resolved::Program(p)),
-        (None, Some(a)) => return Ok(Resolved::Store(a)),
-        (Some(p), Some(a)) => return Err(ambiguous(target, &[p], &[a])),
-        (None, None) => {}
+    match (program_ids.as_slice(), app_id) {
+        ([p], None) => return Ok(Resolved::Program(p)),
+        ([], Some(a)) => return Ok(Resolved::Store(a)),
+        ([], None) => {}
+        (ps, a) => return Err(ambiguous(target, programs, ps, a.as_slice())),
     }
 
     let exact: Vec<&Program> = programs
@@ -3345,7 +3920,9 @@ pub(crate) fn resolve_any<'a>(
     match (exact.as_slice(), exact_apps.as_slice()) {
         ([p], []) => return Ok(Resolved::Program(p)),
         ([], [a]) => return Ok(Resolved::Store(a)),
-        _ => {}
+        ([], []) => {}
+        // Two that answer to the exact name: a part of the name must not pick a third.
+        (ps, apps) => return Err(ambiguous(target, programs, ps, apps)),
     }
 
     let needle = target.to_lowercase();
@@ -3366,16 +3943,47 @@ pub(crate) fn resolve_any<'a>(
         ([], []) => Err(Resolve::NotFound),
         ([p], []) => Ok(Resolved::Program(p)),
         ([], [a]) => Ok(Resolved::Store(a)),
-        _ => Err(ambiguous(target, &subs, &sub_apps)),
+        _ => Err(ambiguous(target, programs, &subs, &sub_apps)),
     }
 }
 
-/// Every candidate for a name, each with the id that picks it.
-fn ambiguous(target: &str, programs: &[&Program], apps: &[&Package]) -> Resolve {
+/// A program's id with its hive and view before it, the form that picks one
+/// of several entries with the same id: `HKCU\Lumen_is1`, `HKLM\Lumen_is1`,
+/// `HKLM\WOW6432Node\Lumen_is1` for the 32-bit view.
+pub fn qualified_id(p: &Program) -> String {
+    let view = match p.source.view {
+        crate::model::RegistryView::Native64 => "",
+        crate::model::RegistryView::Wow6432 => "WOW6432Node\\",
+    };
+    format!("{}\\{view}{}", p.source.hive.short_name(), p.id())
+}
+
+/// The id that picks exactly this program among `programs`: its registry id,
+/// or `qualified_id` where another entry has the same one.
+pub(crate) fn picking_id<'a>(
+    p: &Program,
+    programs: impl IntoIterator<Item = &'a Program>,
+) -> String {
+    let same = programs
+        .into_iter()
+        .filter(|o| o.id().eq_ignore_ascii_case(p.id()))
+        .count();
+    if same > 1 {
+        qualified_id(p)
+    } else {
+        p.id().to_string()
+    }
+}
+
+/// Every candidate for a name, each with the id that picks it among `all`.
+fn ambiguous(target: &str, all: &[Program], programs: &[&Program], apps: &[&Package]) -> Resolve {
     let n = programs.len() + apps.len();
     let listing = programs
         .iter()
-        .map(|p| format!("  {}  {}", p.display_name, term::dim_err(p.id())))
+        .map(|p| {
+            let id = picking_id(p, all);
+            format!("  {}  {}", p.display_name, term::dim_err(&id))
+        })
         .chain(apps.iter().map(|a| {
             format!(
                 "  {} (Store app)  {}",
@@ -3426,6 +4034,49 @@ fn store_app_named<'a>(packages: &'a [Package], target: &str) -> Option<&'a Pack
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protect_and_its_check_refuse_a_list_that_cannot_be_used() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_command_test");
+        let file = dir.join(r"Oxidize\protected.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        crate::clean::protect::use_test_list(&file);
+        let g = Global::from_cli(&Cli::try_parse_from(["oxidize", "protect"]).unwrap());
+        let check = ProtectArgs {
+            check: Some(dir.join("Keep").display().to_string()),
+        };
+        let list = ProtectArgs { check: None };
+        for (lines, why) in [
+            (
+                "C:\\Keep\nWork\\Keep\n",
+                "is not a full path with a drive letter",
+            ),
+            (
+                "%OXIDIZE_NEVER_SET%\\Keep\n",
+                "names a variable that is not set",
+            ),
+            ("C:\\\n", "is a whole drive"),
+        ] {
+            std::fs::write(&file, lines).unwrap();
+            for args in [&check, &list] {
+                let e = cmd_protect(args, &g).unwrap_err().to_string();
+                assert!(e.starts_with("Nothing is removed: line "), "{e}");
+                assert!(e.contains(why), "{e}");
+            }
+        }
+        // A list that cannot be read: a folder where the file should be.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+        for args in [&check, &list] {
+            let e = cmd_protect(args, &g).unwrap_err().to_string();
+            assert!(e.contains("cannot be read"), "{e}");
+        }
+        // A good list as before.
+        std::fs::remove_dir_all(&file).unwrap();
+        std::fs::write(&file, format!("{}\n", dir.join("Keep").display())).unwrap();
+        assert!(cmd_protect(&check, &g).is_ok());
+        assert!(cmd_protect(&list, &g).is_ok());
+    }
     use crate::model::{Hive, LeftoverKind, RegistrySource, RegistryView};
     use crate::packages::fake::{package, FakePackageStore};
     use crate::safety::ItemOutcome;
@@ -3458,6 +4109,21 @@ mod tests {
         for name in ["Setup", "2024", "Media Player"] {
             assert!(refuse_wordless(name, &named(name, None)).is_ok());
         }
+    }
+
+    #[test]
+    fn a_clean_of_removed_programs_folders_ends_with_what_waits() {
+        assert_eq!(waiting_line(0, false), None);
+        assert_eq!(waiting_line(0, true), None);
+        let level = waiting_line(3, true).unwrap();
+        assert!(level.contains("--level medium") && !level.contains("--medium"));
+        let one = waiting_line(1, false).unwrap();
+        assert!(one.starts_with("1 folder ") && one.contains("waits") && one.ends_with("--medium"));
+        let two = waiting_line(2, false).unwrap();
+        assert!(
+            two.starts_with("2 folders ") && two.contains(" wait ") && two.ends_with("--medium")
+        );
+        assert!(!two.contains('\n'));
     }
 
     #[test]
@@ -3782,6 +4448,7 @@ mod tests {
             removal,
             error: None,
             left: 0,
+            end: uninstall::End::Ran,
         }
     }
 
@@ -3887,7 +4554,7 @@ mod tests {
             run("Orb media player", false, 2, None),
             run("9-Zap", true, 0, None),
         ];
-        let v = batch_json(&runs, false);
+        let v = batch_json(&runs, &[], false);
         let programs = v["programs"].as_array().expect("programs is an array");
         let order: Vec<&str> = programs
             .iter()
@@ -3906,7 +4573,16 @@ mod tests {
         assert_eq!(v["cancelled"], false);
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["cancelled", "failed", "programs", "uninstalled"]);
+        assert_eq!(
+            keys,
+            [
+                "cancelled",
+                "failed",
+                "programs",
+                "uninstalled",
+                "untouched"
+            ]
+        );
     }
 
     fn store_apps() -> Vec<Package> {
@@ -3923,6 +4599,71 @@ mod tests {
             Err(Resolve::NotFound) => panic!("{target} matched nothing"),
             Err(Resolve::Ambiguous(msg)) => panic!("{msg}"),
         }
+    }
+
+    #[test]
+    fn an_id_in_two_places_is_ambiguous_until_its_hive_and_view_say_which() {
+        let at = |hive, view| {
+            let mut p = program("Lumen", "Lumen_is1", None);
+            p.source = RegistrySource::new(hive, view);
+            p
+        };
+        let programs = vec![
+            at(Hive::LocalMachine, RegistryView::Native64),
+            at(Hive::CurrentUser, RegistryView::Native64),
+            at(Hive::LocalMachine, RegistryView::Wow6432),
+        ];
+        let Err(Resolve::Ambiguous(msg)) = resolve_any(&programs, &[], "Lumen_is1") else {
+            panic!("an id in three places picked one");
+        };
+        for id in [
+            r"HKLM\Lumen_is1",
+            r"HKCU\Lumen_is1",
+            r"HKLM\WOW6432Node\Lumen_is1",
+        ] {
+            assert!(msg.contains(id), "{msg}");
+        }
+        for (typed, hive, view) in [
+            (r"hkcu\lumen_is1", Hive::CurrentUser, RegistryView::Native64),
+            (
+                r"HKLM\Lumen_is1",
+                Hive::LocalMachine,
+                RegistryView::Native64,
+            ),
+            (
+                r"HKLM\WOW6432Node\Lumen_is1",
+                Hive::LocalMachine,
+                RegistryView::Wow6432,
+            ),
+        ] {
+            match resolve_any(&programs, &[], typed) {
+                Ok(Resolved::Program(p)) => {
+                    assert_eq!(p.source, RegistrySource::new(hive, view), "{typed}")
+                }
+                _ => panic!("{typed} did not pick one"),
+            }
+        }
+        // An id only one entry has still picks it, and its own id is enough to name it.
+        let one = vec![at(Hive::CurrentUser, RegistryView::Native64)];
+        assert!(matches!(
+            resolve_any(&one, &[], "Lumen_is1"),
+            Ok(Resolved::Program(_))
+        ));
+        assert_eq!(picking_id(&one[0], &one), "Lumen_is1");
+        assert_eq!(picking_id(&programs[1], &programs), r"HKCU\Lumen_is1");
+        // Two with the exact name do not let a part of it pick a third.
+        let mut helpers = vec![
+            program("Lumen Helper", "helper-a", None),
+            program("Lumen Helper", "helper-b", None),
+            program("Lumen Helper Tools", "helper-tools", None),
+        ];
+        for p in &mut helpers[..2] {
+            p.is_system_component = true;
+        }
+        assert!(matches!(
+            resolve_any(&helpers, &[], "Lumen Helper"),
+            Err(Resolve::Ambiguous(_))
+        ));
     }
 
     #[test]
@@ -4103,6 +4844,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn what_was_on_no_list_is_named_with_the_way_to_remove_it() {
+        let key = |c| Leftover::reg_key(Hive::CurrentUser, r"Software\Example", c, "x");
+        assert_eq!(unseen_line("Example", &[]), None);
+        assert_eq!(
+            unseen_line("Example", &[key(Confidence::High)]).unwrap(),
+            "1 item was not on the list before the removal and stays. Remove it: oxidize scan \"Example\" --remove"
+        );
+        let two = [key(Confidence::High), key(Confidence::Medium)];
+        assert!(unseen_line("Example", &two)
+            .unwrap()
+            .ends_with("--remove --medium"));
+    }
+
     fn outcome(dry_run: bool) -> complete::Outcome {
         let folder = Leftover::fs(
             LeftoverKind::Directory,
@@ -4133,17 +4888,20 @@ mod tests {
                 Vec::new()
             },
             would_end: Vec::new(),
+            would_stop: None,
             vendor: complete::VendorStep::Skip {
                 reason: "installed for this user only".to_string(),
             },
             uninstaller: None,
             report: ScanReport {
+                machine_only: false,
                 program_name: "Example Player".to_string(),
                 installed: false,
                 items: vec![folder.clone()],
             },
             selected: vec![folder],
             removal: (!dry_run).then(|| removed(1, 0, Some("2026-10-10 150000 Example Player"))),
+            unseen: Vec::new(),
             verdict: complete::Verdict {
                 nothing_left: !dry_run,
                 still_installed: dry_run,
@@ -4154,6 +4912,7 @@ mod tests {
             error: None,
             error_chain: None,
             refused: None,
+            end: uninstall::End::Ran,
             seconds: 1.234,
         }
     }
@@ -4240,6 +4999,34 @@ mod tests {
         assert_eq!(j["would_close"][0]["pid"], 100);
         assert!(j.get("nothing_left").is_none());
         assert!(j.get("closed").is_none());
+    }
+
+    #[test]
+    fn a_dry_run_as_json_names_the_folders_and_keys_it_would_empty() {
+        let p = program(
+            "Example Player",
+            "example-player",
+            Some(r"C:\x\uninstall.exe"),
+        );
+        let plan = uninstall::plan(&p, true).unwrap();
+        let mut out = outcome(true);
+        out.removal = Some(DeletionOutcome {
+            dry_run: true,
+            emptied_parents: vec![PathBuf::from(r"C:\Users\me\AppData\Local\Example")],
+            emptied_keys: vec![r"HKCU\SOFTWARE\Example".to_string()],
+            ..DeletionOutcome::default()
+        });
+        let j = complete_json(&p, &plan, &out, Confidence::High, true);
+        assert_eq!(
+            j["would_empty_folders"][0],
+            r"C:\Users\me\AppData\Local\Example"
+        );
+        assert_eq!(j["would_empty_keys"][0], r"HKCU\SOFTWARE\Example");
+        // The existing fields stay as they were.
+        assert_eq!(
+            j["would_remove"][0]["path"],
+            r"C:\Users\me\AppData\Local\ExamplePlayer"
+        );
     }
 
     #[test]
@@ -4348,6 +5135,12 @@ mod tests {
         left.left = 2;
         assert_eq!(left.failure(true).exit, exit::INCOMPLETE);
 
+        let mut declined = run("Example Player", true, 3, Some(DeletionOutcome::default()));
+        declined.left = 3;
+        declined.json["cancelled"] = json!(true);
+        let f = declined.failure(false);
+        assert_eq!((f.code, f.exit), ("cancelled", exit::CANCELLED));
+
         let mut stopped = run("Example Player", false, 0, None);
         stopped.error = Some("no uninstaller".into());
         let f = stopped.failure(true);
@@ -4367,12 +5160,15 @@ mod tests {
         }
     }
 
+    /// A folder for the apps' data that is not there.
+    const NO_DATA: &str = "no such folder";
+
     /// The fake store, a folder standing in for `%LOCALAPPDATA%` and a scan
     /// by name that finds one folder by the app's name.
     fn fake_env(store: &FakePackageStore, local_appdata: Option<PathBuf>) -> StoreEnv<'_> {
         StoreEnv {
             store,
-            local_appdata,
+            local_appdata: local_appdata.or_else(|| Some(PathBuf::from(NO_DATA))),
             scan_by_name: |target| {
                 vec![Leftover::fs(
                     crate::model::LeftoverKind::Directory,
@@ -4512,6 +5308,64 @@ mod tests {
         // Nothing closed, nothing to say.
         let quiet = ProgramRun::stopped_package(&notes, &anyhow::anyhow!("refused"), &[]);
         assert!(quiet.json.get("closed").is_none());
+    }
+
+    #[test]
+    fn a_store_apps_dry_run_names_the_stop_its_removal_would_stop_with() {
+        let local = local_appdata("dry_run_stop");
+        let notes = package("Vendor.Notes", "Notes");
+        let kept = local
+            .0
+            .join("Packages")
+            .join(&notes.family_name)
+            .join("LocalState");
+        std::fs::create_dir_all(&kept).unwrap();
+        let list = local.0.join(r"list\Oxidize\protected.txt");
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::fs::write(&list, kept.display().to_string()).unwrap();
+        crate::clean::protect::use_test_list(&list);
+        let store = FakePackageStore::new(notes_and_paint());
+        let env = StoreEnv {
+            scan_by_name: |_| Vec::new(),
+            ..fake_env(&store, Some(local.0.clone()))
+        };
+        let run = run_package(
+            &env,
+            &notes,
+            false,
+            false,
+            &LevelOpts::default(),
+            &unattended(true, false),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let stop = run.json["would_stop"]
+            .as_str()
+            .expect("the dry run names the stop");
+        assert!(
+            stop.to_lowercase()
+                .contains(&kept.display().to_string().to_lowercase()),
+            "{stop}"
+        );
+        assert_eq!(
+            Some(stop.to_string()),
+            package_stop(&notes, Some(&local.0)).map(|s| s.0)
+        );
+        assert!(store.removed.borrow().is_empty());
+
+        // Nothing listed in it: the field is there and empty.
+        std::fs::write(&list, "").unwrap();
+        let run = run_package(
+            &env,
+            &notes,
+            false,
+            false,
+            &LevelOpts::default(),
+            &unattended(true, false),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(run.json.get("would_stop"), Some(&serde_json::Value::Null));
     }
 
     #[test]
@@ -4657,8 +5511,14 @@ mod tests {
         let env = fake_env(&store, None);
 
         for app in [&engine, &windows_store] {
-            let err = remove_package(&store, app, &mut || -> Result<()> { panic!("closed") })
-                .unwrap_err();
+            let err = remove_package(
+                &store,
+                app,
+                Some(NO_DATA.as_ref()),
+                &[],
+                &mut || -> Result<()> { panic!("closed") },
+            )
+            .unwrap_err();
             assert!(format!("{err:#}").contains(" stays: "), "{err:#}");
         }
         // Even a batch that skipped planning stops at the removal.
@@ -4679,6 +5539,111 @@ mod tests {
             "2 of 2 Store apps did not uninstall cleanly"
         );
         assert!(store.removed.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_store_app_in_the_middle_that_takes_a_listed_folder_stops_the_batch() {
+        let dir = crate::backup::TestDir::new("oxidize_batch_listed_gone");
+        let keep = dir.join("Keep");
+        std::fs::create_dir_all(&keep).unwrap();
+        let list = dir.join("protected.txt");
+        std::fs::write(&list, format!("{}\n", keep.display())).unwrap();
+        crate::clean::protect::use_test_list(&list);
+        let apps = vec![
+            package("Vendor.Notes", "Notes"),
+            package("Vendor.Paint", "Paint"),
+            package("Vendor.Zip", "Zip"),
+        ];
+        let mut store = FakePackageStore::new(apps.clone());
+        store.takes = Some((apps[1].full_name.clone(), keep.clone()));
+        let env = fake_env(&store, None);
+        let batch: Vec<Step> = apps.iter().cloned().map(Step::Store).collect();
+        let keep_leftovers = How {
+            keep: true,
+            ..How::default()
+        };
+        let err = uninstall_batch(
+            &env,
+            &batch,
+            &keep_leftovers,
+            &LevelOpts::default(),
+            &unattended(false, true),
+        )
+        .unwrap_err();
+        // Notes and Paint were removed; Zip, after the listed folder went, never started.
+        assert_eq!(
+            *store.removed.borrow(),
+            [apps[0].full_name.clone(), apps[1].full_name.clone()]
+        );
+        assert_eq!(
+            format!("{err:#}"),
+            "1 of 3 Store apps did not uninstall cleanly, 1 not started"
+        );
+    }
+
+    #[test]
+    fn a_listed_folder_gone_wins_over_a_failed_removal_and_a_removed_app_counts_as_gone() {
+        let dir = crate::backup::TestDir::new("oxidize_store_listed_gone_failed");
+        let keep = dir.join("Keep");
+        std::fs::create_dir_all(&keep).unwrap();
+        let list = dir.join("protected.txt");
+        std::fs::write(&list, format!("{}\n", keep.display())).unwrap();
+        crate::clean::protect::use_test_list(&list);
+        let notes = package("Vendor.Notes", "Notes");
+        let mut store = FakePackageStore::new(vec![notes.clone()]);
+        store.takes = Some((notes.full_name.clone(), keep.clone()));
+        store.fail_with = Some("0x80073CFA, removal failed".to_string());
+        let err = remove_package(&store, &notes, Some(NO_DATA.as_ref()), &[], &mut || Ok(()))
+            .unwrap_err();
+        assert!(err.is::<uninstall::ProtectedGone>(), "{err:#}");
+        // Windows removed the app and the entry went with it: the app counts as gone, the run as failed.
+        let removed = FakePackageStore::new(Vec::new());
+        let env = fake_env(&removed, None);
+        let run = stopped_app(&env, &notes, &err, &[]);
+        assert!(run.gone);
+        assert!(run.failed(false));
+        assert_eq!(run.end, uninstall::End::ListedGone);
+        assert_eq!(run.json["still_installed"], false);
+        assert!(run
+            .error
+            .as_deref()
+            .unwrap()
+            .contains(&keep.display().to_string()));
+    }
+
+    #[test]
+    fn a_batch_as_json_names_the_steps_a_stop_left_untouched() {
+        let notes = package("Vendor.Notes", "Notes");
+        let gone = anyhow::Error::new(uninstall::ProtectedGone(vec![r"C:\Keep".to_string()]));
+        let stopped = ProgramRun::stopped_package(&notes, &gone, &[]);
+        assert_eq!(stopped.end, uninstall::End::ListedGone);
+        let zip = package("Vendor.Zip", "Zip");
+        let p = program("Paint", "Paint", Some(r"C:\Paint\uninstall.exe"));
+        let plan = uninstall::plan(&p, false).unwrap();
+        let left = [
+            Step::Program(Planned {
+                program: p.clone(),
+                plan: plan.clone(),
+            }),
+            Step::Store(zip.clone()),
+        ];
+        let v = batch_json(&[stopped], &left.iter().collect::<Vec<_>>(), false);
+        assert_eq!(v["failed"], 1);
+        assert_eq!(v["programs"].as_array().unwrap().len(), 1);
+        assert!(v["programs"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains(r"C:\Keep"));
+        let untouched = v["untouched"].as_array().unwrap();
+        assert_eq!(untouched.len(), 2);
+        assert_eq!(untouched[0]["kind"], "program");
+        assert_eq!(untouched[0]["program"]["display_name"], "Paint");
+        assert_eq!(untouched[0]["command"], plan.display());
+        assert_eq!(untouched[1]["kind"], "store");
+        assert_eq!(untouched[1]["program"]["family_name"], zip.family_name);
+        assert_eq!(untouched[1]["command"], package_command(&zip));
+        // Every batch has the field, empty when nothing was left out.
+        assert_eq!(batch_json(&[], &[], false)["untouched"], json!([]));
     }
 
     #[test]
@@ -4809,6 +5774,39 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_backup_still_counts_the_removed_app_as_gone() {
+        let local = local_appdata("refused");
+        let notes = package("Vendor.Notes", "Notes");
+        let folder = local.0.join("Packages").join(&notes.family_name);
+        std::fs::create_dir_all(folder.join("LocalState")).unwrap();
+        // A file where this test's backups folder goes, so no backup can be made.
+        let base = backup::backups_base().unwrap();
+        std::fs::create_dir_all(base.parent().unwrap()).unwrap();
+        std::fs::write(&base, b"").unwrap();
+        let _cleanup = backup::TestCleanup(vec![base.parent().unwrap().to_path_buf()]);
+        let store = FakePackageStore::new(notes_and_paint());
+        let env = StoreEnv {
+            scan_by_name: |_| Vec::new(),
+            ..fake_env(&store, Some(local.0.clone()))
+        };
+        let run = run_package(
+            &env,
+            &notes,
+            false,
+            false,
+            &LevelOpts::default(),
+            &unattended(false, true),
+            &mut Vec::new(),
+        )
+        .expect("Windows removed the app; the refused backup is part of the run");
+        assert!(folder.exists(), "nothing goes without its backup");
+        assert!(run.gone && run.failed(false));
+        assert_eq!(run.json["still_installed"], false);
+        assert!(run.json["error"].is_string());
+        assert_eq!(batch_json(&[run], &[], false)["uninstalled"], 1);
+    }
+
+    #[test]
     fn a_store_run_as_json_is_a_program_run_with_its_kind() {
         let store = FakePackageStore::new(notes_and_paint());
         let env = fake_env(&store, None);
@@ -4852,7 +5850,11 @@ mod tests {
         );
 
         // In a batch it sits next to the programs, with the same counts.
-        let v = batch_json(&[run, self::run("Orb media player", true, 0, None)], false);
+        let v = batch_json(
+            &[run, self::run("Orb media player", true, 0, None)],
+            &[],
+            false,
+        );
         let entries = v["programs"].as_array().unwrap();
         assert_eq!(entries[0]["kind"], "store");
         assert_eq!(entries[0]["failed"], false);
@@ -4921,12 +5923,55 @@ mod tests {
     fn a_listed_program_keeps_its_json_and_gains_a_kind_in_front() {
         let p = program("Belko", "BelkoSoftware Belko-Browser", Some("x.exe"));
         let before = serde_json::to_string_pretty(&p).unwrap();
-        let listed = serde_json::to_string_pretty(&Listed::Program(p)).unwrap();
+        let picked = qualified_id(&p);
+        let listed = serde_json::to_string_pretty(&Listed::Program(p.into())).unwrap();
         assert!(
             listed.starts_with("{\n  \"kind\": \"program\",\n"),
             "{listed}"
         );
-        assert_eq!(listed.replacen("\n  \"kind\": \"program\",", "", 1), before);
+        let added = format!(
+            ",\n  \"qualified_id\": {}",
+            serde_json::to_string(&picked).unwrap()
+        );
+        let listed = listed.replacen("\n  \"kind\": \"program\",", "", 1);
+        assert_eq!(listed.replacen(&added, "", 1), before);
+    }
+
+    #[test]
+    fn two_copies_with_one_id_are_listed_with_the_id_that_picks_each() {
+        let mut machine = program("Lumen", "Lumen_is1", Some("x.exe"));
+        machine.source = RegistrySource::new(Hive::LocalMachine, RegistryView::Native64);
+        let mut wow = machine.clone();
+        wow.source = RegistrySource::new(Hive::LocalMachine, RegistryView::Wow6432);
+        let mut user = machine.clone();
+        user.source = RegistrySource::new(Hive::CurrentUser, RegistryView::Native64);
+        let rows = list_rows(
+            vec![machine, wow, user],
+            Ok(Vec::new()),
+            &ListArgs {
+                filter: None,
+                system: false,
+                store: false,
+                sort: crate::cli::SortKey::Name,
+            },
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::to_value(&rows).unwrap();
+        let mut ids: Vec<&str> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["qualified_id"].as_str().unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            [
+                r"HKCU\Lumen_is1",
+                r"HKLM\Lumen_is1",
+                r"HKLM\WOW6432Node\Lumen_is1"
+            ]
+        );
     }
 
     #[test]
@@ -5002,7 +6047,7 @@ mod tests {
 
     #[test]
     fn programs_and_store_apps_sort_filter_and_count_together() {
-        let mut rows = vec![Listed::Program(program("Zinnia", "Zinnia", None))];
+        let mut rows = vec![Listed::Program(program("Zinnia", "Zinnia", None).into())];
         rows.extend(store_rows(
             &FakePackageStore::new(vec![
                 package("Vendor.Notes", "Notes"),
@@ -5012,7 +6057,7 @@ mod tests {
             .unwrap(),
             false,
         ));
-        rows.push(Listed::Program(program("belko", "belko", None)));
+        rows.push(Listed::Program(program("belko", "belko", None).into()));
         sort_rows(&mut rows, SortKey::Name);
         assert_eq!(
             row_names(&rows),
@@ -5040,9 +6085,10 @@ mod tests {
                 None,
                 false,
             ),
+            // A key of the test's own, not the user's Run key, in case the dry run ever removed.
             Leftover::reg_value(
                 Hive::CurrentUser,
-                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                format!(r"SOFTWARE\OxidizeDryRunTest{}\Run", std::process::id()),
                 "Example Player",
                 Confidence::Medium,
                 "autostart",
@@ -5094,6 +6140,21 @@ mod tests {
         let json = removal_json(&Some(outcome));
         assert_eq!(json["items"][0]["status"], "removed_after_restart");
         assert_eq!(json["removed"], 1);
+    }
+
+    #[test]
+    fn the_removal_json_names_the_emptied_vendor_folder_and_key() {
+        let outcome = DeletionOutcome {
+            attempted: 1,
+            deleted: 1,
+            emptied_parents: vec![PathBuf::from(r"C:\Program Files\Vendor")],
+            emptied_keys: vec![r"HKLM\SOFTWARE\Vendor".to_string()],
+            ..Default::default()
+        };
+        let j = removal_json(&Some(outcome));
+        assert_eq!(j["emptied_folders"][0], r"C:\Program Files\Vendor");
+        assert_eq!(j["emptied_keys"][0], r"HKLM\SOFTWARE\Vendor");
+        assert_eq!(j["removed"], 1);
     }
 
     #[test]
@@ -5192,6 +6253,7 @@ mod tests {
         let item = |path: &str, result: Result<(), String>| restore::RestoreItem {
             path: path.to_string(),
             result,
+            differs: None,
         };
         let mut items = vec![
             item(r"C:\Example\a.txt", Ok(())),
@@ -5202,6 +6264,23 @@ mod tests {
             dry_restore_summary(&items),
             "2 items would be restored, 1 failed"
         );
+        items[1].differs = Some(4);
+        assert_eq!(
+            dry_restore_summary(&items),
+            "2 items would be restored, 1 kept, different now"
+        );
+        // Only a yes to the question that names it replaces it.
+        let mut asked = Vec::new();
+        let mut answer = |yes: bool| {
+            replace_what_differs(&items, |q| {
+                asked.push(q.to_string());
+                yes
+            })
+        };
+        assert!(answer(false).is_empty());
+        assert_eq!(answer(true).into_iter().collect::<Vec<_>>(), [4]);
+        assert_eq!(asked.len(), 2);
+        assert!(asked[0].contains(r"C:\Example\b.txt"), "{asked:?}");
         items.remove(1);
         assert_eq!(dry_restore_summary(&items), "2 items would be restored");
     }
@@ -5241,5 +6320,88 @@ mod tests {
                 true
             )
         );
+    }
+
+    #[test]
+    fn a_store_app_with_documents_goes_only_after_their_own_yes() {
+        let local = crate::backup::TestDir::new("oxidize_store_documents_test");
+        let notes = notes_and_paint()[0].clone();
+        let data = local.join("Packages").join(&notes.family_name);
+        for name in ["LocalState", "TempState"] {
+            std::fs::create_dir_all(data.join(name)).unwrap();
+            std::fs::write(data.join(name).join("letter.docx"), "letter").unwrap();
+        }
+        let store = FakePackageStore::new(notes_and_paint());
+        let env = StoreEnv {
+            scan_by_name: |_| Vec::new(),
+            ..fake_env(&store, Some(local.to_path_buf()))
+        };
+        let levels = LevelOpts::default();
+        let run = |dry_run| {
+            let g = unattended(dry_run, true);
+            run_package(&env, &notes, false, false, &levels, &g, &mut Vec::new())
+        };
+        // The dry run counts them and says that they keep the app.
+        let dry = run(true).unwrap().json;
+        assert_eq!(dry["documents"]["count"], 1);
+        assert!(dry["would_stop"].as_str().unwrap().contains("letter.docx"));
+        // A yes to everything is not enough, and the app is not even closed.
+        let err = run(false).err().unwrap();
+        assert!(err.is::<DocumentsStop>(), "{err:#}");
+        assert!(store.removed.borrow().is_empty());
+
+        let mut g = unattended(false, true);
+        let with = Some(&*local as &std::path::Path);
+        assert!(g.agreed_app_documents(&notes, with, |_| true).is_empty());
+        (g.yes, g.json) = (false, false);
+        assert!(g.agreed_app_documents(&notes, with, |_| false).is_empty());
+        let agreed = g.agreed_app_documents(&notes, with, |q| q.contains("1 document"));
+        assert_eq!(agreed.len(), 1);
+        // An app that stays keeps running.
+        let closes = &mut || -> Result<()> { panic!("closed") };
+        remove_package(&store, &notes, with, &[], closes).unwrap_err();
+        // One that the app saves while it closes was not part of the yes.
+        let late = data.join("LocalState").join("late.odt");
+        let err = remove_package(&store, &notes, with, &agreed, &mut || {
+            std::fs::write(&late, "new")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.is::<DocumentsStop>(), "{err:#}");
+        assert!(store.removed.borrow().is_empty());
+        std::fs::remove_file(&late).unwrap();
+        // An app moved to another drive: its whole data folder is a link.
+        let paint = &notes_and_paint()[1];
+        let made = std::process::Command::new(system::system32("cmd.exe"))
+            .args(["/c", "mklink", "/J"])
+            .arg(local.join("Packages").join(&paint.family_name))
+            .arg(&data)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert!(documents_stop(paint, with, &[]).is_some());
+        // Without knowing where the apps' data lies nobody can say that there is none.
+        remove_package(&store, &notes, None, &agreed, &mut || Ok(())).unwrap_err();
+        remove_package(&store, &notes, with, &agreed, &mut || Ok(())).unwrap();
+        assert_eq!(store.removed.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_yes_to_everything_is_no_yes_to_documents() {
+        let found = [Document {
+            path: PathBuf::from("letter.odt"),
+            bytes: 6,
+            modified: None,
+        }];
+        let ask = |yes, json| {
+            let mut g = unattended(false, false);
+            (g.yes, g.json) = (yes, json);
+            g.documents_question(&found)
+        };
+        for (yes, json) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(ask(yes, json), None);
+        }
+        let asked = ask(false, false).unwrap();
+        assert!(asked.contains("1 document of your own"), "{asked}");
     }
 }

@@ -106,6 +106,21 @@ pub fn read_raw(hive: Hive, subpath: &str, name: &str) -> Option<RegValue<'stati
     open_read(hive, subpath)?.get_raw_value(name).ok()
 }
 
+/// The value, or why it cannot be read.
+pub fn read_raw_now(hive: Hive, subpath: &str, name: &str) -> io::Result<RegValue<'static>> {
+    open_now(hive, subpath)?.get_raw_value(name)
+}
+
+/// The key opened for reading, or why it cannot be.
+pub fn open_now(hive: Hive, subpath: &str) -> io::Result<RegKey> {
+    open_below(&predef(hive), subpath)
+}
+
+/// `sub` below `key`, in the 64-bit view.
+pub fn open_below(key: &RegKey, sub: &str) -> io::Result<RegKey> {
+    key.open_subkey_with_flags(sub, KEY_READ | KEY_WOW64_64KEY)
+}
+
 /// The value as text, for the two string types only. `REG_MULTI_SZ` keeps
 /// its entries apart with NUL bytes, which no string round-trips, so it goes
 /// back as raw bytes.
@@ -153,9 +168,14 @@ fn opt_u32(key: &RegKey, name: &str) -> Option<u32> {
 /// Build a [`Program`] from one Uninstall subkey. `None` for entries without
 /// a `DisplayName` (patches, components, stubs).
 fn read_program(source: RegistrySource, key_name: String, sub: &RegKey) -> Option<Program> {
-    let display_name = opt_string(sub, "DisplayName")?;
+    Some(read_entry(source, key_name, sub)).filter(|p| !p.display_name.is_empty())
+}
 
-    Some(Program {
+/// The entry as it is, one without a `DisplayName` with an empty name.
+fn read_entry(source: RegistrySource, key_name: String, sub: &RegKey) -> Program {
+    let display_name = opt_string(sub, "DisplayName").unwrap_or_default();
+
+    Program {
         registry_key: key_name,
         source,
         display_name,
@@ -172,7 +192,105 @@ fn read_program(source: RegistrySource, key_name: String, sub: &RegKey) -> Optio
         url_info_about: opt_string(sub, "URLInfoAbout"),
         is_windows_installer: opt_u32(sub, "WindowsInstaller").unwrap_or(0) == 1,
         is_system_component: opt_u32(sub, "SystemComponent").unwrap_or(0) == 1,
-    })
+    }
+}
+
+/// The entries without a name that record a folder. They are no programs to list, but what lies in their folder is somebody's.
+pub fn nameless_entries() -> Vec<Program> {
+    let mut entries = Vec::new();
+    for source in SOURCES {
+        if let Some(root) = open_read(source.hive, source.view.uninstall_base()) {
+            entries.extend(entries_in(&root, source).filter(|p| p.display_name.is_empty()));
+        }
+    }
+    entries.retain(|p| p.install_location.is_some() || p.uninstall_string.is_some());
+    entries
+}
+
+fn entries_in(root: &RegKey, source: RegistrySource) -> impl Iterator<Item = Program> + '_ {
+    root.enum_keys()
+        .filter_map(Result::ok)
+        .filter_map(move |key_name| {
+            let sub = root
+                .open_subkey_with_flags(&key_name, KEY_READ | KEY_WOW64_64KEY)
+                .ok()?;
+            Some(read_entry(source, key_name, &sub))
+        })
+}
+
+/// The programs other people installed for their own accounts on this PC.
+#[derive(Debug, Clone, Default)]
+pub struct OtherAccounts {
+    /// Each with the number of its account before its key, so that it is never taken for one of this account.
+    pub programs: Vec<Program>,
+    /// Somebody has an account here whose programs cannot be read: Windows has them open only while that person is signed in, and shows them only to an administrator.
+    pub unread: bool,
+}
+
+/// Is this the entry of another account? Such an entry only says whose a folder is; it is never listed or removed.
+pub fn of_another_account(p: &Program) -> bool {
+    p.registry_key.contains('\\')
+}
+
+/// Is `sid` the number of a person's account, not of one Windows runs its services under?
+pub(crate) fn is_a_persons(sid: &str) -> bool {
+    let sid = sid.to_ascii_uppercase();
+    sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")
+}
+
+/// Is `listed` this account's number `own`, or the second entry Windows keeps for it after its profile failed to load once?
+fn is_own_number(listed: &str, own: &str) -> bool {
+    let listed = listed.to_ascii_lowercase();
+    listed.strip_suffix(".bak").unwrap_or(&listed) == own.to_ascii_lowercase()
+}
+
+/// What Windows' own setup leaves behind has the profile of a person and is nobody's.
+fn is_a_setup_profile(profile: &std::path::Path) -> bool {
+    let name = profile
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase());
+    name.as_deref()
+        .and_then(|n| n.strip_prefix("defaultuser"))
+        .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Read what the other accounts have installed. `own` is this account's number.
+pub fn other_accounts(own: Option<&str>) -> OtherAccounts {
+    const LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+    let others = enum_subkeys(Hive::LocalMachine, LIST)
+        .into_iter()
+        .filter(|sid| is_a_persons(sid) && !own.is_some_and(|own| is_own_number(sid, own)))
+        .filter(|sid| {
+            let key = format!(r"{LIST}\{sid}");
+            read_string(Hive::LocalMachine, &key, "ProfileImagePath")
+                .map(|p| std::path::PathBuf::from(util::expand_env_vars(&p)))
+                .is_some_and(|p| p.is_dir() && !is_a_setup_profile(&p))
+        });
+    read_accounts(&RegKey::predef(HKEY_USERS), others)
+}
+
+fn read_accounts(users: &RegKey, sids: impl Iterator<Item = String>) -> OtherAccounts {
+    let source = RegistrySource::new(Hive::CurrentUser, RegistryView::Native64);
+    let mut found = OtherAccounts::default();
+    for sid in sids {
+        let read = KEY_READ | KEY_WOW64_64KEY;
+        let Ok(settings) = users.open_subkey_with_flags(&sid, read) else {
+            found.unread = true;
+            continue;
+        };
+        match settings.open_subkey_with_flags(source.view.uninstall_base(), read) {
+            Ok(root) => {
+                let named = entries_in(&root, source).filter(|p| !p.display_name.is_empty());
+                found.programs.extend(named.map(|mut p| {
+                    p.registry_key = format!(r"{sid}\{}", p.registry_key);
+                    p
+                }));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => found.unread = true,
+        }
+    }
+    found
 }
 
 /// Every installed program across the three sources, sorted by name.
@@ -207,6 +325,27 @@ pub fn enumerate_installed_programs(include_system: bool) -> Vec<Program> {
     programs
 }
 
+/// Every installed program, system components included, or an error when one of the three places cannot be read through. An entry that is gone again, or that this account may not open, is left out as in the list a person sees.
+pub fn read_installed_programs() -> io::Result<Vec<Program>> {
+    let mut programs = Vec::new();
+    for source in SOURCES {
+        let base = source.view.uninstall_base();
+        let root =
+            match predef(source.hive).open_subkey_with_flags(base, KEY_READ | KEY_WOW64_64KEY) {
+                Ok(root) => root,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+        for key_name in root.enum_keys() {
+            let key_name = key_name?;
+            if let Ok(sub) = root.open_subkey_with_flags(&key_name, KEY_READ | KEY_WOW64_64KEY) {
+                programs.extend(read_program(source, key_name, &sub));
+            }
+        }
+    }
+    Ok(programs)
+}
+
 /// Delete a key and everything beneath it. HKLM keys need elevation. The
 /// parent is opened in the 64-bit view first, so the key that goes is the key
 /// that was read: `RegDeleteTree` on its own follows the process's own view,
@@ -227,6 +366,24 @@ pub fn delete_key_tree(hive: Hive, subpath: &str) -> io::Result<()> {
             .delete_subkey_all(leaf),
         None => predef(hive).delete_subkey_all(subpath),
     }
+}
+
+/// What [`delete_key_tree`] refuses before it deletes anything: a shared key,
+/// or a parent that may not be written.
+pub fn check_deletable(hive: Hive, subpath: &str) -> io::Result<()> {
+    if is_shared_root_key(subpath) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to delete the shared key {}\\{subpath}",
+                hive.short_name()
+            ),
+        ));
+    }
+    if let Some((parent, _)) = subpath.rsplit_once('\\') {
+        predef(hive).open_subkey_with_flags(parent, KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY)?;
+    }
+    Ok(())
 }
 
 /// Keys no removal may take whole: a hive's own top level, any path with an
@@ -254,6 +411,10 @@ pub fn is_shared_root_key(subpath: &str) -> bool {
         r"SYSTEM\ControlSet001",
         r"SYSTEM\ControlSet001\Services",
     ];
+    #[cfg(test)]
+    if subpath.eq_ignore_ascii_case(&test_shared_key()) {
+        return true;
+    }
     let parts: Vec<&str> = subpath.split('\\').collect();
     // The 32-bit view of a shared key is shared too.
     let native = parts
@@ -267,6 +428,12 @@ pub fn is_shared_root_key(subpath: &str) -> bool {
         || SHARED
             .iter()
             .any(|k| k.eq_ignore_ascii_case(subpath) || k.eq_ignore_ascii_case(&native))
+}
+
+/// A key of this test run's own that is refused like a shared one, so no test reaches a real shared key.
+#[cfg(test)]
+pub(crate) fn test_shared_key() -> String {
+    format!(r"Software\OxidizeSharedKeyTest{}", std::process::id())
 }
 
 /// True only when the key is genuinely not there. A key we may not open is
@@ -312,6 +479,51 @@ pub fn value_exists(hive: Hive, subpath: &str, value_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_other_accounts_installed_is_read_or_said_to_be_unread() {
+        let root = r"Software\OxidizeOtherAccountsTest";
+        struct Gone(&'static str);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = predef(Hive::CurrentUser).delete_subkey_all(self.0);
+            }
+        }
+        let _gone = Gone(root);
+        let hkcu = predef(Hive::CurrentUser);
+        let (users, _) = hkcu.create_subkey(root).unwrap();
+        let entry = format!(r"mara\{}\quill", RegistryView::Native64.uninstall_base());
+        let (entry, _) = users.create_subkey(entry).unwrap();
+        entry.set_value("DisplayName", &"Quill").unwrap();
+        users.create_subkey("noel").unwrap();
+        let read = |sids: &[&str]| read_accounts(&users, sids.iter().map(|s| s.to_string()));
+        let found = read(&["mara", "noel"]);
+        assert!(!found.unread);
+        assert_eq!(found.programs.len(), 1);
+        assert_eq!(found.programs[0].registry_key, r"mara\quill");
+        assert!(of_another_account(&found.programs[0]));
+        // Not signed in: its settings are not open.
+        assert!(read(&["mara", "away"]).unread);
+    }
+
+    #[test]
+    fn only_the_account_of_a_person_counts_as_somebody() {
+        let own = "S-1-5-21-1-2-3-1001";
+        assert!(is_own_number(own, own) && is_own_number("S-1-5-21-1-2-3-1001.bak", own));
+        assert!(!is_own_number("S-1-5-21-1-2-3-1002.bak", own));
+        for (sid, person) in [
+            ("S-1-5-21-1-2-3-1001", true),
+            ("S-1-12-1-1-2-3-4", true),
+            ("S-1-5-18", false),
+            ("S-1-5-80-1-2-3", false),
+            ("S-1-5-82-1-2-3", false),
+        ] {
+            assert_eq!(is_a_persons(sid), person, "{sid}");
+        }
+        let setup = |name: &str| is_a_setup_profile(&std::path::Path::new("Users").join(name));
+        assert!(setup("defaultuser0") && setup("defaultuser100000"));
+        assert!(!setup("mara") && !setup("defaultuserin"));
+    }
 
     #[test]
     fn a_shared_or_empty_key_is_never_deleted_whole() {
@@ -453,7 +665,9 @@ mod tests {
         // Windows would read the empty last part as "everything in here".
         let err = delete_key_tree(Hive::CurrentUser, &format!(r"{test}\")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(delete_key_tree(Hive::CurrentUser, "").is_err());
+        // The whole hive is refused by the rule, asked by itself: a slip there would empty the user's HKCU.
+        assert!(is_shared_root_key(""));
+        assert!(check_deletable(Hive::CurrentUser, "").is_err());
         assert!(!key_absent(Hive::CurrentUser, &child));
 
         delete_key_tree(Hive::CurrentUser, &test).unwrap();

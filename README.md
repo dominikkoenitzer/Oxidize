@@ -16,7 +16,7 @@ under [Other ways to install](docs/install.md).
 
 To update, download the file again and replace the old one. Every release uses
 the same file names, so the links here always get the latest version.
-The latest version is 0.2.23; [CHANGELOG.md](CHANGELOG.md) lists what each
+The latest version is 0.2.24; [CHANGELOG.md](CHANGELOG.md) lists what each
 release changed.
 
 ## What it does
@@ -24,12 +24,24 @@ release changed.
 Windows' own uninstall leaves things around: registry keys, folders under
 AppData and ProgramData, settings in the user's folder, services, scheduled
 tasks, firewall rules, PATH entries that point nowhere. Oxidize closes whatever still runs from the
-program's folders, runs its uninstaller when one is needed, then finds those
-leftovers and removes them. A second scan ends the run with `Nothing left.` or
-a list of what is still there and why. A removal is permanent unless you ask
+program's folders, runs its uninstaller when one is needed, then removes the
+leftovers that were on the list you saw. A second scan ends the run with
+`Nothing left.` or a list of what is still there and why, with the command for
+anything that only showed up later. Every leftover is High, Medium or Low.
+High needs the program's name and a second proof that it is the program's:
+it lies in or points into the install folder, sits under the publisher's
+folder or key with the exact name, or names a file of the program. What is
+found by its name alone is Medium: listed for you to look at, never taken by
+default. So is an install folder that may hold files of your own, and a
+vendor's folder with anything in it that is not known to be the program's.
+What shares only a part of the program's name is Low, since it may be another
+program's. A removal takes High only, unless you add `--medium` or `--all`.
+Office documents, photos, films and sound in a data folder never go with the
+rest: they are named by themselves and need a yes of their own.
+A removal is permanent unless you ask
 for a backup: with `--backup`, or Back up before deleting turned on in the
-window, everything removed is backed up first and can be put back with one
-command.
+window, everything Oxidize removes is backed up first and can be put back with
+one command. A restore leaves what has changed since as it is.
 
 In the window, select a program and click Remove completely; with a backup,
 Undo puts back what was removed. From a terminal it is one command:
@@ -48,7 +60,7 @@ oxidize backups                  what earlier removals backed up
 oxidize restore <backup>         put a backup back
 oxidize clean                    temp files, crash dumps, caches, folders of removed programs
 oxidize clean --traces           recent items, jump lists, histories: a clean slate
-oxidize protect --check <path>   is this path kept out of every clean
+oxidize protect --check <path>   is this path kept out of every clean and every removal
 oxidize mcp                      let an AI assistant use Oxidize
 ```
 
@@ -63,8 +75,9 @@ gone. Every size is counted from the files themselves. For each category it
 says what would go and what stays, and why: changed in the last 7 days, in
 use by a running program, protected, needs administrator rights, the browser
 is running. `oxidize clean --yes` then cleans the safe set, which is
-temporary files, crash dumps, browser caches and folders of removed programs
-at high confidence. Every file is checked again right before it goes, and
+temporary files, crash dumps and browser caches. A removed program leaves only
+its name to match a folder by, so its folders are Medium and wait for you:
+`--orphans --medium` takes them. Every file is checked again right before it goes, and
 the run ends with what was freed per category and what stayed.
 
 ```

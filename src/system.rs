@@ -12,6 +12,8 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use winreg::RegValue;
 
 use crate::model::{environment_key, Hive, FIREWALL_RULES_KEY};
+
+mod links;
 use crate::registry;
 use crate::util;
 
@@ -55,6 +57,7 @@ pub enum Known {
     Windows,
     Profile,
     LocalAppData,
+    ProgramData,
 }
 
 /// Where Windows says `which` is, whatever the environment says. None when
@@ -67,6 +70,7 @@ pub fn known_folder(which: Known) -> Option<PathBuf> {
             Known::Windows => FOLDERID_Windows,
             Known::Profile => FOLDERID_Profile,
             Known::LocalAppData => FOLDERID_LocalAppData,
+            Known::ProgramData => FOLDERID_ProgramData,
         };
         known_path(&id)
     }
@@ -133,15 +137,17 @@ fn long_path_name(p: &Path) -> Option<PathBuf> {
 }
 
 /// Case-insensitive "is `p` inside `dir`" on string paths, each read by its
-/// long names.
+/// long names and with doubled separators read once, as Windows reads them.
 pub fn path_under(p: &Path, dir: &Path) -> bool {
     let norm = |x: &Path| {
-        long_path(x)
-            .to_string_lossy()
-            .to_lowercase()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_string()
+        crate::scanner::single_separators(
+            &long_path(x)
+                .to_string_lossy()
+                .to_lowercase()
+                .replace('/', "\\"),
+        )
+        .trim_end_matches('\\')
+        .to_string()
     };
     let (p, d) = (norm(p), norm(dir));
     !d.is_empty() && (p == d || p.starts_with(&format!("{d}\\")))
@@ -151,23 +157,99 @@ pub fn path_under(p: &Path, dir: &Path) -> bool {
 /// Games, the cloud folder, the Start menu, Program Files and the rest), where
 /// Windows says they are. A redirected Documents or a Desktop moved to a cloud
 /// folder is found where it really is, which the profile path plus a name
-/// would miss. Read once per process.
-pub fn known_folders() -> &'static [PathBuf] {
-    static FOLDERS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
-    FOLDERS.get_or_init(|| read_known_folders(KnownSet::All))
+/// would miss. Read anew each time: a folder can move while this runs.
+pub fn known_folders() -> Vec<PathBuf> {
+    read_known_folders(KnownSet::All)
 }
 
 /// The folders whose contents the user arranges by hand: Downloads and the
 /// desktops. A folder in there that a removal leaves empty is the user's.
-pub fn user_file_folders() -> &'static [PathBuf] {
-    static FOLDERS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
-    FOLDERS.get_or_init(|| read_known_folders(KnownSet::UserFiles))
+pub fn user_file_folders() -> Vec<PathBuf> {
+    read_known_folders(KnownSet::UserFiles)
+}
+
+/// An account of this PC, by its profile folder.
+pub struct Account {
+    pub profile: PathBuf,
+    /// Where its own settings put the folders Windows keeps for it. Empty while they are not loaded or may not be read.
+    pub moved: Vec<PathBuf>,
+}
+
+/// Every account with a profile on this PC. When Windows does not give the list, each folder beside this account's profile counts as one.
+pub fn account_profiles() -> Vec<Account> {
+    use crate::model::Hive;
+    const LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+    let listed: Vec<Account> = crate::registry::enum_subkeys(Hive::LocalMachine, LIST)
+        .into_iter()
+        .filter_map(|sid| {
+            let key = format!(r"{LIST}\{sid}");
+            let raw = crate::registry::read_string(Hive::LocalMachine, &key, "ProfileImagePath")?;
+            let profile = PathBuf::from(util::expand_env_vars(&raw));
+            profile.is_absolute().then(|| Account {
+                moved: moved_folders(&sid, &profile),
+                profile,
+            })
+        })
+        .collect();
+    if !listed.is_empty() {
+        return listed;
+    }
+    known_folder(Known::Profile)
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(|users| fs::read_dir(users).ok())
+        .into_iter()
+        .flat_map(|entries| entries.flatten())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| Account {
+            profile: e.path(),
+            moved: Vec::new(),
+        })
+        .collect()
+}
+
+/// The folders the account `sid` moved, from its settings while they are loaded.
+fn moved_folders(sid: &str, profile: &Path) -> Vec<PathBuf> {
+    let read = |key: &str| {
+        winreg::RegKey::predef(winreg::enums::HKEY_USERS).open_subkey(format!(r"{sid}\{key}"))
+    };
+    let shell = read(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
+        .map(|key| {
+            key.enum_values()
+                .filter_map(Result::ok)
+                .filter_map(|(_, value)| crate::registry::as_text(&value))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let cloud = read(r"Software\Microsoft\OneDrive")
+        .and_then(|key| key.get_value::<String, _>("UserFolder"))
+        .ok();
+    shell
+        .into_iter()
+        .chain(cloud)
+        .filter_map(|text| crate::scanner::guards::in_profile(&text, &profile.to_string_lossy()))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .collect()
+}
+
+/// The folders a person keeps files in, of every account of this PC: Documents, the desktop, Downloads, pictures, music, films and the cloud folders.
+pub fn persons_folders() -> Vec<PathBuf> {
+    let mut out = read_known_folders(KnownSet::Persons);
+    let cloud = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"];
+    out.extend(cloud.iter().filter_map(|v| crate::scanner::env_dir(v)));
+    for account in account_profiles() {
+        let named = crate::scanner::guards::PERSONS_FOLDERS;
+        out.extend(named.iter().map(|name| account.profile.join(name)));
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
 enum KnownSet {
     All,
     UserFiles,
+    Persons,
 }
 
 #[cfg(windows)]
@@ -227,7 +309,19 @@ fn read_known_folders(set: KnownSet) -> Vec<PathBuf> {
         FOLDERID_System,
         FOLDERID_SystemX86,
     ];
+    let persons = [
+        FOLDERID_Documents,
+        FOLDERID_Music,
+        FOLDERID_Pictures,
+        FOLDERID_Videos,
+        FOLDERID_SkyDrive,
+        FOLDERID_PublicDocuments,
+        FOLDERID_PublicMusic,
+        FOLDERID_PublicPictures,
+        FOLDERID_PublicVideos,
+    ];
     let ids: Vec<windows::core::GUID> = match set {
+        KnownSet::Persons => user_files.iter().chain(persons.iter()).copied().collect(),
         KnownSet::UserFiles => user_files.to_vec(),
         KnownSet::All => user_files.iter().chain(others.iter()).copied().collect(),
     };
@@ -251,6 +345,32 @@ pub fn in_windows_dir(p: &Path) -> bool {
     path_under(p, &windir())
 }
 
+/// Is nothing at `p`, as Windows says? A path it cannot look at, for want of
+/// rights or for any other reason, is not missing.
+pub fn is_missing(p: &Path) -> bool {
+    matches!(p.try_exists(), Ok(false))
+        && links::look(p, &disk_entry, &volume_available) == links::Look::Missing
+}
+
+/// "Not found" as Windows says it: no such file, no such folder. A network path that does not answer or a drive that is not ready cannot tell.
+fn not_found(e: &io::Error) -> bool {
+    if cfg!(windows) {
+        matches!(e.raw_os_error(), Some(2 | 3))
+    } else {
+        e.kind() == io::ErrorKind::NotFound
+    }
+}
+
+/// What the disk says of `p`, a link at its end not followed. A junction and a mounted folder are links here, as a symbolic link is.
+fn disk_entry(p: &Path) -> links::Entry {
+    match fs::symlink_metadata(p) {
+        Err(e) if not_found(&e) => links::Entry::NotFound,
+        Err(_) => links::Entry::Unreadable,
+        Ok(m) if m.file_type().is_symlink() => links::Entry::Link(fs::read_link(p).ok()),
+        Ok(_) => links::Entry::Plain,
+    }
+}
+
 /// Is the drive or share this path sits on mounted? A path on an unplugged
 /// drive is missing for now, not gone, and the setting works again once the
 /// drive is back.
@@ -268,16 +388,9 @@ pub fn command_exe(command: &str) -> Option<PathBuf> {
     let mut s = if expanded.starts_with('"') {
         util::split_command_line(&expanded).into_iter().next()?
     } else {
-        // Unquoted: Windows tries ever longer prefixes, so the program is
-        // the prefix that names a file on disk, and an `.exe` in its
-        // arguments is not part of it. With nothing on disk, a path with
-        // spaces runs up to and including the first `.exe` that ends a token.
-        // The scan runs over the original bytes, not a lower-cased copy, whose
-        // length can differ and shift the index.
-        match util::program_prefix_end(&expanded).or_else(|| util::exe_token_end(&expanded)) {
-            Some(i) => expanded[..i].to_string(),
-            None => unquoted_program(&expanded)?,
-        }
+        // The same split as the launch: unknown where the program ends is no program.
+        let i = util::program_prefix_end(&expanded)?;
+        expanded[..i].to_string()
     };
     s = s.trim_matches('"').to_string();
     if s.is_empty() {
@@ -309,21 +422,18 @@ pub fn command_exe(command: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// The program of an unquoted command line that names nothing on disk and
-/// has no `.exe` in it. With no space there is only the one token. With a
-/// space after a first token that has an extension, `C:\Gone\tool.cmd /x`,
-/// that token is the program. Otherwise the line could be a path with
-/// spaces in it, `C:\Program Files\Vendor\start.bat`, and cutting it at
-/// the first space would name `C:\Program`, which is missing for every such
-/// line: where the program ends is unknown, and unknown is not missing.
-fn unquoted_program(line: &str) -> Option<String> {
-    let line = line.trim();
-    let Some((first, _)) = line.split_once([' ', '\t']) else {
-        return (!line.is_empty()).then(|| line.to_string());
-    };
-    let has_extension = Path::new(first).extension().is_some();
-    let names_a_folder = first.contains(['\\', '/']);
-    (has_extension || !names_a_folder).then(|| first.to_string())
+/// `command_exe`, or where that is unknown every prefix that names a file: for claims that only ever protect.
+pub fn command_programs(command: &str) -> Vec<PathBuf> {
+    if let Some(exe) = command_exe(command) {
+        return vec![exe];
+    }
+    let expanded = util::expand_env_vars(command.trim());
+    expanded
+        .char_indices()
+        .filter(|&(_, c)| c == ' ' || c == '\t')
+        .filter_map(|(i, _)| command_exe(&expanded[..i]))
+        .filter(|p| p.is_file())
+        .collect()
 }
 
 const APP_PATHS_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";
@@ -617,6 +727,11 @@ pub struct TaskInfo {
 
 fn tasks_root() -> PathBuf {
     windir().join("System32").join("Tasks")
+}
+
+/// Where Windows keeps the definition of the task `name`, such as `\Vendor\Update`.
+pub fn task_file(name: &str) -> PathBuf {
+    tasks_root().join(name.trim_start_matches('\\'))
 }
 
 /// Every task except Microsoft's own, read from the Task Scheduler folder.
@@ -929,6 +1044,33 @@ pub fn running_exes() -> Vec<PathBuf> {
     out.sort();
     out.dedup();
     out
+}
+
+/// A running process.
+pub struct Process {
+    pub pid: u32,
+    /// The process that started it.
+    pub parent: Option<u32>,
+    /// Its image, when it can be read.
+    pub exe: Option<PathBuf>,
+    /// When it started, in seconds since 1970; 0 when that cannot be read.
+    pub start: u64,
+}
+
+/// Every running process. None when the list cannot be read: no list could be set up, or the one read lacks this process, which always runs.
+pub fn process_tree() -> Option<Vec<Process>> {
+    let sys = process_table()?;
+    let tree: Vec<_> = sys
+        .processes()
+        .iter()
+        .map(|(pid, p)| Process {
+            pid: pid.as_u32(),
+            parent: p.parent().map(|parent| parent.as_u32()),
+            exe: p.exe().map(Path::to_path_buf),
+            start: p.start_time(),
+        })
+        .collect();
+    crate::uninstall::wait::was_read(tree.iter().map(|p| p.pid), std::process::id()).then_some(tree)
 }
 
 /// Every running process with a known image path.
@@ -1257,9 +1399,210 @@ pub fn end_processes(_procs: &[crate::complete::Running]) -> Vec<crate::complete
     Vec::new()
 }
 
+/// Does this process run as the user signed in to this session, the owner of its shell? None when that cannot be told: no shell, or its owner cannot be read.
+#[cfg(windows)]
+pub fn runs_as_session_user() -> Option<bool> {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mine = token_user_sid(unsafe { GetCurrentProcess() })?;
+    let theirs = session_user_sid()?;
+    Some(mine == theirs)
+}
+
+#[cfg(not(windows))]
+pub fn runs_as_session_user() -> Option<bool> {
+    Some(true)
+}
+
+/// `%LOCALAPPDATA%` of the user signed in to this session, as Windows keeps it for that user's logon. None when it cannot be told.
+#[cfg(windows)]
+pub fn session_user_local_appdata() -> Option<PathBuf> {
+    let sid = session_user_sid()?;
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_USERS)
+        .open_subkey(format!(r"{sid}\Volatile Environment"))
+        .ok()?;
+    let dir: String = key.get_value("LOCALAPPDATA").ok()?;
+    let dir = PathBuf::from(dir);
+    dir.is_absolute().then_some(dir)
+}
+
+#[cfg(not(windows))]
+pub fn session_user_local_appdata() -> Option<PathBuf> {
+    None
+}
+
+/// The user of the process that owns this session's shell window.
+#[cfg(windows)]
+fn session_user_sid() -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+    unsafe {
+        let shell = GetShellWindow();
+        if shell.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(shell, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let sid = token_user_sid(process);
+        let _ = CloseHandle(process);
+        sid
+    }
+}
+
+/// The user of a process's token, written `S-1-5-21-...`.
+#[cfg(windows)]
+fn token_user_sid(process: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
+        GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        // Eight-byte words, so the TOKEN_USER at its start is aligned.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        let read = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            len,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        read.ok()?;
+        let sid = (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let authority = GetSidIdentifierAuthority(sid);
+        let count = GetSidSubAuthorityCount(sid);
+        if authority.is_null() || count.is_null() {
+            return None;
+        }
+        let value = (*authority)
+            .Value
+            .iter()
+            .fold(0u64, |a, b| (a << 8) | u64::from(*b));
+        let mut text = format!("S-1-{value}");
+        for i in 0..u32::from(*count) {
+            text.push_str(&format!("-{}", *GetSidSubAuthority(sid, i)));
+        }
+        Some(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Make `link` a junction to `to` by writing its reparse data: `mklink` refuses one that leads to a drive that is not there, also through another link.
+    #[cfg(windows)]
+    fn junction_unchecked(link: &Path, to: &Path) {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT: opens the folder itself.
+        const FOLDER_ITSELF: u32 = 0x0200_0000 | 0x0020_0000;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn DeviceIoControl(
+                device: *mut std::ffi::c_void,
+                code: u32,
+                input: *const u8,
+                input_len: u32,
+                output: *mut u8,
+                output_len: u32,
+                returned: *mut u32,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        let shown: Vec<u16> = to.as_os_str().encode_wide().collect();
+        let real: Vec<u16> = r"\??\"
+            .encode_utf16()
+            .chain(shown.iter().copied())
+            .collect();
+        let (real_len, shown_len) = (real.len() as u16 * 2, shown.len() as u16 * 2);
+        let mut data = Vec::new();
+        data.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+        // The four lengths and offsets, then both paths, each with its end mark.
+        for n in [
+            8 + real_len + 2 + shown_len + 2,
+            0,
+            0,
+            real_len,
+            real_len + 2,
+            shown_len,
+        ] {
+            data.extend(n.to_le_bytes());
+        }
+        for unit in real.iter().chain(&[0]).chain(&shown).chain(&[0]) {
+            data.extend(unit.to_le_bytes());
+        }
+        fs::create_dir(link).unwrap();
+        let folder = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FOLDER_ITSELF)
+            .open(link)
+            .unwrap();
+        let mut returned = 0;
+        let made = unsafe {
+            DeviceIoControl(
+                folder.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                data.as_ptr(),
+                data.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(made != 0, "{}", io::Error::last_os_error());
+    }
+
+    #[test]
+    fn a_path_through_a_junction_into_a_drive_that_is_not_there_is_not_missing() {
+        let root = crate::backup::TestDir::new("oxidize_missing_link_test");
+        fs::create_dir_all(&*root).unwrap();
+        // A drive letter that is not in use.
+        let free = ('D'..='Z')
+            .rev()
+            .map(|l| PathBuf::from(format!("{l}:\\")))
+            .find(|d| !d.exists())
+            .expect("a free drive letter");
+        let unplugged = root.join("Unplugged");
+        junction_unchecked(&unplugged, &free.join("Lumen"));
+        assert_eq!(fs::read_link(&unplugged).unwrap(), free.join("Lumen"));
+        assert!(!is_missing(&unplugged.join("lumen.exe")));
+        // A folder deleted on a drive that is there stays missing.
+        let gone = root.join("Gone");
+        fs::create_dir_all(&gone).unwrap();
+        let deleted = root.join("Deleted");
+        junction_unchecked(&deleted, &gone);
+        fs::remove_dir(&gone).unwrap();
+        assert!(is_missing(&deleted.join("lumen.exe")));
+        // A link to a link is followed to its end.
+        let chain = root.join("Chain");
+        junction_unchecked(&chain, &unplugged);
+        assert!(!is_missing(&chain.join("lumen.exe")));
+        let chain_gone = root.join("ChainGone");
+        junction_unchecked(&chain_gone, &deleted);
+        assert!(is_missing(&chain_gone.join("lumen.exe")));
+        // Two links that lead to each other: cannot tell.
+        let (a, b) = (root.join("LoopA"), root.join("LoopB"));
+        junction_unchecked(&a, &b);
+        junction_unchecked(&b, &a);
+        assert!(!is_missing(&a.join("lumen.exe")));
+        // A plain missing path.
+        assert!(is_missing(&root.join(r"Plain\lumen.exe")));
+    }
 
     #[test]
     fn a_rule_names_the_networks_it_is_limited_to() {

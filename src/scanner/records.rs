@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::{
-    exe_missing, is_exact_product, own_name_words, path_names_product, same_vendor, score_product,
+    exe_missing, is_exact_product, is_product_name, named_path_confidence, own_name_words,
+    path_names_product, same_vendor,
 };
 use crate::model::{Confidence, Hive, Leftover, LeftoverKind, ScanTarget};
 use crate::{registry, system};
@@ -57,18 +58,30 @@ struct Gone<'a> {
 }
 
 impl Gone<'_> {
+    #[cfg(test)]
     fn covers(&self, path: &str) -> bool {
-        let Some(p) = resolve(path) else {
-            return false;
-        };
+        self.level(path).is_some()
+    }
+
+    /// How sure it is that the file goes: High inside what goes, and for a
+    /// missing file as sure as its path is the program's.
+    fn level(&self, path: &str) -> Option<Confidence> {
+        let p = resolve(path)?;
         let inside = |list: &[PathBuf]| list.iter().any(|d| system::path_under(&p, d));
         if inside(self.others) {
-            return false;
+            return None;
         }
-        inside(self.dirs)
-            || inside(self.files)
-            || (exe_missing(&p) && path_names_product(&p, self.target))
+        if inside(self.dirs) || inside(self.files) {
+            return Some(Confidence::High);
+        }
+        (exe_missing(&p) && path_names_product(&p, self.target))
+            .then(|| named_path_confidence(&p, self.target))
     }
+}
+
+/// The least sure of the levels; none where one is none or there are none.
+fn least_sure(levels: impl Iterator<Item = Option<Confidence>>) -> Option<Confidence> {
+    levels.collect::<Option<Vec<_>>>()?.into_iter().max()
 }
 
 /// Every record of the current user that names a file `gone` covers.
@@ -97,13 +110,10 @@ pub(super) fn scan_windows_records(
     // One key per tray icon, the file in its `ExecutablePath`.
     for sub in registry::enum_subkeys(hive, NOTIFY_ICONS) {
         let key = format!(r"{NOTIFY_ICONS}\{sub}");
-        if registry::read_string(hive, &key, "ExecutablePath").is_some_and(|p| gone.covers(&p)) {
-            out.push(Leftover::reg_key(
-                hive,
-                key,
-                Confidence::High,
-                "tray icon settings of the program",
-            ));
+        let file = registry::read_string(hive, &key, "ExecutablePath");
+        if let Some(conf) = file.and_then(|p| gone.level(&p)) {
+            let why = "tray icon settings of the program";
+            out.push(Leftover::reg_key(hive, key, conf, why));
         }
     }
 
@@ -113,28 +123,18 @@ pub(super) fn scan_windows_records(
         let names_gone = registry::read_string(hive, &key, "")
             .and_then(|v| sound_device_file(&v).map(str::to_string))
             .and_then(|device_path| device_to_drive(&device_path))
-            .is_some_and(|p| gone.covers(&p));
-        if names_gone {
-            out.push(Leftover::reg_key(
-                hive,
-                key,
-                Confidence::High,
-                "the sound device chosen for the program",
-            ));
+            .and_then(|p| gone.level(&p));
+        if let Some(conf) = names_gone {
+            let why = "the sound device chosen for the program";
+            out.push(Leftover::reg_key(hive, key, conf, why));
         }
     }
 
     // Values named by the file's path.
     let mut by_name = |base: String, reason: &str, strip: fn(&str) -> &str| {
         for name in registry::enum_value_names(hive, &base) {
-            if gone.covers(strip(&name)) {
-                out.push(Leftover::reg_value(
-                    hive,
-                    base.clone(),
-                    name,
-                    Confidence::High,
-                    reason,
-                ));
+            if let Some(conf) = gone.level(strip(&name)) {
+                out.push(Leftover::reg_value(hive, base.clone(), name, conf, reason));
             }
         }
     };
@@ -204,12 +204,12 @@ pub(super) fn scan_windows_records(
             .map(String::as_str)
             .filter(|e| !e.is_empty())
             .collect();
-        if !entries.is_empty() && entries.iter().all(|e| gone.covers(e)) {
+        if let Some(conf) = least_sure(entries.iter().map(|e| gone.level(e))) {
             out.push(Leftover::reg_value(
                 hive,
                 SHORTCUT_HISTORY,
                 name,
-                Confidence::High,
+                conf,
                 "shortcut history of the program",
             ));
         }
@@ -265,13 +265,9 @@ fn walk_tiles(
             if child.is_dir() {
                 walk_tiles(hive, &child_key, &child, gone, depth + 1, budget, out);
             }
-        } else if gone.covers(&child.to_string_lossy()) {
-            out.push(Leftover::reg_key(
-                hive,
-                child_key,
-                Confidence::High,
-                "Start menu records of the program",
-            ));
+        } else if let Some(conf) = gone.level(&child.to_string_lossy()) {
+            let why = "Start menu records of the program";
+            out.push(Leftover::reg_key(hive, child_key, conf, why));
         } else {
             // Everything below a missing path is missing too, and a part
             // further down may name the product.
@@ -294,11 +290,11 @@ fn com_classes(hive: Hive, base: &str, gone: &Gone) -> Vec<Leftover> {
             .filter_map(|server| registry::read_string(hive, &format!(r"{key}\{server}"), ""))
             .filter_map(|command| system::command_exe(&command))
             .collect();
-        if !servers.is_empty() && servers.iter().all(|p| gone.covers(&p.to_string_lossy())) {
+        if let Some(conf) = least_sure(servers.iter().map(|p| gone.level(&p.to_string_lossy()))) {
             out.push(Leftover::reg_key(
                 hive,
                 key,
-                Confidence::High,
+                conf,
                 "a COM class that starts the program's file",
             ));
         }
@@ -345,27 +341,41 @@ impl AppIdPlaces {
 /// The records Windows keeps under the app id of a program that is gone.
 fn app_id_records(hive: Hive, places: &AppIdPlaces, target: &ScanTarget) -> Vec<Leftover> {
     let mut out = Vec::new();
+    // The vendor word is the proof here, and a guessed one proves nothing.
+    let sure = if target.publisher_guessed {
+        Confidence::Medium
+    } else {
+        Confidence::High
+    };
+    // An id whose product words are another installed program's name is that program's as much.
+    let sure_for = |id: &str| {
+        if app_id_names_another(id, target) {
+            Confidence::Medium
+        } else {
+            sure
+        }
+    };
     for (base, reason) in &places.keys {
         for id in registry::enum_subkeys(hive, base) {
             if app_id_is_programs(&id, target) {
                 out.push(Leftover::reg_key(
                     hive,
                     format!(r"{base}\{id}"),
-                    Confidence::High,
+                    sure_for(&id),
                     *reason,
                 ));
             }
         }
     }
     for sub in registry::enum_subkeys(hive, &places.tiles) {
-        if sub
+        if let Some(id) = sub
             .strip_prefix("W~")
-            .is_some_and(|id| app_id_is_programs(id, target))
+            .filter(|id| app_id_is_programs(id, target))
         {
             out.push(Leftover::reg_key(
                 hive,
                 format!(r"{}\{sub}", places.tiles),
-                Confidence::High,
+                sure_for(id),
                 "Start menu records of the program",
             ));
         }
@@ -373,17 +383,51 @@ fn app_id_records(hive: Hive, places: &AppIdPlaces, target: &ScanTarget) -> Vec<
     for base in &places.usage {
         for name in registry::enum_value_names(hive, base) {
             if app_id_is_programs(&name, target) {
+                let conf = sure_for(&name);
                 out.push(Leftover::reg_value(
                     hive,
                     base.clone(),
                     name,
-                    Confidence::High,
+                    conf,
                     "taskbar usage record of the program",
                 ));
             }
         }
     }
     out
+}
+
+/// Are the words of an app id, the vendor's and the noise left out, another
+/// installed program's name, or one that another installed program's name
+/// holds (see `rules::shared_name`)? The accents are taken off both sides, and an id
+/// with no word left that way is read by its words as they stand.
+fn app_id_names_another(id: &str, target: &ScanTarget) -> bool {
+    let fold = |w: &String| super::rules::fold(w);
+    let own: Vec<String> = id_words(&target.display_name).iter().map(fold).collect();
+    let publisher: Vec<String> = target.publisher_tokens.iter().map(fold).collect();
+    let all: Vec<String> = id_words(id).iter().map(fold).collect();
+    let words: Vec<String> = all
+        .iter()
+        .filter(|w| !publisher.contains(w))
+        .filter(|w| !crate::util::is_stopword(w) || own.contains(w))
+        .filter(|w| !super::rules::is_version(w) || own.contains(w))
+        .cloned()
+        .collect();
+    let words = if words.is_empty() { all } else { words };
+    super::rules::shared_name(
+        &words.join(" "),
+        &target.display_name,
+        &target.namesakes,
+        &target.kin_namesakes,
+        &target.publisher_tokens,
+    )
+}
+
+fn id_words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// An app id such as `com.brightway.lumen.windows`: dotted words, one of
@@ -404,9 +448,9 @@ fn app_id_is_programs(id: &str, target: &ScanTarget) -> bool {
     }
     let words: Vec<String> = id.split('.').map(str::to_lowercase).collect();
     let is_vendor = |w: &String| target.publisher_tokens.contains(w);
-    let product = words.iter().position(|w| {
-        !is_vendor(w) && matches!(score_product(w, target), Some((Confidence::High, _)))
-    });
+    let product = words
+        .iter()
+        .position(|w| !is_vendor(w) && is_product_name(w, target));
     product.is_some_and(|i| {
         words
             .iter()
@@ -971,6 +1015,33 @@ mod tests {
     }
 
     #[test]
+    fn an_app_id_read_with_a_guessed_vendor_waits_for_the_user() {
+        let root = format!(r"Software\OxidizeGuessedAppId{}", std::process::id());
+        let places = AppIdPlaces {
+            keys: vec![(format!(r"{root}\keys"), "records of the program")],
+            tiles: format!(r"{root}\tiles"),
+            usage: Vec::new(),
+        };
+        let (key, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .create_subkey(format!(r"{root}\keys\Backup.Wizard"))
+            .unwrap();
+        drop(key);
+        let snap = super::super::Snapshot::with_programs(Vec::new());
+        let guessed = super::super::name_only_target_with("Backup Wizard", None, &snap);
+        let given = super::super::name_only_target_with("Backup Wizard", Some("Backup"), &snap);
+        let found = |t: &ScanTarget| -> Vec<Confidence> {
+            app_id_records(Hive::CurrentUser, &places, t)
+                .iter()
+                .map(|l| l.confidence)
+                .collect()
+        };
+        let (guessed, given) = (found(&guessed), found(&given));
+        let _ = registry::delete_key_tree(Hive::CurrentUser, &root);
+        assert_eq!(guessed, [Confidence::Medium]);
+        assert_eq!(given, [Confidence::High]);
+    }
+
+    #[test]
     fn an_app_id_names_the_program_by_product_and_vendor() {
         let target = super::super::name_target("Lumen", Some("Brightway Labs"));
         assert!(app_id_is_programs("com.brightway.lumen.windows", &target));
@@ -987,6 +1058,25 @@ mod tests {
         assert!(!app_id_is_programs("Brightway.Lumen_x1y2z3!App", &target));
         assert!(!app_id_is_programs(r"C:\Apps\brightway.lumen.exe", &target));
         assert!(!app_id_is_programs("BrightwayLumen", &target));
+    }
+
+    #[test]
+    fn an_app_id_beside_a_namesake_with_accents_or_in_short_words_names_another() {
+        // The namesakes as `namesakes` now hands them: found without accents, or by a short name's words.
+        for (name, stays, id) in [
+            ("Go", "Go Studio", "com.brightway.go"),
+            ("Lumén", "Lumen Viewer", "com.brightway.lumen"),
+            ("Lumen", "Lumén Studio", "com.brightway.lumen"),
+        ] {
+            let mut target = super::super::name_target(name, Some("Brightway Labs"));
+            target.namesakes = vec![stays.to_string()];
+            target.kin_namesakes = vec![stays.to_string()];
+            target.name_in_use = true;
+            assert!(app_id_names_another(id, &target), "{name} beside {stays}");
+        }
+        // Alone, the id stays the program's.
+        let alone = super::super::name_target("Go", Some("Brightway Labs"));
+        assert!(!app_id_names_another("com.brightway.go", &alone));
     }
 
     #[test]
@@ -1128,7 +1218,9 @@ mod tests {
             vendor_file(&gone, Some(&*downloads)),
             Some(VendorFile::Removed)
         ));
-        let Some(letter) = ('M'..='Z').find(|l| !Path::new(&format!("{l}:\\")).exists()) else {
+        // A letter Windows has no drive for, told without a probe that would reconnect a mapped drive.
+        let used = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+        let Some(letter) = ('M'..='Z').find(|l| used & (1 << (*l as u8 - b'A')) == 0) else {
             return;
         };
         let away = PathBuf::from(format!(r"{letter}:\Setup\QuillmarkSetup.exe"));

@@ -10,11 +10,13 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::model::{Confidence, Hive, Leftover, LeftoverKind, Program};
-use crate::scanner;
+use crate::model::{Confidence, Hive, Leftover, LeftoverKind, Package, Program};
+use crate::reach::Reach;
+use crate::scanner::{self, again::Seen};
 use crate::system;
 use crate::util::{self, normalize, significant_tokens};
 
@@ -32,6 +34,8 @@ pub struct OrphanReport {
     pub folders: Vec<OrphanFolder>,
     /// References to files that no longer exist. Safe to remove.
     pub dangling: Vec<Leftover>,
+    /// The run is not under the account that is signed in, so what belongs to an account is left out.
+    pub machine_only: bool,
 }
 
 /// Everything installed programs are known to own.
@@ -43,6 +47,20 @@ struct Claims {
 
 impl Claims {
     fn build(programs: &[Program]) -> Self {
+        let mut claims = Self::of(programs);
+        // Running processes own their folders too.
+        for exe in system::running_exes() {
+            if let Some(dir) = exe.parent() {
+                if !scanner::is_kept_folder(dir) {
+                    claims.dirs.push(dir.to_path_buf());
+                }
+            }
+        }
+        claims
+    }
+
+    /// What `programs` own by their entries.
+    fn of(programs: &[Program]) -> Self {
         let mut dirs = Vec::new();
         let mut words = HashSet::new();
         let mut names = HashSet::new();
@@ -50,7 +68,7 @@ impl Claims {
         // not claim everything under it.
         let mut push_dir = |s: &str| {
             let p = PathBuf::from(util::expand_env_vars(s.trim().trim_matches('"')));
-            if !p.as_os_str().is_empty() && !scanner::is_protected_path(&p) {
+            if !p.as_os_str().is_empty() && !scanner::is_kept_folder(&p) {
                 dirs.push(p);
             }
         };
@@ -62,7 +80,7 @@ impl Claims {
                 .into_iter()
                 .flatten()
             {
-                if let Some(exe) = system::command_exe(cmd) {
+                for exe in system::command_programs(cmd) {
                     if let Some(dir) = exe.parent() {
                         push_dir(&dir.to_string_lossy());
                     }
@@ -89,14 +107,6 @@ impl Claims {
                         .into_iter()
                         .filter(|t| t.len() >= 4),
                 );
-            }
-        }
-        // Running processes own their folders too.
-        for exe in system::running_exes() {
-            if let Some(dir) = exe.parent() {
-                if !scanner::is_protected_path(dir) {
-                    dirs.push(dir.to_path_buf());
-                }
             }
         }
         Claims { dirs, words, names }
@@ -133,6 +143,22 @@ impl Claims {
     }
 }
 
+/// Does one of these programs or Store apps claim the folder?
+pub fn claimed_by(folder: &Path, programs: &[Program], apps: &[Package]) -> bool {
+    let mut claims = Claims::of(programs);
+    for app in apps {
+        for name in [Some(&app.display_name), app.publisher.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            claims.names.insert(normalize(name));
+            let words = significant_tokens(name).into_iter();
+            claims.words.extend(words.filter(|t| t.len() >= 4));
+        }
+    }
+    claims.owns(folder)
+}
+
 fn orphan_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut push = |p: Option<PathBuf>| {
@@ -159,9 +185,17 @@ fn modified_date(p: &Path) -> Option<String> {
 
 /// Folders under the usual roots that no installed program claims.
 pub fn unclaimed_folders(programs: &[Program]) -> Vec<OrphanFolder> {
-    let claims = Claims::build(programs);
+    unclaimed_below(orphan_roots(), programs)
+}
+
+fn unclaimed_below(roots: Vec<PathBuf>, programs: &[Program]) -> Vec<OrphanFolder> {
+    scanner::forget_guards();
+    let mut programs = programs.to_vec();
+    programs.extend(scanner::read_other_accounts().programs);
+    programs.extend(scanner::read_nameless());
+    let claims = Claims::build(&programs);
     let mut out = Vec::new();
-    for root in orphan_roots() {
+    for root in roots {
         let Ok(entries) = std::fs::read_dir(&root) else {
             continue;
         };
@@ -188,16 +222,18 @@ pub fn unclaimed_folders(programs: &[Program]) -> Vec<OrphanFolder> {
             });
         }
     }
+    let reach = Reach::now();
+    out.retain(|f| !reach.leaves_out_folder(&f.path));
     out.sort_by_key(|f| std::cmp::Reverse(f.size_bytes));
     out
 }
 
 /// A missing folder counts, unless its parent is there and is neither a drive root nor in `roots`.
 fn path_folder_gone(dir: &Path, roots: &[PathBuf]) -> bool {
-    if !dir.is_absolute() || dir.exists() || !system::volume_available(dir) {
+    if !dir.is_absolute() || !system::is_missing(dir) || !system::volume_available(dir) {
         return false;
     }
-    let Some(parent) = dir.parent().filter(|p| p.exists()) else {
+    let Some(parent) = dir.parent().filter(|p| !system::is_missing(p)) else {
         return true;
     };
     // The same folder may be spelled with slashes, dots or a short name.
@@ -224,12 +260,11 @@ pub fn dangling_references() -> Vec<Leftover> {
             if !path_folder_gone(&dir, &roots) {
                 continue;
             }
-            out.push(Leftover::path_entry(
-                hive,
-                entry,
-                Confidence::High,
-                "folder does not exist",
-            ));
+            if hive == Hive::LocalMachine && per_user(&entry) {
+                continue;
+            }
+            let item = Leftover::path_entry(hive, entry, Confidence::High, "folder does not exist");
+            out.push(while_gone(item, &dir));
         }
     }
 
@@ -252,14 +287,18 @@ pub fn dangling_references() -> Vec<Leftover> {
             let Some(exe) = system::command_exe(&data) else {
                 continue;
             };
-            if exe.is_absolute() && !exe.exists() && system::volume_available(&exe) {
-                out.push(Leftover::reg_value(
+            if *hive == Hive::LocalMachine && per_user(&data) {
+                continue;
+            }
+            if exe.is_absolute() && system::is_missing(&exe) && system::volume_available(&exe) {
+                let item = Leftover::reg_value(
                     *hive,
                     *base,
                     name,
                     Confidence::High,
                     "autostart, file does not exist",
-                ));
+                );
+                out.push(while_gone(item, &exe));
             }
         }
     }
@@ -267,42 +306,77 @@ pub fn dangling_references() -> Vec<Leftover> {
     for svc in system::services() {
         let Some(exe) = &svc.exe else { continue };
         if exe.is_absolute()
-            && !exe.exists()
+            && system::is_missing(exe)
             && system::volume_available(exe)
             && !system::in_windows_dir(exe)
         {
-            out.push(Leftover::service(
+            let item = Leftover::service(
                 svc.name,
                 &exe.to_string_lossy(),
                 Confidence::High,
                 "file does not exist",
-            ));
+            );
+            out.push(while_gone(item, exe));
         }
     }
 
     for task in system::scheduled_tasks() {
         let Some(exe) = &task.exe else { continue };
-        if exe.is_absolute()
-            && !exe.exists()
-            && system::volume_available(exe)
-            && !system::in_windows_dir(exe)
-        {
-            out.push(Leftover::task(
+        if task_gone(&task) {
+            let item = Leftover::task(
                 task.name,
                 &exe.to_string_lossy(),
                 Confidence::High,
                 "file does not exist",
-            ));
+            );
+            out.push(while_gone(item, exe));
         }
     }
 
+    let reach = Reach::now();
+    out.retain(|l| !reach.leaves_out(l));
     out
+}
+
+/// `item`, which goes only while `gone` is not there: it is looked at once more right before.
+fn while_gone(mut item: Leftover, gone: &std::path::Path) -> Leftover {
+    item.seen = Some(Arc::new(Seen::of_gone(gone.to_path_buf())));
+    item
+}
+
+/// Does a command or folder of the whole machine name a per-user folder? Windows expands it for each account, so it can be there for another one.
+fn per_user(raw: &str) -> bool {
+    const PER_USER: &[&str] = &[
+        "%localappdata%",
+        "%appdata%",
+        "%userprofile%",
+        "%homepath%",
+        "%temp%",
+        "%tmp%",
+        "%username%",
+        // Also %OneDriveConsumer% and %OneDriveCommercial%.
+        "%onedrive",
+    ];
+    let raw = raw.to_lowercase();
+    PER_USER.iter().any(|v| raw.contains(v))
+}
+
+/// Is the file a task runs gone? A command in a per-user folder is expanded
+/// for the task's own account, which may be another user's, so it never is.
+fn task_gone(task: &system::TaskInfo) -> bool {
+    let Some(exe) = &task.exe else { return false };
+    !task.command.as_deref().is_some_and(per_user)
+        && exe.is_absolute()
+        && system::is_missing(exe)
+        && system::volume_available(exe)
+        && !system::in_windows_dir(exe)
 }
 
 pub fn sweep(programs: &[Program]) -> OrphanReport {
     OrphanReport {
         folders: unclaimed_folders(programs),
         dangling: dangling_references(),
+        machine_only: Reach::now().machine_only(),
     }
 }
 
@@ -342,6 +416,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
+    }
+
+    #[test]
+    fn a_run_by_another_account_lists_no_folder_of_an_account() {
+        let base = scratch("reach");
+        let roots = || vec![base.0.join("mara"), base.0.join("shared")];
+        for root in roots() {
+            std::fs::create_dir_all(root.join("Zzquillmark")).unwrap();
+        }
+        assert_eq!(unclaimed_below(roots(), &[]).len(), 2);
+        let _run = crate::reach::test_machine_only(vec![base.0.join("mara")]);
+        let found = unclaimed_below(roots(), &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, base.0.join("shared").join("Zzquillmark"));
+    }
+
+    #[test]
+    fn a_command_of_the_whole_machine_in_a_per_user_folder_may_be_another_accounts() {
+        assert!(per_user(r#""%LocalAppData%\Harbor\harbor.exe" /quiet"#));
+        assert!(per_user(r"%USERPROFILE%\bin"));
+        assert!(!per_user(r"%ProgramFiles%\Harbor\harbor.exe"));
+    }
+
+    #[test]
+    fn a_task_run_from_a_users_own_folder_is_never_gone() {
+        let raw = r"%LOCALAPPDATA%\oxidize_orphans_task_gone\Updater.exe";
+        let task = system::TaskInfo {
+            name: r"\Example Updater Task-S-1-5-21-1".to_string(),
+            file: PathBuf::new(),
+            command: Some(raw.to_string()),
+            exe: Some(PathBuf::from(util::expand_env_vars(raw))),
+        };
+        assert!(!task.exe.as_ref().unwrap().exists());
+        assert!(!task_gone(&task));
+        for raw in [
+            r"C:\Users\%USERNAME%\oxidize_orphans_task_gone\Updater.exe",
+            r"%OneDriveCommercial%\oxidize_orphans_task_gone\Updater.exe",
+        ] {
+            let other = system::TaskInfo {
+                command: Some(raw.to_string()),
+                exe: Some(std::env::temp_dir().join(r"oxidize_orphans_task_gone\Updater.exe")),
+                ..task.clone()
+            };
+            assert!(!task_gone(&other), "{raw}");
+        }
+        let machine = system::TaskInfo {
+            command: None,
+            exe: Some(std::env::temp_dir().join(r"oxidize_orphans_task_gone\Updater.exe")),
+            ..task
+        };
+        assert!(task_gone(&machine));
     }
 
     #[test]
@@ -398,5 +523,48 @@ mod tests {
         std::fs::create_dir_all(&tools).unwrap();
         assert!(!path_folder_gone(&root.0.join("sdk"), &[]));
         assert!(!path_folder_gone(&tools, std::slice::from_ref(&root.0)));
+    }
+
+    /// A folder the current user may not look into, opened again when the test ends.
+    struct Locked(PathBuf);
+
+    impl Locked {
+        fn new(dir: &Path) -> Locked {
+            let user = std::env::var("USERNAME").unwrap();
+            let out = std::process::Command::new("icacls")
+                .arg(dir)
+                .args(["/deny", &format!("{user}:(OI)(CI)(RX)")])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            Locked(dir.to_path_buf())
+        }
+    }
+
+    impl Drop for Locked {
+        fn drop(&mut self) {
+            let user = std::env::var("USERNAME").unwrap_or_default();
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.0)
+                .args(["/remove:d", &user])
+                .output();
+        }
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_looked_at_is_not_missing() {
+        let root = crate::backup::TestDir::new("oxidize_orphans_denied_test");
+        let locked = root.join("Locked");
+        std::fs::create_dir_all(locked.join("Tools")).unwrap();
+        std::fs::write(locked.join(r"Tools\app.exe"), b"MZ").unwrap();
+        let _lock = Locked::new(&locked);
+        let exe = locked.join(r"Tools\app.exe");
+        // `exists` says false for both; only `try_exists` tells them apart.
+        assert!(!exe.exists());
+        assert!(!system::is_missing(&exe));
+        assert!(!path_folder_gone(&locked.join("Tools"), &[]));
+        // A folder that is gone inside one that cannot be read keeps its entry too.
+        assert!(!path_folder_gone(&locked.join(r"Tools\bin"), &[]));
+        assert!(system::is_missing(&root.join(r"Gone\app.exe")));
     }
 }

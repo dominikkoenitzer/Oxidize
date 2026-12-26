@@ -154,7 +154,7 @@ fn read_len(bytes: &[u8], at: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const PLAYER: &str = r"C:\Program Files\Example Player\player.exe";
@@ -242,6 +242,12 @@ mod tests {
         out.extend_from_slice(info);
         out.extend_from_slice(&[0; 4]);
         out
+    }
+
+    /// Write a shortcut at `path` that leads to `to`.
+    pub(crate) fn write_shortcut(path: &Path, to: &str) {
+        let bytes = shortcut(None, &link_info(to, Some(to), ""));
+        std::fs::write(path, bytes).expect("write fixture");
     }
 
     /// One made-up item followed by the terminating empty item.

@@ -115,6 +115,7 @@ impl Tools for FakeTools {
 struct Pc {
     root: crate::backup::TestDir,
     places: Places,
+    _installed: scanner::again::NothingInstalled,
 }
 
 impl Pc {
@@ -151,8 +152,13 @@ impl Pc {
             windows_old: Some(root.join("Windows.old")),
             system_drive: Some(root.to_path_buf()),
             build_roots: vec![root.to_path_buf()],
+            machine_only: false,
         };
-        Pc { root, places }
+        Pc {
+            root,
+            places,
+            _installed: scanner::again::NothingInstalled::new(),
+        }
     }
 
     fn temp(&self) -> &Path {
@@ -175,14 +181,15 @@ impl Pc {
         let w = self.places.windows_temp.as_deref().unwrap();
         file_aged(&w.join("system.log"), 200, 30);
         let l = self.local();
-        file_aged(&l.join(r"CrashDumps\app.exe.1234.dmp"), 400, 2);
-        file_aged(&l.join(r"CrashDumps\notes.txt"), 9, 2);
+        file_aged(&l.join(r"CrashDumps\app.exe.1234.dmp"), 400, 20);
+        file_aged(&l.join(r"CrashDumps\app.exe.77.dmp"), 11, 2);
+        file_aged(&l.join(r"CrashDumps\notes.txt"), 9, 20);
         file_aged(
             &l.join(r"Microsoft\Windows\WER\ReportQueue\AppCrash_x\Report.wer"),
             60,
-            2,
+            20,
         );
-        file_aged(&self.root.join(r"Windows\Minidump\101626-1.dmp"), 300, 2);
+        file_aged(&self.root.join(r"Windows\Minidump\101626-1.dmp"), 300, 20);
         let profile = l.join(r"Google\Chrome\User Data\Default");
         file_aged(&profile.join("Preferences"), 10, 0);
         file_aged(&profile.join("Cookies"), 10, 0);
@@ -327,6 +334,8 @@ fn the_analysis_counts_every_category_and_changes_nothing() {
 
     let dumps = a.finding(Category::CrashDumps).unwrap();
     assert_eq!((dumps.count, dumps.bytes), (2, 460));
+    // One from this week stays, as a temporary file would.
+    assert_eq!(kept(&dumps.kept, &KeptReason::Recent(7)), (1, 11));
     assert_eq!(kept(&dumps.kept, &KeptReason::NeedsAdmin), (1, 300));
 
     let bin = a.finding(Category::RecycleBin).unwrap();
@@ -807,43 +816,69 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     let exact = pc.orphan("Quillmark Studio", 120);
     let loose = pc.orphan("Quillmark", 30);
     let other = pc.orphan("PortableThing", 50);
+    let stranger = pc.orphan("Inkwell Studio", 70);
+    let games = pc.orphan("Bramble Games", 90);
     let kept_folder = pc.orphan("Kept Folder", 10);
-    let removed = vec![("Quillmark Studio".to_string(), None)];
-    let snap = scanner::Snapshot::with_programs(Vec::new());
+    let removed = vec![
+        ("Quillmark Studio".to_string(), None),
+        ("Bramble Games Launcher".to_string(), None),
+    ];
+    let snap = scanner::Snapshot::with_programs(Vec::new()).with_store_apps(Vec::new());
     let scored = score_orphans(
         &[
             exact.clone(),
             loose.clone(),
             other.clone(),
+            stranger.clone(),
+            games.clone(),
             kept_folder.clone(),
         ],
         &removed,
         &snap,
     );
     let conf = |p: &Path| scored.iter().find(|o| o.path == p).unwrap().confidence;
-    assert_eq!(conf(&exact.path), Confidence::High);
+    // A removed program leaves nothing to prove its folder by: the name alone is Medium.
+    assert_eq!(conf(&exact.path), Confidence::Medium);
     assert_eq!(conf(&other.path), Confidence::Low);
-    assert_ne!(conf(&loose.path), Confidence::High);
+    // Only the maker's word of the name: other programs of theirs may keep their files there.
+    assert_eq!(conf(&loose.path), Confidence::Low);
+    // Only the common word of it: another program's.
+    assert_eq!(conf(&stranger.path), Confidence::Low);
+    // The maker's folder, where the games lie, is not its launcher's.
+    assert_eq!(conf(&games.path), Confidence::Low);
 
     let protected = Protected::new([kept_folder.path.display().to_string()]);
     let source = move || scored.clone();
     let tools = FakeTools::default();
     let a = analyse_with(&pc, &protected, false, &[], &tools, &source);
     let f = a.finding(Category::Orphans).unwrap();
-    assert!(f.preselected);
-    assert_eq!(f.folders.len(), 3);
+    // Nothing in it is High, so the category does not start ticked.
+    assert!(!f.preselected);
+    assert_eq!(f.folders.len(), 5);
     assert_eq!(kept(&f.kept, &KeptReason::Protected).0, 1);
     let choice = a.default_choice();
-    assert_eq!(choice.folders, std::slice::from_ref(&exact.path));
+    assert!(choice.folders.is_empty(), "{:?}", choice.folders);
     assert_eq!(
         a.chosen_bytes(&a.choice(&[Category::Orphans], Confidence::High)),
-        120
+        0
     );
+    // The one named for it waits at Medium, and the clean says so.
+    let orphans = [Category::Orphans];
+    assert_eq!(
+        a.orphans_waiting(&orphans, &a.choice(&orphans, Confidence::High)),
+        1
+    );
+    assert_eq!(
+        a.orphans_waiting(&orphans, &a.choice(&orphans, Confidence::Medium)),
+        0
+    );
+    assert_eq!(a.orphans_waiting(&[], &choice), 0);
 
+    // Widened to Medium, the folder named for it goes.
     let done = clean_with(
         &pc,
         &a,
-        &a.choice(&[Category::Orphans], Confidence::High),
+        &a.choice(&[Category::Orphans], Confidence::Medium),
         &protected,
         false,
         &tools,
@@ -852,8 +887,9 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     let base = crate::backup::backups_base().unwrap();
     let _cleanup = crate::backup::TestCleanup(o.backup.iter().map(|b| base.join(b)).collect());
     assert_eq!((o.removed, o.freed), (1, 120));
-    assert!(!exact.path.exists());
-    assert!(loose.path.exists() && other.path.exists() && kept_folder.path.exists());
+    assert!(!exact.path.exists() && loose.path.exists());
+    assert!(other.path.exists() && stranger.path.exists());
+    assert!(games.path.exists() && kept_folder.path.exists());
 
     // The folder went into a backup and comes back from it.
     let name = o.backup.clone().expect("a backup");
@@ -1071,11 +1107,11 @@ fn dumps_of_two_programs(pc: &Pc) -> [PathBuf; 4] {
     let app_late = l.join(r"CrashDumps\app.exe.999.dmp");
     let tool = l.join(r"CrashDumps\tool.exe.77.dmp");
     let report = l.join(r"Microsoft\Windows\WER\ReportQueue\AppCrash_tool.exe_5e1_9a2");
-    file_aged(&app, 400, 2);
-    file_aged(&app_late, 50, 2);
-    file_aged(&tool, 100, 2);
-    file_aged(&report.join("Report.wer"), 60, 2);
-    file_aged(&report.join("memory.hdmp"), 40, 2);
+    file_aged(&app, 400, 8);
+    file_aged(&app_late, 50, 8);
+    file_aged(&tool, 100, 8);
+    file_aged(&report.join("Report.wer"), 60, 8);
+    file_aged(&report.join("memory.hdmp"), 40, 8);
     [app, app_late, tool, report]
 }
 
@@ -1109,7 +1145,7 @@ fn the_dumps_of_one_program_can_be_left_out() {
     let [app, app_late, tool, report] = dumps_of_two_programs(&pc);
     let tools = FakeTools::default();
     let mut a = analyse_with(&pc, &Protected::default(), false, &[], &tools, &no_orphans);
-    a.narrow_dumps(&[], &["TOOL".to_string(), "nothing.exe".to_string()]);
+    a.narrow_dumps(&[], &["TOOL".to_string()]);
     let f = a.finding(Category::CrashDumps).unwrap();
     assert_eq!((f.count, f.bytes), (2, 450));
     assert_eq!(kept(&f.kept, &KeptReason::LeftOut), (3, 200));
@@ -1117,7 +1153,7 @@ fn the_dumps_of_one_program_can_be_left_out() {
         .dumps
         .iter()
         .all(|d| d.program.as_deref() == Some("app.exe")));
-    assert_eq!(f.notes, ["no dumps of nothing.exe were found"]);
+    assert!(f.notes.is_empty());
     let choice = a.choice(&[Category::CrashDumps], Confidence::High);
     assert_eq!(a.chosen_bytes(&choice), 450);
 
@@ -1126,6 +1162,103 @@ fn the_dumps_of_one_program_can_be_left_out() {
     assert_eq!(kept(&done[0].kept, &KeptReason::LeftOut), (3, 200));
     assert!(!app.exists() && !app_late.exists());
     assert!(tool.exists() && report.join("memory.hdmp").exists());
+}
+
+#[test]
+fn a_program_to_leave_out_that_matches_no_dump_stops_the_dumps() {
+    let pc = Pc::new("dumps_skip_unknown");
+    let dumps = dumps_of_two_programs(&pc);
+    let tools = FakeTools::default();
+    let mut a = analyse_with(&pc, &Protected::default(), false, &[], &tools, &no_orphans);
+    a.narrow_dumps(&[], &["tool.exe".to_string(), "nothing.exe".to_string()]);
+    let f = a.finding(Category::CrashDumps).unwrap();
+    assert_eq!((f.count, f.bytes, f.dumps.len()), (0, 0, 0));
+    assert!(!f.actionable());
+    assert_eq!(kept(&f.kept, &KeptReason::LeftOut), (5, 650));
+    assert_eq!(
+        f.notes,
+        ["none of the dumps that would go is of nothing.exe, so all of them stay"]
+    );
+    let all = Choice {
+        categories: vec![Category::CrashDumps],
+        ..Choice::default()
+    };
+    clean_with(&pc, &a, &all, &Protected::default(), false, &tools);
+    assert!(dumps.iter().all(|d| d.exists()));
+}
+
+#[test]
+fn a_folder_in_temp_a_program_runs_from_stays_whole() {
+    let pc = Pc::new("temp_running");
+    let windows_temp = pc.places.windows_temp.clone().unwrap();
+    for temp in [pc.temp(), windows_temp.as_path()] {
+        file_aged(&temp.join(r"setup\bin\setup.exe"), 10, 20);
+        file_aged(&temp.join(r"setup\data\part.cab"), 90, 20);
+        file_aged(&temp.join(r"other\part.cab"), 7, 20);
+    }
+    let running = vec![
+        pc.temp().join(r"setup\bin\setup.exe"),
+        windows_temp.join(r"setup\bin\setup.exe"),
+        pc.temp().join("loose.exe"),
+    ];
+    let whole = |a: &Analysis| {
+        let f = a.finding(Category::Temp).unwrap();
+        (f.count, f.bytes, kept(&f.kept, &KeptReason::InUse))
+    };
+    let tools = FakeTools::default();
+    let look = |running: &[PathBuf]| {
+        analyse_with(
+            &pc,
+            &Protected::default(),
+            true,
+            running,
+            &tools,
+            &no_orphans,
+        )
+    };
+    assert_eq!(whole(&look(&running)), (2, 14, (2, 200)));
+
+    // One started after the analysis keeps its folder too.
+    let a = look(&[]);
+    assert_eq!(whole(&a).0, 6);
+    *tools.running.lock().unwrap() = running;
+    let choice = a.choice(&[Category::Temp], Confidence::High);
+    let done = clean_with(&pc, &a, &choice, &Protected::default(), true, &tools);
+    assert_eq!((done[0].removed, done[0].freed), (2, 14));
+    assert_eq!(kept(&done[0].kept, &KeptReason::InUse), (4, 200));
+    assert!(windows_temp.join(r"setup\data\part.cab").exists());
+    assert!(pc.temp().join(r"setup\data\part.cab").exists());
+    assert!(!pc.temp().join(r"other\part.cab").exists());
+}
+
+#[test]
+fn an_old_windows_says_what_it_may_hold_wherever_it_is_offered() {
+    let pc = Pc::new("old_windows");
+    pc.fill();
+    let old = pc.root.join("Windows.old");
+    let tools = FakeTools::default();
+    let notes = |elevated| {
+        let a = analyse_with(
+            &pc,
+            &Protected::default(),
+            elevated,
+            &[],
+            &tools,
+            &no_orphans,
+        );
+        let f = a.finding(Category::WindowsOld).unwrap();
+        assert!(!f.preselected);
+        f.notes.join("; ")
+    };
+    for elevated in [false, true] {
+        assert!(notes(elevated).contains(old_windows::MAY_HOLD));
+        assert!(!notes(elevated).contains("Users in it"));
+    }
+    file_aged(&old.join(r"Users\mara\Desktop\plan.docx"), 100, 400);
+    for elevated in [false, true] {
+        assert!(notes(elevated).contains("Users in it holds 1 file ("));
+    }
+    assert!(Category::WindowsOld.about().contains("only copy"));
 }
 
 #[test]
@@ -1173,9 +1306,14 @@ fn two_removed_programs(
         ("Quillmark Studio".to_string(), None),
         ("Inkwell Studio".to_string(), None),
     ];
-    let snap = scanner::Snapshot::with_programs(Vec::new());
-    let scored = score_orphans(&[quill.clone(), ink.clone()], &removed, &snap);
-    assert!(scored.iter().all(|o| o.confidence == Confidence::High));
+    let snap = scanner::Snapshot::with_programs(Vec::new()).with_store_apps(Vec::new());
+    let mut scored = score_orphans(&[quill.clone(), ink.clone()], &removed, &snap);
+    // By name alone a removed program's folder is Medium.
+    assert!(scored.iter().all(|o| o.confidence == Confidence::Medium));
+    // The rest is about dead folders, so they are made sure here by hand.
+    for o in &mut scored {
+        o.confidence = Confidence::High;
+    }
     let source = move || scored.clone();
     let a = analyse_with(pc, &Protected::default(), false, &[], tools, &source);
     (quill, ink, a)
@@ -1325,7 +1463,7 @@ fn a_plain_analysis_does_not_look_for_build_output_or_prove_folders_dead() {
     cache(&checkout.join(r"app\target"), 30, 60);
     let quill = pc.orphan("Quillmark Studio", 120);
     let removed = vec![("Quillmark Studio".to_string(), None)];
-    let snap = scanner::Snapshot::with_programs(Vec::new());
+    let snap = scanner::Snapshot::with_programs(Vec::new()).with_store_apps(Vec::new());
     let scored = score_orphans(std::slice::from_ref(&quill), &removed, &snap);
     let source = move || scored.clone();
     let tools = tools_uncommitted(Some(false));
@@ -1412,6 +1550,7 @@ fn only_a_high_confidence_folder_is_ever_deleted_outright() {
             reason: "a plausible match".to_string(),
             needs_admin: false,
             proven_dead: false,
+            seen: None,
         })
         .collect();
     let source = move || items.clone();
@@ -1800,5 +1939,57 @@ fn a_windows_tool_that_fails_reads_as_the_words_of_windows() {
     for c in all {
         let d = done.iter().find(|d| d.category == c).unwrap();
         plain(&d.kept, &format!("cleaning {c:?}"));
+    }
+}
+
+#[test]
+fn a_dead_folder_goes_to_the_removal_with_what_was_installed_when_it_was_found() {
+    let folder = |name: &str| OrphanFolder {
+        path: PathBuf::from(format!(r"C:\Users\me\AppData\Roaming\{name}")),
+        size_bytes: 1,
+        modified: None,
+    };
+    let folders = [folder("Oldmark"), folder("Unknown Thing")];
+    let snap = scanner::Snapshot::with_programs(Vec::new()).with_store_apps(Vec::new());
+    let found = score_orphans(&folders, &[("Oldmark".to_string(), None)], &snap);
+    assert_eq!(found.len(), 2);
+    for item in &found {
+        let taken = orphan_leftover(item);
+        let (seen, shown) = (taken.seen.unwrap(), item.seen.as_ref().unwrap());
+        assert!(Arc::ptr_eq(&seen, shown));
+    }
+}
+
+#[test]
+fn a_run_by_another_account_cleans_nothing_of_an_account() {
+    let mut pc = Pc::new("machine_only");
+    pc.fill();
+    let tools = FakeTools::default();
+    let look = |pc: &Pc| analyse_with(pc, &Protected::default(), true, &[], &tools, &no_orphans);
+    let own = pc.places.clone();
+    let count = |a: &Analysis, c| a.finding(c).map_or(0, |f| f.count);
+    let theirs = [Category::RecycleBin, Category::BrowserCache];
+    // The signed-in user as administrator: all of it, as before.
+    pc.places = own.clone().within(&Reach::of(true, Some(true), Vec::new));
+    let same = look(&pc);
+    assert!(!same.machine_only && count(&same, Category::RecycleBin) > 0);
+    for answer in [Some(false), None] {
+        pc.places = own.clone().within(&Reach::of(true, answer, Vec::new));
+        let a = look(&pc);
+        assert!(a.machine_only);
+        for category in theirs {
+            assert_eq!(count(&a, category), 0, "{category:?}");
+        }
+        assert!(pc.places.user_dumps.is_empty() && pc.places.build_roots.is_empty());
+        assert!(pc.places.user_temp.is_none() && pc.places.windows_temp.is_some());
+        // Chosen all the same, the Recycle Bin stays as it is.
+        let choice = a.choice(&theirs, Confidence::Low);
+        let done = clean_with(&pc, &a, &choice, &Protected::default(), false, &tools);
+        assert_eq!(done.iter().map(|c| c.removed).sum::<usize>(), 0);
+        pc.places = own.clone();
+        assert_eq!(
+            count(&look(&pc), Category::RecycleBin),
+            count(&same, Category::RecycleBin)
+        );
     }
 }

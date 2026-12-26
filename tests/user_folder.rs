@@ -89,7 +89,11 @@ fn settings_in_the_user_folder_are_found_removed_and_restored() {
     assert_eq!(code, 0);
     assert_eq!(found(&report), [folder.clone(), file.clone()]);
 
-    let (code, out) = run(&home, &["scan", NAME, "--remove", "-y", "--backup"]);
+    // Named settings alone are Medium, so the removal is widened to take them.
+    let args = [
+        "scan", NAME, "--remove", "--level", "medium", "-y", "--backup",
+    ];
+    let (code, out) = run(&home, &args);
     assert_eq!(code, 0, "{out}");
     assert_eq!(out["removal"]["failed"], 0);
     assert_eq!(out["removal"]["permanent"], false);
@@ -118,7 +122,8 @@ fn without_backup_a_removal_keeps_nothing_to_restore() {
     let file = home.join("quillmarkfixture.json");
     fs::write(&file, "{}").unwrap();
 
-    let (code, out) = run(&home, &["scan", NAME, "--remove", "-y"]);
+    let args = ["scan", NAME, "--remove", "--level", "medium", "-y"];
+    let (code, out) = run(&home, &args);
     assert_eq!(code, 0, "{out}");
     assert_eq!(out["removal"]["failed"], 0);
     assert_eq!(out["removal"]["permanent"], true);

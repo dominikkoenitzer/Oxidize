@@ -16,7 +16,7 @@ use crate::model::{Leftover, Package, Program, ScanReport, ScanTarget};
 use crate::orphans::{self, OrphanReport};
 use crate::packages::{PackageStore, RemovalOutcome, WindowsPackageStore};
 use crate::safety::{self, DeletionOutcome, SafetyContext};
-use crate::uninstall::{self, Ran, UninstallPlan};
+use crate::uninstall::{self, Done, Ran, Started, UninstallPlan};
 use crate::{registry, scanner, system};
 
 /// This PC, read only.
@@ -74,6 +74,17 @@ impl Inspect for ThisPc {
     fn machine_dirs(&self) -> Vec<PathBuf> {
         complete::machine_dirs()
     }
+
+    fn uninstaller_stop(&self, plan: &UninstallPlan, starts: bool) -> Option<String> {
+        uninstall::dry_run_stop(plan, starts).map(|stop| stop.0)
+    }
+
+    fn package_stop(&self, app: &Package) -> Option<String> {
+        let local = scanner::env_dir("LOCALAPPDATA");
+        commands::package_stop(app, local.as_deref())
+            .map(|stop| stop.0)
+            .or_else(|| commands::documents_stop(app, local.as_deref(), &[]).map(|stop| stop.0))
+    }
 }
 
 /// The steps `oxidize uninstall` takes, always with a backup. The
@@ -90,21 +101,30 @@ pub const ENTRY_WAIT: Duration = Duration::from_secs(120);
 
 impl Remove for Remover {
     fn uninstall(&self, plan: &UninstallPlan) -> Result<Ran> {
-        let status = uninstall::run_for(plan, Stdio::null(), Stdio::null(), UNINSTALLER_RUN)?;
-        Ok(Ran::of(status, plan.is_msi, || {
-            format!(
-                "is still running after {} minutes; its leftovers stay until it has finished",
-                UNINSTALLER_RUN.as_secs() / 60
-            )
-        }))
+        uninstall::start(
+            plan,
+            Stdio::null(),
+            Stdio::null(),
+            Some(UNINSTALLER_RUN),
+            || {
+                format!(
+                    "is still running after {} minutes; its leftovers stay until it has finished",
+                    UNINSTALLER_RUN.as_secs() / 60
+                )
+            },
+        )
     }
 
-    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan) -> bool {
-        uninstall::wait_for_completion(program, plan, ENTRY_WAIT)
+    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan, started: &Started) -> Done {
+        uninstall::wait_for_completion(program, plan, ENTRY_WAIT, started)
     }
 
     fn remove_app(&self, app: &Package, before: &mut dyn FnMut() -> Result<()>) -> Result<bool> {
-        Ok(commands::remove_package(&WindowsPackageStore, app, before)? == RemovalOutcome::Removed)
+        // The plan's yes is none to a person's documents, so an app that holds some stays.
+        let local = scanner::env_dir("LOCALAPPDATA");
+        let removed =
+            commands::remove_package(&WindowsPackageStore, app, local.as_deref(), &[], before)?;
+        Ok(removed == RemovalOutcome::Removed)
     }
 
     fn close(&self, procs: &[Running]) -> Vec<Closed> {
@@ -134,9 +154,12 @@ mod tests {
     fn the_uninstaller_is_waited_for_as_long_as_the_plan_says() {
         let plan = UninstallPlan {
             argv: vec![system::system32("cmd.exe"), "/c".into(), "exit 0".into()],
+            quoted: true,
             is_msi: false,
             source: "test".into(),
             unattended: true,
+            folders: Vec::new(),
+            program: None,
         };
         let ran = Remover.uninstall(&plan).unwrap();
         assert!(ran.ended, "{ran:?}");

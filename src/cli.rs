@@ -15,7 +15,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dry_run: bool,
 
-    /// Answer yes to every prompt.
+    /// Answer yes to every prompt but the one about your own documents.
     #[arg(short = 'y', long = "yes", global = true)]
     pub yes: bool,
 
@@ -44,6 +44,10 @@ pub struct Cli {
     /// File the elevated run writes its stdout to. `--elevate` sets it.
     #[arg(long, hide = true, value_name = "PATH")]
     pub result_file: Option<std::path::PathBuf>,
+
+    /// The protected list of the user whose run this is. Oxidize's own start as administrator sets it; only an elevated run takes it.
+    #[arg(long, hide = true, value_name = "PATH")]
+    pub protected_list: Option<std::path::PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -69,8 +73,8 @@ pub enum Commands {
     /// --traces clears the lists of recently used files and programs
     /// instead.
     Clean(CleanArgs),
-    /// Show the folders and files `clean` never touches, or check a path
-    /// against them.
+    /// Show the folders and files no clean and no removal touches, or check
+    /// a path against them.
     Protect(ProtectArgs),
     /// Serve Oxidize to an AI assistant over MCP on stdin and stdout.
     Mcp,
@@ -121,7 +125,8 @@ pub struct ListArgs {
 pub struct UninstallArgs {
     /// Program or Store app name, a unique part of it, or its id (registry
     /// id or package family name). Several run one after another, and only
-    /// once every name matches exactly one program or app.
+    /// once every name matches exactly one program or app. An id two entries
+    /// share takes its hive first: HKCU\ID, HKLM\ID or HKLM\WOW6432Node\ID.
     #[arg(value_name = "PROGRAM", required = true, num_args = 1.., value_parser = named)]
     pub targets: Vec<String>,
 
@@ -147,7 +152,8 @@ pub struct UninstallArgs {
 #[command(mut_group("LevelOpts", |g| g.requires("remove")))]
 pub struct ScanArgs {
     /// Program name, a unique part of it, or its registry id. A program that
-    /// is no longer installed is scanned by name.
+    /// is no longer installed is scanned by name. An id two entries share
+    /// takes its hive first: HKCU\ID, HKLM\ID or HKLM\WOW6432Node\ID.
     #[arg(value_name = "PROGRAM", value_parser = named)]
     pub target: String,
 
@@ -224,8 +230,7 @@ fn named(s: &str) -> Result<String, String> {
 }
 
 /// Without a category flag the safe set is chosen: temporary files, crash
-/// dumps, browser caches, and folders of removed programs at high
-/// confidence.
+/// dumps and browser caches.
 #[derive(Args, Debug)]
 // The levels choose which --orphans folders go; every other category has none.
 #[command(mut_group("LevelOpts", |g| g.requires("orphans")))]
@@ -234,7 +239,7 @@ pub struct CleanArgs {
     #[arg(long)]
     pub temp: bool,
 
-    /// Crash dumps and queued error reports.
+    /// Crash dumps and queued error reports not changed for 7 days.
     #[arg(long)]
     pub crash_dumps: bool,
 
@@ -268,22 +273,20 @@ pub struct CleanArgs {
     pub delivery_optimization: bool,
 
     /// The previous Windows installation (Windows.old), through Disk
-    /// Cleanup. Afterwards there is no going back to that Windows.
+    /// Cleanup. Afterwards there is no going back to that Windows. It can
+    /// hold the only copy of a person's documents, and they cannot be
+    /// brought back.
     #[arg(long)]
     pub windows_old: bool,
 
     /// Folders of removed programs, deleted for good, or moved into a backup
-    /// with --backup. High confidence only, unless --medium or --all.
+    /// with --backup. They are found by the removed program's name alone, so
+    /// they are Medium at most and go only with --medium or --all.
     #[arg(long)]
     pub orphans: bool,
 
-    /// With --orphans: delete the chosen folders that are proven dead
-    /// outright, so their space comes back at once. Proven dead: matched to
-    /// a removed program at high confidence, no file in it changed for 30
-    /// days or held open, nothing running from it and no git repository in
-    /// it or above it. With --backup, the other folders still go into a
-    /// backup. Folders are proven dead only when this is given.
-    #[arg(long, requires = "orphans")]
+    /// Taken so that scripts keep running; it deletes nothing by itself.
+    #[arg(long, requires = "orphans", hide = true)]
     pub delete_dead: bool,
 
     /// Stale build output in your profile: folders build and package tools
@@ -355,7 +358,7 @@ pub struct ProtectArgs {
 /// Which confidence levels a removal acts on. High is always included.
 #[derive(Args, Debug, Clone, Copy, Default)]
 pub struct LevelOpts {
-    /// Also remove medium-confidence items.
+    /// Also remove medium-confidence items: those found by their name alone.
     #[arg(long)]
     pub medium: bool,
 
@@ -645,6 +648,7 @@ mod tests {
             .is_none());
         let help = Cli::command().render_long_help().to_string();
         assert!(!help.contains("result-file"), "{help}");
+        assert!(!help.contains("protected-list"), "{help}");
         assert!(help.contains("--elevate"));
     }
 
@@ -702,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_dead_folders_outright_needs_the_orphans_flag() {
+    fn the_old_delete_dead_flag_is_still_taken_with_orphans() {
         let Commands::Clean(a) = parse("clean --orphans --delete-dead").command else {
             panic!("not clean");
         };

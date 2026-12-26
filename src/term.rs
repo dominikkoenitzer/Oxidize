@@ -133,11 +133,17 @@ pub fn confirm(question: &str, default_yes: bool) -> bool {
     answer(
         default_yes,
         || crate::out::ask(format_args!("{question} {hint} ")),
-        || {
-            let mut line = String::new();
-            io::stdin().read_line(&mut line).ok().map(|_| line)
-        },
+        || read_answer(&mut io::stdin().lock()),
     )
+}
+
+/// One typed line; end of input, such as Ctrl+Z, is no answer.
+fn read_answer(input: &mut impl io::BufRead) -> Option<String> {
+    let mut line = String::new();
+    match input.read_line(&mut line) {
+        Ok(n) if n > 0 => Some(line),
+        _ => None,
+    }
 }
 
 /// The answer to a question put by `show` and read by `read`; one that could not be shown is a no.
@@ -281,6 +287,12 @@ mod tests {
         assert!(typed("yes\n", false));
         assert!(!typed("n\n", true));
         assert!(!answer(true, || true, || None), "a failed read is a no");
+    }
+
+    #[test]
+    fn end_of_input_is_a_no_even_when_enter_means_yes() {
+        assert!(!answer(true, || true, || read_answer(&mut io::empty())));
+        assert!(answer(true, || true, || read_answer(&mut &b"\n"[..])));
     }
 
     #[test]

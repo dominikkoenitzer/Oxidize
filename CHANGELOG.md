@@ -1,5 +1,88 @@
 # Changelog
 
+## 0.2.24, 2026-12-27
+
+- Oxidize is stricter about what it removes by itself. An item is High only
+  when more than its name says that it is the program's, for example that it
+  lies in or points into the install folder. What is found by its name alone is
+  Medium and waits for you.
+- Only the whole name counts. "Inkwell Studio" and "Studio" are no longer taken
+  for leftovers of "Quillmark Studio", and a removed launcher no longer claims
+  its maker's folder with the games in it. What shares only a part of the name
+  is Low, so neither the default nor `--medium` removes it.
+- `oxidize clean --yes` no longer takes folders of removed programs, because
+  only their name is left to go by. `oxidize clean --orphans --medium --yes`
+  takes them.
+- A vendor's folder or registry key goes whole only when everything in it is
+  known to be the program's. Programs that other accounts of the PC have
+  installed count too. When those cannot be read, a place all accounts share
+  waits for you.
+- A folder whose name another installed program holds, as "Lumen" beside
+  "Lumen Viewer", waits for you. A program installed in a folder such as
+  `D:\Games` no longer claims other folders with that word in their name.
+- An install folder that may hold files of your own is Medium and names the
+  first of them, and the program's own uninstaller runs for it. A folder in
+  your profile that carries only the program's name and may hold your files is
+  Low.
+- A folder that holds Documents, another account's profile or the backups is
+  never removed.
+- Your own documents in a program's data folder no longer go with the rest.
+  Office documents, photos, films and sound are named with their number and
+  size, and a question of their own asks about them. With `--yes`, `--json`,
+  `--all` or an assistant's plan they stay.
+- Windows deletes the data folder of a Store app with the app. When it holds
+  documents of your own, a terminal asks about them first. Without that yes,
+  and with `--yes`, `--json` or an assistant's plan, the app stays.
+- The protected list now holds for every removal, not only for cleaning: an
+  uninstall, its leftovers, `scan --remove`, `orphans --remove` and an
+  assistant's plan. A program's own uninstaller does not start when one of its
+  folders holds a listed entry or cannot be looked through. For a game that
+  means the whole folder of its launcher.
+- A protected list that cannot be read, or a line in it that names no folder,
+  stops every removal and every cleaning, and the message names it. Before,
+  such a line was passed over.
+- Run from a remote shell, as SYSTEM or without a desktop, Oxidize cannot tell
+  whose protected list holds, so it removes and cleans nothing there.
+- Only what was on the list you saw goes. What shows up after the program's
+  own uninstaller stays and is named, with the command that removes it. In the
+  window, Remove completely shows the list in its question.
+- Right before an item goes, Oxidize looks once more whose it is. One that
+  another program has moved into since stays.
+- A dry run and the question before a removal also name the folders and keys
+  that go because they end up empty. A dry run says when the protected list
+  would stop the removal.
+- When you remove several programs at once, a protected folder that is gone or
+  an uninstaller that is still running stops the rest, and the programs that
+  were not started are named.
+- An uninstall command whose program cannot be told for certain is not
+  started.
+- Run as administrator with another account's password, Oxidize covers only
+  what belongs to the whole PC and says so.
+- A file or folder that may not be read no longer counts as missing.
+- `orphans` leaves an entry of the whole PC alone when it names a folder that
+  each account has for itself.
+- A restore no longer replaces what has changed since the backup. It names a
+  value, key or task that is different now, and in a terminal it asks about
+  each one; `--yes` replaces none. A folder that was only partly removed gets
+  back what it lacks, and files in it that are different now stay.
+- Restore refuses more spellings of a path that lead into this PC's own
+  protected folders through a share.
+- Crash dumps and error reports go only after 7 days without a change, as
+  temporary files do. A folder in Temp that a program runs from stays whole.
+- `--skip-dumps-of` with a name that fits no dump keeps them all.
+- `Windows.old` now says that it can hold the only copy of a person's
+  documents, and how many files it found there.
+- Two entries that share an id, one per user and one per machine, are no
+  longer mixed up. `HKCU\ID`, `HKLM\ID` and `HKLM\WOW6432Node\ID` pick one.
+- **For scripts:** an uninstaller still running when the wait runs out ends
+  with exit code 1, no longer 3, and nothing more is removed.
+- **For scripts:** `clean --delete-dead` is still accepted but deletes nothing
+  by itself any more, and says so.
+- **For scripts:** the JSON has new fields: `qualified_id` in `list`,
+  `would_stop`, `would_empty_folders`, `would_empty_keys`, `unseen` and
+  `machine_only` in an uninstall, `documents`, `emptied_folders` and
+  `emptied_keys` in a removal, and `untouched` for several programs.
+
 ## 0.2.23, 2026-12-09
 
 - A process with no window that runs from the program's own install folder

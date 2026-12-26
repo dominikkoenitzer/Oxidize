@@ -211,63 +211,159 @@ pub fn split_uninstall_command(cmd: &str) -> Vec<String> {
     if trimmed.starts_with('"') {
         return split_command_line(trimmed);
     }
-    // Windows resolves an unquoted program by trying ever longer prefixes and
-    // taking the first that names a real file, so try that first.
-    let end = program_prefix_end(trimmed).or_else(|| exe_token_end(trimmed));
-    if let Some(i) = end {
+    if let Some(i) = program_prefix_end(trimmed) {
         let (exe, rest) = trimmed.split_at(i);
         let mut argv = vec![exe.to_string()];
         argv.extend(split_command_line(rest));
         return argv;
     }
-    // Nothing on disk and no extension to go by. Splitting a path on its
-    // spaces here is what hands `C:\\Program Files\\Vendor\\Uninstaller /S` to
-    // `Command` as `C:\\Program`, which Windows resolves as `C:\\Program.exe`,
-    // so a path stays in one piece and only a bare name is split.
-    if trimmed.starts_with("\\\\")
-        || trimmed
-            .split([' ', '\t'])
-            .next()
-            .unwrap_or("")
-            .contains(['\\', '/'])
-    {
-        vec![trimmed.to_string()]
-    } else {
-        split_command_line(trimmed)
-    }
+    // Where the program ends is unknown: the line stays whole, names no file and is reported missing.
+    vec![trimmed.to_string()]
 }
 
-/// Where the program path ends in an unquoted command line: after the first
-/// `.exe` that a space or the end of the string follows. A folder called
-/// `Foo.exeBackup` must not cut the path short.
-pub fn exe_token_end(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    bytes
-        .windows(4)
-        .enumerate()
-        .filter(|(_, w)| w.eq_ignore_ascii_case(b".exe"))
-        .map(|(i, _)| i + 4)
-        .find(|&i| matches!(bytes.get(i), None | Some(b' ') | Some(b'\t')) && s.is_char_boundary(i))
-}
-
-/// The end of the longest leading run that names a file on disk, the way
-/// `CreateProcess` resolves an unquoted program.
+/// Where the program ends in an unquoted command line, `None` when unknown; every caller splits through here.
 pub fn program_prefix_end(s: &str) -> Option<usize> {
     let is_program = |p: &str| {
         !p.is_empty()
             && (std::path::Path::new(p).is_file()
                 || std::path::Path::new(&format!("{p}.exe")).is_file())
     };
+    let is_dir = |p: &str| std::path::Path::new(p).is_dir();
+    program_end(s, is_program, is_dir)
+}
+
+/// `program_prefix_end` with the file system handed in: a prefix is the program only when arguments follow it.
+pub fn program_end(
+    s: &str,
+    is_program: impl Fn(&str) -> bool,
+    is_dir: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    // A run with an argument inside it is no program, even where Windows would resolve `x.exe /S` as `x.exe\S`.
+    let is_program = |p: &str| holds_no_argument(p) && is_program(p);
     let mut candidate = None;
+    let mut refused = false;
     for (i, c) in s.char_indices() {
         if (c == ' ' || c == '\t') && is_program(&s[..i]) {
-            candidate = Some(i);
+            // `R:\Vendor` before `App\uninst.exe` is not the program, whether `R:\Vendor App` exists or not.
+            if goes_into_folder(s, i, &is_dir) {
+                continue;
+            }
+            if continues_as_path(&s[i..]) {
+                refused = true;
+            } else {
+                candidate = Some(i);
+            }
         }
     }
     if is_program(s) {
         candidate = Some(s.len());
     }
-    candidate
+    if candidate.is_some() {
+        return candidate;
+    }
+    // A file that the line goes on past into no folder is planted or unreadable: unknown, never started.
+    if refused {
+        return None;
+    }
+    exe_token_end(s).or_else(|| first_token_end(s))
+}
+
+/// Does no blank in `p` start an argument?
+fn holds_no_argument(p: &str) -> bool {
+    !p.char_indices().any(|(i, c)| {
+        (c == ' ' || c == '\t')
+            && p[i..]
+                .split([' ', '\t'])
+                .find(|t| !t.is_empty())
+                .is_some_and(|t| matches!(token_kind(t), Token::Argument))
+    })
+}
+
+/// Does the path after the blank at `i` go on into a folder that exists, as `My Game\x.exe` after `My`?
+fn goes_into_folder(s: &str, i: usize, is_dir: impl Fn(&str) -> bool) -> bool {
+    let j = s[i..].find(['\\', '/']).map(|k| i + k);
+    j.is_some_and(|j| !s[i..j].trim().is_empty() && is_dir(&s[..j]))
+}
+
+/// Does the text after a candidate program go on as its path (`App\x.exe`, `App.exe`) rather than as arguments?
+pub fn continues_as_path(rest: &str) -> bool {
+    for token in rest.split([' ', '\t']).filter(|t| !t.is_empty()) {
+        match token_kind(token) {
+            Token::Argument => return false,
+            Token::Path => return true,
+            Token::Word => {}
+        }
+    }
+    false
+}
+
+enum Token {
+    /// Ends the program: what follows is its arguments.
+    Argument,
+    /// The program's path goes on in this token.
+    Path,
+    /// A word that could be either; the next token decides.
+    Word,
+}
+
+fn token_kind(t: &str) -> Token {
+    let b = t.as_bytes();
+    // No folder name holds a `/`, a quote or a colon, so these never continue a path.
+    if t.starts_with(['"', '/']) || t.starts_with("\\\\") || t.contains("://") {
+        return Token::Argument;
+    }
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return Token::Argument;
+    }
+    match t.find(['\\', '/']) {
+        // A word, `-x64` too: folder names have those (`Foo -x64 Edition`), so the next token decides.
+        None if !names_a_program(t) => Token::Word,
+        None => Token::Path,
+        // A path of its own in the token: `INSTALLDIR=C:\x`, `-log="x y"`, `_?=C:\App`, `-p=\\srv\x`.
+        Some(k)
+            if t[..k].contains([':', '"'])
+                || (t[..k].ends_with('=') && t[k..].starts_with("\\\\")) =>
+        {
+            Token::Argument
+        }
+        Some(_) => Token::Path,
+    }
+}
+
+/// Does the word end in an extension Windows starts as a program?
+fn names_a_program(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    [".exe", ".com", ".bat", ".cmd"]
+        .iter()
+        .any(|ext| lower.len() > ext.len() && lower.ends_with(ext))
+}
+
+/// With nothing on disk: after the first `.exe` that ends a token, when arguments follow; `Foo.exeBackup` is no end.
+fn exe_token_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let i = bytes
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| w.eq_ignore_ascii_case(b".exe"))
+        .map(|(i, _)| i + 4)
+        .find(|&i| {
+            matches!(bytes.get(i), None | Some(b' ') | Some(b'\t')) && s.is_char_boundary(i)
+        })?;
+    (!continues_as_path(&s[i..]) && holds_no_argument(&s[..i])).then_some(i)
+}
+
+/// One token, or a first token with an extension or no folder (`C:\Gone\tool.cmd /x`, `msiexec /x`) before arguments.
+fn first_token_end(s: &str) -> Option<usize> {
+    let Some(i) = s.find([' ', '\t']) else {
+        return (!s.is_empty()).then_some(s.len());
+    };
+    let first = &s[..i];
+    let file_name = first.rsplit(['\\', '/']).next().unwrap_or(first);
+    let has_extension = file_name
+        .rfind('.')
+        .is_some_and(|d| d > 0 && d + 1 < file_name.len());
+    let names_a_folder = first.contains(['\\', '/']);
+    ((has_extension || !names_a_folder) && !continues_as_path(&s[i..])).then_some(i)
 }
 
 /// Split a Windows command line into arguments following the
@@ -687,6 +783,285 @@ mod tests {
         );
     }
 
+    /// `program_end` over a made-up disk: `files` are files, `dirs` folders.
+    fn end_on(line: &str, files: &[&str], dirs: &[&str]) -> Option<String> {
+        let is_program =
+            |p: &str| files.contains(&p) || files.contains(&format!("{p}.exe").as_str());
+        let is_dir = |p: &str| dirs.contains(&p);
+        program_end(line, is_program, is_dir).map(|i| line[..i].to_string())
+    }
+
+    #[test]
+    fn a_file_where_the_path_goes_on_is_never_the_program() {
+        let line = r"R:\Vendor App\uninst.exe /S";
+        let full = Some(r"R:\Vendor App\uninst.exe".to_string());
+        let plant = r"R:\Vendor.exe";
+        let real = r"R:\Vendor App\uninst.exe";
+        let folder = r"R:\Vendor App";
+        // Folder gone, no file planted: the named program, which is missing.
+        assert_eq!(end_on(line, &[], &[]), full);
+        // Folder gone, file planted: unknown, so nothing is started.
+        assert_eq!(end_on(line, &[plant], &[]), None);
+        // The planted file without an extension is found as Windows finds it, and refused the same.
+        assert_eq!(end_on(line, &[r"R:\Vendor"], &[]), None);
+        // Folder there, with and without the program, with and without the planted file.
+        assert_eq!(end_on(line, &[plant, real], &[folder]), full);
+        assert_eq!(end_on(line, &[plant], &[folder]), full);
+        assert_eq!(end_on(line, &[real], &[folder]), full);
+        assert_eq!(end_on(line, &[], &[folder]), full);
+    }
+
+    #[test]
+    fn a_file_at_any_blank_of_a_long_path_is_never_the_program() {
+        let line = r"R:\My Vendor App\Sub Dir\uninst.exe /S";
+        let full = Some(r"R:\My Vendor App\Sub Dir\uninst.exe".to_string());
+        let real = r"R:\My Vendor App\Sub Dir\uninst.exe";
+        let folders = [r"R:\My Vendor App", r"R:\My Vendor App\Sub Dir"];
+        for plant in [
+            r"R:\My.exe",
+            r"R:\My Vendor.exe",
+            r"R:\My Vendor App\Sub.exe",
+        ] {
+            assert_eq!(end_on(line, &[plant], &[]), None, "{plant}, folders gone");
+            assert_eq!(
+                end_on(line, &[plant], &folders),
+                full,
+                "{plant}, folders there"
+            );
+            assert_eq!(
+                end_on(line, &[plant, real], &folders),
+                full,
+                "{plant}, program there"
+            );
+            // Only the outer folder there, the inner one gone.
+            if plant.ends_with("Sub.exe") {
+                assert_eq!(
+                    end_on(line, &[plant], &folders[..1]),
+                    None,
+                    "{plant}, inner gone"
+                );
+            }
+        }
+        assert_eq!(end_on(line, &[], &[]), full);
+        assert_eq!(end_on(line, &[real], &folders), full);
+    }
+
+    #[test]
+    fn a_script_or_com_uninstaller_is_not_lost_to_a_planted_file() {
+        for ext in ["exe", "com", "bat", "cmd"] {
+            let line = format!(r"R:\Vendor App\uninst.{ext} /S");
+            let real = format!(r"R:\Vendor App\uninst.{ext}");
+            let plant = r"R:\Vendor.exe";
+            let folder = r"R:\Vendor App";
+            assert_eq!(
+                end_on(&line, &[plant, &real], &[folder]),
+                Some(real.clone()),
+                "{ext}"
+            );
+            assert_eq!(
+                end_on(&line, &[&real], &[folder]),
+                Some(real.clone()),
+                "{ext}"
+            );
+            assert_eq!(end_on(&line, &[plant], &[]), None, "{ext}");
+        }
+        // A planted file named like a script is refused the same when the path goes on past it.
+        for plant in [r"R:\Vendor.com", r"R:\Vendor.bat", r"R:\Vendor.cmd"] {
+            let line = format!(r"{plant} App\uninst.exe /S");
+            assert_eq!(end_on(&line, &[plant], &[]), None, "{plant}");
+        }
+    }
+
+    #[test]
+    fn what_follows_a_real_program_as_an_argument_stays_an_argument() {
+        let tool = r"R:\App\tool.exe";
+        let cases = [
+            // Switches, a switch with a path in it, a quoted part.
+            r"R:\App\tool.exe /S",
+            r"R:\App\tool.exe -uninstall",
+            r"R:\App\tool.exe /D=R:\Some Dir\x /S",
+            r"R:\App\tool.exe /LOG=R:\Logs\un.log",
+            r"R:\App\tool.exe -p=\\srv\share\x",
+            r#"R:\App\tool.exe /LOG="R:\My Logs\un.log""#,
+            r#"R:\App\tool.exe "R:\Other Dir\file.txt""#,
+            // A path of its own.
+            r"R:\App\tool.exe R:\Other Dir\file.txt",
+            r"R:\App\tool.exe \\srv\share\file.txt",
+            // Words without a backslash that name no program, then anything argument-shaped.
+            r"R:\App\tool.exe uninstall Example",
+            r"R:\App\tool.exe remove R:\Other\x.ini",
+            r"R:\App\tool.exe {2D7E0D49-0001-0000-0000-000000000000}",
+        ];
+        for line in cases {
+            assert_eq!(end_on(line, &[tool], &[]).as_deref(), Some(tool), "{line}");
+            // With nothing on disk the `.exe` still ends it.
+            assert_eq!(end_on(line, &[], &[]).as_deref(), Some(tool), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_folder_word_with_a_dash_is_part_of_the_path() {
+        let line = r"R:\Foo -x64 Edition\uninst.exe /S";
+        let full = Some(r"R:\Foo -x64 Edition\uninst.exe".to_string());
+        let plant = r"R:\Foo.exe";
+        let real = r"R:\Foo -x64 Edition\uninst.exe";
+        let folder = r"R:\Foo -x64 Edition";
+        assert_eq!(end_on(line, &[plant, real], &[folder]), full);
+        assert_eq!(end_on(line, &[plant], &[folder]), full);
+        assert_eq!(end_on(line, &[plant], &[]), None);
+        assert_eq!(end_on(line, &[real], &[folder]), full);
+        // A program in such a folder after a dotted name is still the program.
+        let run = r"C:\Apps\Foo.Net -x64 Edition\app.exe /tray";
+        let app = r"C:\Apps\Foo.Net -x64 Edition\app.exe";
+        let there = [r"C:\Apps\Foo.Net -x64 Edition"];
+        assert_eq!(end_on(run, &[app], &there).as_deref(), Some(app));
+        assert_eq!(end_on(run, &[], &[]).as_deref(), Some(app));
+    }
+
+    #[test]
+    fn switches_and_urls_with_slashes_stay_arguments() {
+        for (line, program) in [
+            (
+                r"C:\Windows\System32\wscript.exe //B //Nologo C:\App\un.vbs",
+                r"C:\Windows\System32\wscript.exe",
+            ),
+            (r"cscript //nologo C:\App\un.vbs", "cscript"),
+            (
+                r"C:\Tomcat\bin\tomcat9.exe //DS//Tomcat9",
+                r"C:\Tomcat\bin\tomcat9.exe",
+            ),
+            (r"C:\App\uninst.exe /S/v", r"C:\App\uninst.exe"),
+            (
+                "rundll32.exe url.dll,FileProtocolHandler https://example.invalid/un",
+                "rundll32.exe",
+            ),
+            (
+                r"C:\App\setup.exe REMOVE=ALL INSTALLDIR=C:\App",
+                r"C:\App\setup.exe",
+            ),
+            (r"C:\App\uninst.exe _?=C:\App", r"C:\App\uninst.exe"),
+        ] {
+            assert_eq!(
+                end_on(line, &[program], &[]).as_deref(),
+                Some(program),
+                "{line}"
+            );
+            assert_eq!(end_on(line, &[], &[]).as_deref(), Some(program), "{line}");
+        }
+    }
+
+    #[test]
+    fn rundll32_and_msiexec_lines_end_where_they_did() {
+        let cases = [
+            (
+                r"rundll32.exe shell32.dll,Control_RunDLL appwiz.cpl",
+                "rundll32.exe",
+            ),
+            (
+                r"RunDll32 advpack.dll,LaunchINFSection x.inf,DefaultUninstall",
+                "RunDll32",
+            ),
+            (
+                r#"C:\Windows\System32\rundll32.exe "C:\Program Files\X\x.dll",Uninstall"#,
+                r"C:\Windows\System32\rundll32.exe",
+            ),
+            (
+                r"C:\Windows\System32\rundll32.exe C:\PROGRA~1\X\x.dll,Uninstall",
+                r"C:\Windows\System32\rundll32.exe",
+            ),
+            (
+                "MsiExec.exe /X{2D7E0D49-0001-0000-0000-000000000000}",
+                "MsiExec.exe",
+            ),
+            (
+                "msiexec /x {2D7E0D49-0001-0000-0000-000000000000} /qn",
+                "msiexec",
+            ),
+            (
+                r"C:\Windows\System32\msiexec.exe /x {2D7E0D49-0001-0000-0000-000000000000}",
+                r"C:\Windows\System32\msiexec.exe",
+            ),
+        ];
+        for (line, program) in cases {
+            assert_eq!(end_on(line, &[], &[]).as_deref(), Some(program), "{line}");
+        }
+        // Windows' own rundll32 there and a planted `C:\Windows\System32\rundll32` changes nothing.
+        let line = r"C:\Windows\System32\rundll32.exe C:\PROGRA~1\X\x.dll,Uninstall";
+        assert_eq!(
+            end_on(line, &[r"C:\Windows\System32\rundll32.exe"], &[]).as_deref(),
+            Some(r"C:\Windows\System32\rundll32.exe")
+        );
+    }
+
+    #[test]
+    fn a_folder_name_that_looks_like_an_argument_still_goes_on_as_the_path() {
+        let plant = r"R:\Foo.exe";
+        for line in [
+            r"R:\Foo - Bar\uninst.exe /S",
+            r"R:\Foo -- Bar\uninst.exe /S",
+            r"R:\Foo -beta\uninst.exe /S",
+            r"R:\Foo App.exe /S",
+            r"R:\Foo Two Words\uninst /S",
+        ] {
+            assert_eq!(end_on(line, &[plant], &[]), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_rule_tells_a_path_going_on_from_arguments() {
+        for rest in [
+            r" App\uninst.exe /S",
+            r" App Two\x.exe",
+            r" App.exe",
+            " - Bar\\x.exe",
+            r" -beta\x.exe",
+            r" -x64 Edition\uninst.exe /S",
+            r" sub/x",
+        ] {
+            assert!(continues_as_path(rest), "{rest:?}");
+        }
+        for rest in [
+            "",
+            " ",
+            " /S",
+            " -x",
+            r" /D=C:\x y",
+            r" C:\x",
+            r" \\srv\x",
+            r#" "C:\x y""#,
+            " word",
+            " a b",
+            r" a C:\x",
+            r" //B //Nologo C:\App\uninst.vbs",
+            r" //RS//Tomcat9",
+            " /S/v",
+            " url.dll,FileProtocolHandler https://example.invalid/x",
+            r" REMOVE=ALL INSTALLDIR=C:\App",
+            r" _?=C:\App",
+            r" -p=\\srv\x",
+            r" /config=conf\app.ini",
+        ] {
+            assert!(!continues_as_path(rest), "{rest:?}");
+        }
+    }
+
+    #[test]
+    fn a_planted_file_beside_a_gone_folder_is_never_launched() {
+        let root = crate::backup::TestDir::new("oxidize_split_gone_folder_test");
+        std::fs::create_dir_all(&*root).unwrap();
+        let plant = root.join("Vendor.exe");
+        std::fs::write(&plant, b"").unwrap();
+        let program = root.join("Vendor App").join("uninst.exe");
+        let program = program.to_str().unwrap();
+        let line = format!("{program} /S");
+        // Unknown: the line stays whole, so the planted file is never argv[0].
+        assert_eq!(split_uninstall_command(&line), [line.as_str()]);
+        // With the folder and the program back, the program is found again.
+        std::fs::create_dir_all(root.join("Vendor App")).unwrap();
+        std::fs::write(program, b"").unwrap();
+        assert_eq!(split_uninstall_command(&line), [program, "/S"]);
+    }
+
     #[test]
     fn an_unquoted_program_path_with_spaces_is_not_split_on_them() {
         // The whole point: Windows runs `uninst.exe`, not `C:\Program`.
@@ -706,6 +1081,17 @@ mod tests {
         assert_eq!(split_uninstall_command(&cmd), [cmd.as_str()]);
         std::fs::write(program, b"").unwrap();
         assert_eq!(split_uninstall_command(&cmd), [program, "/S"]);
+    }
+
+    #[test]
+    fn a_file_beside_a_folder_with_a_space_does_not_stand_in_for_a_missing_uninstaller() {
+        let root = crate::backup::TestDir::new("oxidize_split_planted_test");
+        std::fs::create_dir_all(root.join("Vendor App")).unwrap();
+        std::fs::write(root.join("Vendor.exe"), b"").unwrap();
+        let program = root.join("Vendor App").join("uninst.exe");
+        let program = program.to_str().unwrap();
+        let v = split_uninstall_command(&format!("{program} /S"));
+        assert_eq!(v, [program, "/S"]);
     }
 
     #[test]

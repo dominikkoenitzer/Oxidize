@@ -17,6 +17,7 @@ use chrono::NaiveDate;
 use eframe::egui::{self, Color32, RichText};
 
 use oxidize::complete::{self, CloseHow, Outcome, VendorStep};
+use oxidize::documents::{self, Document};
 use oxidize::model::{Confidence, Hive, Leftover, LeftoverKind, Program, ScanReport};
 use oxidize::restore::RestoreItem;
 use oxidize::safety::{self, DeletionOutcome, ItemStatus, SafetyContext};
@@ -49,6 +50,16 @@ fn window_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    // Started as administrator by the window itself: the user's list holds beside this account's.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, path, ..] = args.as_slice() {
+        if flag == "--protected-list" {
+            if let Err(e) = clean::protect::hand_over(std::path::PathBuf::from(path)) {
+                show_message(&util::plain_error(e.as_ref()));
+                std::process::exit(1);
+            }
+        }
+    }
     // A release build has no console, so its failures are told in a box.
     let boxed = cfg!(not(debug_assertions));
     if boxed {
@@ -150,6 +161,8 @@ enum Msg {
         still_installed: bool,
     },
     Removed(DeletionOutcome),
+    /// The dry run of an uninstaller ended; its line.
+    UninstallDryRun(String),
     /// A complete removal ended.
     Completed {
         program: Program,
@@ -194,7 +207,10 @@ enum Tab {
 enum Confirm {
     Uninstall(Program, bool),
     Remove(Vec<Leftover>, String, SafetyContext),
-    Complete(Program, SafetyContext),
+    /// The documents of a person's that the removal of these items left.
+    Documents(Vec<Leftover>, String, SafetyContext, DeletionOutcome),
+    /// With what the scan lists: the question shows it, and nothing else goes.
+    Complete(Program, SafetyContext, ScanReport),
     /// What to clean, and the question that asks about it.
     Clean(clean::Choice, String),
     /// Clear the usage traces; the question that asks about it.
@@ -233,10 +249,10 @@ enum Action {
 struct OxidizeApp {
     // Data.
     programs: Vec<Program>,
-    /// Per-program icon textures, keyed by program id (loaded progressively).
+    /// Per-program icon textures, keyed by `pick` (loaded progressively).
     icons: HashMap<String, egui::TextureHandle>,
     scan: Option<ScanReport>,
-    /// Id of the program the scan belongs to.
+    /// Hive, view and id of the program the scan belongs to (`pick`).
     scan_for: Option<String>,
     checked: Vec<bool>,
     /// The program whose uninstaller ran last. Once it leaves the installed
@@ -249,7 +265,7 @@ struct OxidizeApp {
     tab: Tab,
     filter: String,
     quick: QuickFilter,
-    selected: Option<String>, // selected program's registry-key id
+    selected: Option<String>, // selected program's hive, view and registry id (`pick`)
     sort: Sort,
     /// The search field takes the keyboard once, when the window opens.
     focus_search: bool,
@@ -280,8 +296,15 @@ struct OxidizeApp {
     /// The program whose next scan leaves the status as it is: the re-scan
     /// after a removal that partly failed, so the failed count stays shown.
     keep_status_for: Option<String>,
+    /// The program (`pick`) whose leftovers the running removal takes, so its
+    /// re-scan goes to it and never to another row selected meanwhile.
+    removal_for: Option<String>,
+    /// What the running removal was given, to ask about the documents it leaves.
+    removal_of: Option<(Vec<Leftover>, String, SafetyContext)>,
     log: Vec<String>,
     confirm: Option<Confirm>,
+    /// The program to ask about once its scan is there, since the question shows what goes.
+    ask_after_scan: Option<Program>,
 
     // Channel to receive worker results.
     tx: Sender<Msg>,
@@ -293,6 +316,8 @@ struct OxidizeApp {
     scan_program: fn(&Program) -> ScanReport,
     /// What a list reload runs on its worker thread; a test puts a stand-in here.
     read_programs: fn(bool) -> Vec<Program>,
+    /// What the dry run of an uninstaller reads on its worker thread; a test puts a stand-in here.
+    dry_run_refusal: fn(&uninstall::UninstallPlan) -> Option<String>,
 }
 
 /// Finds the backup by name and puts it back, or only checks it in a dry run.
@@ -302,12 +327,26 @@ fn restore_backup(name: &str, dry_run: bool) -> Result<Vec<RestoreItem>, String>
         .map_err(|e| util::plain_error(e.as_ref()))
 }
 
+/// The id that tells a program apart from another entry with the same
+/// registry id: its hive, view and id, as `HKCU\ID` or `HKLM\WOW6432Node\ID`.
+fn pick(p: &Program) -> String {
+    oxidize::commands::qualified_id(p)
+}
+
 /// Scans the machine for `program`, with one reading of it for both steps.
 fn scan_program(program: &Program) -> ScanReport {
     let snap = scanner::Snapshot::new();
     let target = scanner::build_target_with(program, &snap);
     let installed = uninstall::still_installed(program);
     scanner::scan_with(&target, installed, &snap)
+}
+
+/// The line the dry run of an uninstaller ends with: the run's own sentence when its file or the protected list stops it.
+fn uninstall_dry_run_line(command: &str, refusal: Option<&str>) -> String {
+    match refusal {
+        Some(why) => format!("dry run: {why}"),
+        None => format!("dry run: would run {command}"),
+    }
 }
 
 impl OxidizeApp {
@@ -345,13 +384,17 @@ impl OxidizeApp {
             close_when_done: false,
             status: String::new(),
             keep_status_for: None,
+            removal_for: None,
+            removal_of: None,
             log: Vec::new(),
             confirm: None,
+            ask_after_scan: None,
             tx,
             rx,
             restore_backup,
             scan_program,
             read_programs: registry::enumerate_installed_programs,
+            dry_run_refusal: uninstall::dry_run_refusal,
         }
     }
 
@@ -444,7 +487,7 @@ impl OxidizeApp {
         let items: Vec<Program> = self
             .programs
             .iter()
-            .filter(|p| !self.icons.contains_key(p.id()))
+            .filter(|p| !self.icons.contains_key(&pick(p)))
             .cloned()
             .collect();
         if items.is_empty() {
@@ -455,7 +498,7 @@ impl OxidizeApp {
         std::thread::spawn(move || {
             for program in items {
                 if let Some((_, (rgba, w, h))) = program_icon(&program) {
-                    let id = program.id().to_string();
+                    let id = pick(&program);
                     if tx.send(Msg::Icon { id, rgba, w, h }).is_err() {
                         break;
                     }
@@ -468,37 +511,70 @@ impl OxidizeApp {
     fn start_scan(&mut self, ctx: &egui::Context, program: Program) {
         // A newer scan says what it finds, whatever an earlier removal held.
         self.keep_status_for = None;
+        self.ask_after_scan = None;
         self.status = scanning_status(&program.display_name);
         let scan_program = self.scan_program;
         self.spawn(ctx, move || Msg::Scan {
-            id: program.id().to_string(),
+            id: pick(&program),
             report: scan_program(&program),
         });
     }
 
     fn start_uninstall(&mut self, ctx: &egui::Context, program: Program, silent: bool) {
+        // The uninstaller replaces the result of a complete removal.
+        self.complete = None;
         self.status = format!("Running the uninstaller for {}...", program.display_name);
+        // Off the window's thread: the uninstaller, the wait until it is done and the second look.
         self.spawn(ctx, move || match uninstall::plan(&program, silent) {
-            Ok(plan) => match uninstall::run(&plan) {
-                Ok(status) => Msg::Uninstalled {
-                    message: format!(
-                        "{}: uninstaller {}",
-                        program.display_name,
-                        uninstall::describe_exit(status, plan.is_msi)
-                    ),
-                    still_installed: uninstall::still_installed(&program),
-                    program,
-                },
-                Err(e) => Msg::Error(window_error(&format!(
-                    "Uninstall failed: {}",
-                    util::plain_error(e.as_ref())
-                ))),
-            },
+            Ok(plan) => {
+                let io = std::process::Stdio::inherit;
+                let ran = uninstall::start(&plan, io(), io(), None, String::new);
+                let done = ran.and_then(|ran| {
+                    let gone = ran.gone(|| {
+                        uninstall::wait_for_completion(
+                            &program,
+                            &plan,
+                            complete::VENDOR_WAIT,
+                            ran.started(),
+                        )
+                    })?;
+                    Ok((ran.said, gone))
+                });
+                match done {
+                    Ok((said, gone)) => Msg::Uninstalled {
+                        message: format!("{}: uninstaller {said}", program.display_name),
+                        still_installed: !gone,
+                        program,
+                    },
+                    Err(e) => Msg::Error(window_error(&format!(
+                        "Uninstall failed: {}",
+                        util::plain_error(e.as_ref())
+                    ))),
+                }
+            }
             Err(e) => Msg::Error(format!(
                 "Cannot uninstall {}: {}",
                 program.display_name,
                 util::plain_error(e.as_ref())
             )),
+        });
+    }
+
+    /// The dry run of an uninstaller, off the window's thread, since the protected list's look goes through its folders.
+    fn start_uninstall_dry_run(
+        &mut self,
+        ctx: &egui::Context,
+        program: &Program,
+        plan: uninstall::UninstallPlan,
+    ) {
+        self.status = format!(
+            "dry run: checking the protected list for {}...",
+            program.display_name
+        );
+        let dry_run_refusal = self.dry_run_refusal;
+        self.spawn(ctx, move || {
+            let refusal = dry_run_refusal(&plan);
+            Msg::UninstallDryRun(uninstall_dry_run_line(&plan.display(), refusal.as_deref()))
         });
     }
 
@@ -509,6 +585,8 @@ impl OxidizeApp {
         label: String,
         safety_ctx: SafetyContext,
     ) {
+        self.removal_for = self.selected.clone();
+        self.removal_of = Some((items.clone(), label.clone(), safety_ctx));
         self.status = format!("Removing {}...", count(items.len(), "item", "items"));
         self.spawn(ctx, move || {
             match safety::remove_leftovers(&items, &label, &safety_ctx) {
@@ -521,11 +599,51 @@ impl OxidizeApp {
         });
     }
 
+    /// Remove the documents `left` names, after the question that was only about them.
+    fn start_remove_documents(
+        &mut self,
+        ctx: &egui::Context,
+        items: Vec<Leftover>,
+        label: String,
+        safety_ctx: SafetyContext,
+        left: DeletionOutcome,
+    ) {
+        self.removal_for = self.selected.clone();
+        self.removal_of = None;
+        self.status = format!(
+            "Removing {}...",
+            count(left.documents.len(), "document", "documents")
+        );
+        self.spawn(ctx, move || {
+            match safety::remove_documents(&items, &label, &safety_ctx, &left) {
+                Ok(outcome) => Msg::Removed(outcome),
+                Err(e) => Msg::Error(match safety::BackupRefused::of(&e) {
+                    Some(refused) => format!("Nothing was removed. {}", refused.window_text()),
+                    None => format!("Removal failed: {}", util::plain_error(e.as_ref())),
+                }),
+            }
+        });
+    }
+
+    /// Ask about the documents a removal left, by themselves. A dry run asks nothing.
+    fn ask_about_documents(
+        &mut self,
+        items: Vec<Leftover>,
+        label: String,
+        safety_ctx: SafetyContext,
+        left: &DeletionOutcome,
+    ) {
+        if !left.dry_run && !left.documents.is_empty() && self.confirm.is_none() {
+            self.confirm = Some(Confirm::Documents(items, label, safety_ctx, left.clone()));
+        }
+    }
+
     fn start_remove_completely(
         &mut self,
         ctx: &egui::Context,
         program: Program,
         safety_ctx: SafetyContext,
+        shown: Vec<Leftover>,
     ) {
         self.complete = None;
         let dry_run = safety_ctx.dry_run;
@@ -557,6 +675,7 @@ impl OxidizeApp {
                 level: COMPLETE_LEVEL,
                 dry_run,
                 use_uninstaller: false,
+                shown: Some(shown),
             };
             let outcome = complete::remove_completely(&pc, &program, &target, &plan, &opts);
             Msg::Completed {
@@ -588,21 +707,55 @@ impl OxidizeApp {
         });
     }
 
+    /// The protected list as a clearing or cleaning reads it, right before it starts. When it cannot be used its sentence is shown instead, and nothing runs.
+    fn list_for_clean(&mut self) -> Option<clean::protect::Protected> {
+        // This account's own list is the one a removal reads first; the signed-in user's, shown in the panel, holds beside it.
+        let read = match (&self.cleanup.own_file, &self.cleanup.list_file) {
+            (Some(file), _) | (None, Ok(file)) => {
+                clean::protect::load_for_clean_from(file).map_err(|e| util::plain_error(e.as_ref()))
+            }
+            (None, Err(e)) => Err(e.clone()),
+        };
+        match read {
+            Ok(list) => Some(list),
+            Err(sentence) => {
+                self.log.push(sentence.clone());
+                self.status = sentence;
+                None
+            }
+        }
+    }
+
     fn start_analyse(&mut self, ctx: &egui::Context) {
+        let Some(protected) = self.list_for_clean() else {
+            return;
+        };
         self.status = "Analysing what can be cleaned...".to_string();
         self.cleanup.analysis_jobs = 2;
-        let protected = self.cleanup.protected.clone();
+        let for_traces = protected.clone();
         self.spawn(ctx, move || {
             let (places, analysis) =
                 clean::analyse_this_pc(&protected, clean::RECYCLE_DAYS, clean::Asked::default());
             Msg::Analysed(Box::new((places, analysis)))
         });
-        let protected = self.cleanup.protected.clone();
+        let protected = for_traces;
         self.spawn(ctx, move || {
+            // The lists of recent use are all an account's own.
+            if oxidize::reach::Reach::now().machine_only() {
+                return Msg::TracesFound(Vec::new());
+            }
             let places = clean::traces::TracePlaces::this_pc();
             let shell = clean::traces::shell_for(&places);
             Msg::TracesFound(clean::traces::analyse(&places, &protected, shell.as_ref()))
         });
+    }
+
+    /// Say that a run under another account covers only a part of the PC.
+    fn say_part(&mut self, machine_only: bool) {
+        if machine_only {
+            self.status = oxidize::reach::MACHINE_ONLY.to_string();
+            self.log.push(self.status.clone());
+        }
     }
 
     fn start_find_build_output(&mut self, ctx: &egui::Context) {
@@ -610,18 +763,26 @@ impl OxidizeApp {
             return;
         };
         let places = places.clone();
+        let Some(protected) = self.list_for_clean() else {
+            self.cleanup.drop_look_tick();
+            return;
+        };
         self.status = "Looking for build output...".to_string();
-        let protected = self.cleanup.protected.clone();
         self.spawn(ctx, move || {
             Msg::BuildFound(Box::new(clean::build_output_this_pc(&places, &protected)))
         });
     }
 
     fn start_clear_traces(&mut self, ctx: &egui::Context) {
+        let Some(protected) = self.list_for_clean() else {
+            return;
+        };
         self.status = "Clearing usage traces...".to_string();
         self.log.push("Clearing usage traces".to_string());
-        let protected = self.cleanup.protected.clone();
         self.spawn(ctx, move || {
+            if oxidize::reach::Reach::now().machine_only() {
+                return Msg::TracesCleared(Vec::new());
+            }
             let places = clean::traces::TracePlaces::this_pc();
             let shell = clean::traces::shell_for(&places);
             Msg::TracesCleared(clean::traces::clear(&places, &protected, shell.as_ref()))
@@ -649,6 +810,12 @@ impl OxidizeApp {
     }
 
     fn start_clean(&mut self, ctx: &egui::Context, choice: clean::Choice) {
+        if self.cleanup.analysis.is_none() {
+            return;
+        }
+        let Some(protected) = self.list_for_clean() else {
+            return;
+        };
         let Some((places, analysis)) = self.cleanup.analysis.take() else {
             return;
         };
@@ -658,7 +825,6 @@ impl OxidizeApp {
             "Cleaning {}",
             count(choice.categories.len(), "category", "categories")
         ));
-        let protected = self.cleanup.protected.clone();
         let make_backups = self.make_backups;
         self.spawn(ctx, move || {
             Msg::Cleaned(clean::clean_this_pc(
@@ -708,6 +874,15 @@ impl OxidizeApp {
         ));
         self.status = complete_status(&program.display_name, &outcome, dry_run);
         self.job_done();
+        if let Some(removal) = outcome.removal.as_ref().filter(|_| !dry_run) {
+            let safety_ctx = SafetyContext {
+                dry_run: false,
+                make_backups: !removal.permanent,
+                keep_emptied_parents: false,
+            };
+            let label = program.display_name.clone();
+            self.ask_about_documents(outcome.selected.clone(), label, safety_ctx, removal);
+        }
         if !dry_run {
             // Keeps it selected once it leaves the installed list.
             self.uninstalled = Some(program.clone());
@@ -734,7 +909,7 @@ impl OxidizeApp {
         match result {
             Ok(items) => {
                 let mut restored = 0;
-                let mut failed = 0;
+                let failed = items.iter().filter(|i| i.result.is_err()).count();
                 for item in &items {
                     match &item.result {
                         Ok(()) => {
@@ -743,8 +918,9 @@ impl OxidizeApp {
                             self.log.push(format!("{done} {}", item.path));
                         }
                         Err(e) => {
-                            failed += 1;
-                            self.log.push(format!("failed {}: {e}", item.path));
+                            let stays = item.differs.is_some();
+                            let how = if stays { "kept" } else { "failed" };
+                            self.log.push(format!("{how} {}: {e}", item.path));
                         }
                     }
                 }
@@ -757,9 +933,10 @@ impl OxidizeApp {
                 } else {
                     format!("Restored {} from {name}", count(restored, "item", "items"))
                 };
-                if failed > 0 {
-                    line.push_str(&format!(", {failed} failed"));
-                } else if !dry_run {
+                for part in oxidize::commands::not_restored(&items) {
+                    line.push_str(&format!(", {part}"));
+                }
+                if failed == 0 && !dry_run {
                     self.cleanup.restored(name);
                 }
                 self.log.push(line.clone());
@@ -796,7 +973,7 @@ impl OxidizeApp {
     /// which "Undo" restores. None after a dry run or without backups.
     fn undo_backup(&self) -> Option<&str> {
         let done = self.complete.as_ref()?;
-        if done.dry_run || self.selected.as_deref() != Some(done.program.id()) {
+        if done.dry_run || self.selected.as_deref() != Some(pick(&done.program).as_str()) {
             return None;
         }
         done.outcome.removal.as_ref()?.backup_name.as_deref()
@@ -806,7 +983,7 @@ impl OxidizeApp {
     fn shown_complete(&self) -> Option<&Completed> {
         self.complete
             .as_ref()
-            .filter(|c| self.selected.as_deref() == Some(c.program.id()))
+            .filter(|c| self.selected.as_deref() == Some(pick(&c.program).as_str()))
     }
 
     /// Drain any pending messages from worker threads.
@@ -817,7 +994,7 @@ impl OxidizeApp {
                     let was_listed = self
                         .selected
                         .as_ref()
-                        .is_some_and(|id| self.programs.iter().any(|p| p.id() == id));
+                        .is_some_and(|id| self.programs.iter().any(|p| pick(p) == *id));
                     self.programs = programs;
                     self.job_done();
                     // The count stands beside the search field; the line
@@ -828,8 +1005,8 @@ impl OxidizeApp {
                     // Drop a stale selection, unless it is the program just
                     // uninstalled: what it left behind is scanned now.
                     if let Some(id) = self.selected.clone() {
-                        if !self.programs.iter().any(|p| p.id() == id) {
-                            match self.uninstalled.clone().filter(|p| p.id() == id) {
+                        if !self.programs.iter().any(|p| pick(p) == id) {
+                            match self.uninstalled.clone().filter(|p| pick(p) == id) {
                                 Some(program) => {
                                     // After a complete removal its own
                                     // second scan is already on screen.
@@ -848,9 +1025,9 @@ impl OxidizeApp {
                     // Forget icons for programs that no longer exist, then load
                     // icons for any new ones.
                     {
-                        let ids: std::collections::HashSet<&str> =
-                            self.programs.iter().map(|p| p.id()).collect();
-                        self.icons.retain(|k, _| ids.contains(k.as_str()));
+                        let ids: std::collections::HashSet<String> =
+                            self.programs.iter().map(pick).collect();
+                        self.icons.retain(|k, _| ids.contains(k));
                     }
                     self.spawn_icon_load(ctx);
                 }
@@ -860,7 +1037,11 @@ impl OxidizeApp {
                     // nothing checked.
                     self.checked = report
                         .all()
-                        .map(|l| !report.installed && l.confidence == Confidence::High)
+                        .map(|l| {
+                            !report.installed
+                                && l.confidence == Confidence::High
+                                && l.protected.is_none()
+                        })
                         .collect();
                     if self.keep_status_for.take().as_deref() != Some(id.as_str()) {
                         self.status = if report.installed {
@@ -877,12 +1058,18 @@ impl OxidizeApp {
                             )
                         };
                     }
+                    self.say_part(report.machine_only);
+                    if let Some(p) = self.ask_after_scan.take().filter(|p| pick(p) == id) {
+                        let shown = report.clone();
+                        self.confirm = Some(Confirm::Complete(p, self.safety_ctx(), shown));
+                    }
                     self.scan_for = Some(id);
                     self.scan = Some(report);
                     self.job_done();
                 }
                 // A scan the user has already moved on from; its own status goes too.
                 Msg::Scan { report, .. } => {
+                    self.ask_after_scan = None;
                     if self.status == scanning_status(&report.program_name) {
                         self.status.clear();
                     }
@@ -902,6 +1089,11 @@ impl OxidizeApp {
                     };
                     self.job_done();
                     self.reload_programs(ctx);
+                }
+                Msg::UninstallDryRun(line) => {
+                    self.log.push(line.clone());
+                    self.status = line;
+                    self.job_done();
                 }
                 Msg::Removed(outcome) => {
                     // As the removal ran, not as the setting reads now.
@@ -923,14 +1115,21 @@ impl OxidizeApp {
                     }
                     self.status = line.clone();
                     self.job_done();
+                    if let Some((items, label, safety_ctx)) = self.removal_of.take() {
+                        self.ask_about_documents(items, label, safety_ctx, &outcome);
+                    }
                     if !dry_run {
-                        // Re-scan to show what remains, and refresh the list.
+                        // Re-scan what the removal was for, if it is still the one selected.
                         self.scan = None;
-                        if let Some(program) = self.selected_program() {
+                        let removal_for = self.removal_for.take();
+                        let program = self
+                            .selected_program()
+                            .filter(|p| removal_for.as_deref() == Some(pick(p).as_str()));
+                        if let Some(program) = program {
                             let program = program.clone();
                             self.start_scan(ctx, program);
-                            if outcome.failed > 0 {
-                                // What failed stays in view through the re-scan.
+                            if outcome.failed + outcome.kept + outcome.documents.len() > 0 {
+                                // What failed or was kept stays in view through the re-scan.
                                 self.status = line;
                                 self.keep_status_for = self.selected.clone();
                             }
@@ -966,6 +1165,7 @@ impl OxidizeApp {
                 Msg::Analysed(found) => {
                     let (places, analysis) = *found;
                     self.status = analysed_status(&analysis, &analysis.default_choice());
+                    self.say_part(analysis.machine_only);
                     self.cleanup.take_analysis(places, analysis);
                     self.analysis_part_done();
                     self.job_done();
@@ -1000,12 +1200,19 @@ impl OxidizeApp {
         }
     }
 
+    /// The selected entry, told apart from another with the same id by its hive and view.
     fn selected_program(&self) -> Option<&Program> {
         let id = self.selected.as_ref()?;
         self.programs
             .iter()
-            .find(|p| p.id() == id)
-            .or_else(|| self.uninstalled.as_ref().filter(|p| p.id() == id))
+            .find(|p| pick(p) == *id)
+            .or_else(|| self.uninstalled.as_ref().filter(|p| pick(p) == *id))
+    }
+
+    /// Select the program in this row of `self.programs`.
+    fn select_row(&mut self, i: usize) {
+        let id = pick(&self.programs[i]);
+        self.select(&id);
     }
 
     /// The programs the table shows, as indices into `self.programs`: the ones
@@ -1023,8 +1230,8 @@ impl OxidizeApp {
         idx
     }
 
-    /// Select the program with this id. A different program drops the scan
-    /// of the one before.
+    /// Select the program with this `pick` id. A different program drops the
+    /// scan of the one before.
     fn select(&mut self, id: &str) {
         if self.selected.as_deref() != Some(id) {
             self.selected = Some(id.to_string());
@@ -1062,10 +1269,9 @@ impl OxidizeApp {
         let at = self
             .selected
             .as_deref()
-            .and_then(|id| display.iter().position(|&i| self.programs[i].id() == id));
+            .and_then(|id| display.iter().position(|&i| pick(&self.programs[i]) == id));
         if let Some(row) = moved(at, display.len(), by) {
-            let id = self.programs[display[row]].id().to_string();
-            self.select(&id);
+            self.select_row(display[row]);
             self.reveal = true;
         }
     }
@@ -1098,7 +1304,10 @@ impl OxidizeApp {
                     )
                 }
             }
-            Confirm::Complete(p, ctx) => complete_confirm_text(&p.display_name, ctx),
+            Confirm::Documents(_, _, ctx, o) => {
+                documents::question(&o.documents, ctx.make_backups).unwrap_or_default()
+            }
+            Confirm::Complete(p, ctx, _) => complete_confirm_text(&p.display_name, ctx),
             Confirm::Clean(_, text) => text.clone(),
             Confirm::Traces(text) => text.clone(),
         };
@@ -1109,7 +1318,14 @@ impl OxidizeApp {
                 format!("Remove {}", count(items.len(), "item", "items")),
                 !ctx.make_backups,
             ),
-            Confirm::Complete(_, ctx) => ("Remove completely".to_string(), !ctx.make_backups),
+            Confirm::Documents(_, _, ctx, o) => (
+                format!(
+                    "Remove {}",
+                    count(o.documents.len(), "document", "documents")
+                ),
+                !ctx.make_backups,
+            ),
+            Confirm::Complete(_, ctx, _) => ("Remove completely".to_string(), !ctx.make_backups),
             Confirm::Clean(choice, _) => (
                 match &self.cleanup.analysis {
                     Some((_, a)) => format!("Clean {}", util::human_size(a.chosen_bytes(choice))),
@@ -1121,6 +1337,12 @@ impl OxidizeApp {
                     .any(|c| !c.backed_up(self.make_backups)),
             ),
             Confirm::Traces(_) => ("Clear".to_string(), true),
+        };
+
+        let goes = match self.confirm.as_ref().unwrap() {
+            Confirm::Complete(_, _, shown) => goes_completely(shown),
+            Confirm::Documents(_, _, _, o) => documents_list(&o.documents),
+            _ => Vec::new(),
         };
 
         let mut decision: Option<bool> = None;
@@ -1135,6 +1357,17 @@ impl OxidizeApp {
                 let t = Tint::for_ui(ui);
                 ui.set_width(420.0);
                 ui.add(egui::Label::new(RichText::new(message).size(15.0).color(t.text)).wrap());
+                if !goes.is_empty() {
+                    ui.add_space(10.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("confirm-list")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for line in &goes {
+                                ui.add(egui::Label::new(RichText::new(line).color(t.weak)).wrap());
+                            }
+                        });
+                }
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
                     let size = egui::vec2(0.0, 32.0);
@@ -1163,7 +1396,12 @@ impl OxidizeApp {
                 Confirm::Remove(items, label, safety) => {
                     self.start_remove(ctx, items, label, safety)
                 }
-                Confirm::Complete(p, safety) => self.start_remove_completely(ctx, p, safety),
+                Confirm::Documents(items, label, safety, left) => {
+                    self.start_remove_documents(ctx, items, label, safety, left)
+                }
+                Confirm::Complete(p, safety, shown) => {
+                    self.start_remove_completely(ctx, p, safety, shown.items)
+                }
                 Confirm::Clean(choice, _) => self.start_clean(ctx, choice),
                 Confirm::Traces(_) => self.start_clear_traces(ctx),
             },
@@ -1173,29 +1411,50 @@ impl OxidizeApp {
     }
 }
 
+/// The documents a question is about, one line each.
+fn documents_list(found: &[Document]) -> Vec<String> {
+    found
+        .iter()
+        .map(|d| format!("{} ({})", d.path.display(), util::human_size(d.bytes)))
+        .collect()
+}
+
+/// What "Remove completely" takes of the scan's list, one line each. The program's own entry is on no list while it is installed.
+fn goes_completely(shown: &ScanReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if shown.installed {
+        lines.push("Its entry in the list of installed programs".to_string());
+    }
+    lines.extend(
+        shown
+            .items
+            .iter()
+            .filter(|l| l.confidence <= COMPLETE_LEVEL && l.protected.is_none())
+            .map(|l| format!("{} ({})", l.path, l.reason)),
+    );
+    lines
+}
+
 /// The question "Remove completely" asks, worded from the window's settings.
 fn complete_confirm_text(name: &str, ctx: &SafetyContext) -> String {
-    let level = match COMPLETE_LEVEL {
-        Confidence::High => "high",
-        Confidence::Medium => "medium",
-        Confidence::Low => "low",
-    };
     if ctx.dry_run {
         format!(
             "Preview removing {name} completely? Dry run is on: nothing is closed or removed, \
-             the result lists what would go at {level} confidence."
+             what is listed here would go, also data its own uninstaller offers to keep, and a \
+             folder or key of the vendor's that is empty then."
         )
     } else if ctx.make_backups {
         // The backup holds only what Oxidize removes itself.
         format!(
-            "Remove {name} completely? Running copies are asked to close, everything found at \
-             {level} confidence is removed, a backup is kept. What its own uninstaller removes, \
-             if it runs, is not in the backup."
+            "Remove {name} completely? Running copies are asked to close and what is listed \
+             here goes, also data its own uninstaller offers to keep, and a folder or key of the \
+             vendor's that is empty then. A backup is kept. What its own uninstaller removes, if it runs, is not in the backup."
         )
     } else {
         format!(
-            "Remove {name} completely? Running copies are asked to close, everything found at \
-             {level} confidence is removed permanently, no backup is kept."
+            "Remove {name} completely? Running copies are asked to close and what is listed \
+             here goes permanently, also data its own uninstaller offers to keep, and a folder or \
+             key of the vendor's that is empty then. No backup is kept."
         )
     }
 }
@@ -1235,18 +1494,27 @@ fn removal_log(outcome: &DeletionOutcome, dry_run: bool) -> Vec<String> {
             ItemStatus::AlreadyGone => lines.push(format!("already gone {}", item.path)),
             ItemStatus::Failed(e) => lines.push(format!("failed {}: {e}", item.path)),
             ItemStatus::WouldRemove => lines.push(format!("would remove {}", item.path)),
+            ItemStatus::Changed => lines.push(format!("kept {}: {}", item.path, safety::CHANGED)),
+            ItemStatus::DocumentsKept(stay) => lines.push(format!(
+                "kept {}: only {}",
+                item.path,
+                documents::count_text(stay).unwrap_or_default()
+            )),
         }
     }
+    // A dry run names the emptied folders and keys the real run removes.
+    let verb = if dry_run { "would remove" } else { "removed" };
     for p in &outcome.emptied_parents {
-        lines.push(format!("removed {} (emptied folder)", p.display()));
+        lines.push(format!("{verb} {} (emptied folder)", p.display()));
     }
     for k in &outcome.emptied_keys {
-        lines.push(format!("removed {k} (emptied key)"));
+        lines.push(format!("{verb} {k} (emptied key)"));
     }
+    let emptied = outcome.emptied_parents.len() + outcome.emptied_keys.len();
     lines.push(if dry_run {
         format!(
             "dry run: {} would be removed",
-            count(outcome.attempted, "item", "items")
+            count(outcome.attempted + emptied, "item", "items")
         )
     } else {
         let mut parts = vec![format!("{} removed", outcome.deleted)];
@@ -1256,6 +1524,10 @@ fn removal_log(outcome: &DeletionOutcome, dry_run: bool) -> Vec<String> {
         if outcome.failed > 0 {
             parts.push(format!("{} failed", outcome.failed));
         }
+        if outcome.kept > 0 {
+            parts.push(format!("{} kept, {}", outcome.kept, safety::CHANGED));
+        }
+        parts.extend(documents::count_text(&outcome.documents).map(|what| format!("{what} kept")));
         parts.join(", ")
     });
     lines
@@ -1352,7 +1624,10 @@ fn scanning_status(name: &str) -> String {
 
 /// One line on how a complete removal ended, for the status bar.
 fn complete_status(name: &str, out: &Outcome, dry_run: bool) -> String {
-    if dry_run {
+    if let Some(stop) = out.would_stop.as_ref().filter(|_| dry_run) {
+        // The protected list would keep the uninstaller from starting: the run's own sentence.
+        format!("dry run: {stop}")
+    } else if dry_run {
         format!(
             "dry run: {} of {name} would be removed",
             count(out.selected.len(), "item", "items")
@@ -1369,16 +1644,38 @@ fn complete_status(name: &str, out: &Outcome, dry_run: bool) -> String {
         e.clone()
     } else if out.uninstaller_left_it_registered() {
         format!(
-            "{name} is still registered. The uninstaller may have been cancelled or is still running."
+            "{name} is still registered. The uninstaller may have been cancelled or has failed."
+        )
+    } else if let Some(what) = only_documents_stay(out) {
+        format!("{name}: {what} kept.")
+    } else if !out.unseen.is_empty() && out.unseen.len() == out.verdict.remaining.len() {
+        format!(
+            "{name}: {} not on the list before. Scan for leftovers to remove what is still there.",
+            count(out.unseen.len(), "item was", "items were")
         )
     } else if !out.verdict.remaining.is_empty() {
         format!(
             "{name}: {} still there.",
             count(out.verdict.remaining.len(), "item is", "items are")
         )
+    } else if out.report.machine_only {
+        oxidize::reach::MACHINE_ONLY.to_string()
+    } else if out
+        .removal
+        .as_ref()
+        .is_some_and(|o| o.failed == 0 && o.kept > 0)
+    {
+        format!("{name}: some items stay, as they changed since they were shown.")
     } else {
         format!("{name}: some items could not be removed.")
     }
+}
+
+/// The documents of a person's, when nothing else is left of the program.
+fn only_documents_stay(out: &Outcome) -> Option<String> {
+    let removal = out.removal.as_ref().filter(|o| o.failed == 0)?;
+    let on_purpose = out.verdict.remaining.iter().all(|l| removal.stayed(l));
+    documents::count_text(&removal.documents).filter(|_| on_purpose)
 }
 
 /// How many items a complete removal took: each removed item and every
@@ -1596,11 +1893,7 @@ impl OxidizeApp {
                 Action::Uninstall(p) if self.confirm.is_none() => {
                     if self.dry_run {
                         match uninstall::plan(&p, self.silent) {
-                            Ok(plan) => {
-                                let line = format!("dry run: would run {}", plan.display());
-                                self.log.push(line.clone());
-                                self.status = line;
-                            }
+                            Ok(plan) => self.start_uninstall_dry_run(ctx, &p, plan),
                             Err(e) => {
                                 let line = format!(
                                     "Cannot uninstall {}: {}",
@@ -1624,7 +1917,24 @@ impl OxidizeApp {
                     }
                 }
                 Action::RemoveCompletely(p) if self.confirm.is_none() => {
-                    self.confirm = Some(Confirm::Complete(p, self.safety_ctx()));
+                    let id = pick(&p);
+                    match &self.scan {
+                        // A list from before the program was installed again shows less than what goes.
+                        Some(report)
+                            if report.installed
+                                && self.scan_for.as_deref() == Some(id.as_str()) =>
+                        {
+                            let shown = report.clone();
+                            self.confirm = Some(Confirm::Complete(p, self.safety_ctx(), shown));
+                        }
+                        // The question shows what goes, so the scan comes first.
+                        _ => {
+                            self.complete = None;
+                            self.selected = Some(id);
+                            self.start_scan(ctx, p.clone());
+                            self.ask_after_scan = Some(p);
+                        }
+                    }
                 }
                 // A question is already on screen: let the user answer it first.
                 Action::Uninstall(_) | Action::Remove(..) | Action::RemoveCompletely(_) => {}
@@ -1940,7 +2250,7 @@ impl OxidizeApp {
             let row = self
                 .selected
                 .as_deref()
-                .and_then(|id| display.iter().position(|&i| self.programs[i].id() == id));
+                .and_then(|id| display.iter().position(|&i| pick(&self.programs[i]) == id));
             if let Some(row) = row {
                 offset = scroll_to_show(row, self.table_view.0, self.table_view.1);
             }
@@ -1969,8 +2279,7 @@ impl OxidizeApp {
             });
             self.table_view = (out.state.clamped_offset().y, out.inner_rect.height());
             if let Some(i) = out.inner {
-                let id = self.programs[i].id().to_string();
-                self.select(&id);
+                self.select_row(i);
             }
         });
     }
@@ -2036,7 +2345,7 @@ impl OxidizeApp {
         font: &egui::FontId,
     ) -> egui::Response {
         let program = &self.programs[i];
-        let selected = self.selected.as_deref() == Some(program.id());
+        let selected = self.selected.as_deref() == Some(pick(program).as_str());
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), ROW_HEIGHT),
             egui::Sense::click(),
@@ -2056,7 +2365,7 @@ impl OxidizeApp {
         } else if response.hovered() {
             painter.rect_filled(rect, 4.0, t.hover);
         }
-        if let Some(tex) = self.icons.get(program.id()) {
+        if let Some(tex) = self.icons.get(&pick(program)) {
             let icon = egui::Rect::from_center_size(
                 egui::pos2(rect.left() + ROW_PAD + ICON / 2.0, rect.center().y),
                 egui::vec2(ICON, ICON),
@@ -2140,7 +2449,7 @@ impl OxidizeApp {
                 }
 
                 // Scan results, only when they belong to the selected program.
-                let belongs = self.scan_for.as_deref() == Some(program.id());
+                let belongs = self.scan_for.as_deref() == Some(pick(&program).as_str());
                 match (&scan, belongs) {
                     (Some(report), true) => {
                         scan_results(ui, t, &program, report, &mut checked, self.dry_run, action)
@@ -2168,7 +2477,7 @@ impl OxidizeApp {
         action: &mut Option<Action>,
     ) {
         ui.horizontal_top(|ui| {
-            if let Some(tex) = self.icons.get(program.id()) {
+            if let Some(tex) = self.icons.get(&pick(program)) {
                 ui.image(egui::load::SizedTexture::new(
                     tex.id(),
                     egui::vec2(32.0, 32.0),
@@ -2304,7 +2613,7 @@ fn scan_results(
     ui.horizontal(|ui| {
         if ui.small_button("Check High").clicked() {
             for (i, l) in report.all().enumerate() {
-                checked[i] = l.confidence == Confidence::High;
+                checked[i] = l.confidence == Confidence::High && l.protected.is_none();
             }
         }
         if ui.small_button("Check all").clicked() {
@@ -2379,7 +2688,7 @@ fn show_complete(ui: &mut egui::Ui, t: &Tint, done: &Completed, undo: bool, idle
         ui.add(
             egui::Label::new(
                 RichText::new(format!(
-                    "{} is still registered. The uninstaller may have been cancelled or is still running.",
+                    "{} is still registered. The uninstaller may have been cancelled or has failed.",
                     done.program.display_name
                 ))
                 .color(t.amber),
@@ -3824,12 +4133,15 @@ mod tests {
         let mut app = OxidizeApp::blank(cleanup::Cleanup::from_file(Ok(stand_in_list())));
         app.scan_program = stand_in_scan;
         app.read_programs = stand_in_programs;
+        // Neither its file nor the protected list keeps an uninstaller from starting.
+        app.dry_run_refusal = |_| None;
         app
     }
 
     /// A scan that finds nothing of a program that is gone.
     fn stand_in_scan(program: &Program) -> ScanReport {
         ScanReport {
+            machine_only: false,
             program_name: program.display_name.clone(),
             installed: false,
             items: Vec::new(),
@@ -3844,8 +4156,27 @@ mod tests {
     /// How long the stand-ins' answers may take to come back.
     const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-    fn stand_in_list() -> std::path::PathBuf {
-        std::env::temp_dir().join("oxidize-gui-test-protected.txt")
+    /// A row's own list file, gone when the row's thread ends.
+    struct ListFile(std::path::PathBuf);
+
+    impl Drop for ListFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    thread_local! {
+        static LIST: ListFile = {
+            let id = format!("{:?}", std::thread::current().id());
+            let id: String = id.chars().filter(|c| c.is_ascii_digit()).collect();
+            let name = format!("oxidize-gui-test-protected-{}-{id}.txt", std::process::id());
+            ListFile(std::env::temp_dir().join(name))
+        };
+    }
+
+    /// The protected list this row reads and saves, never the user's own.
+    pub(crate) fn stand_in_list() -> std::path::PathBuf {
+        LIST.with(|list| list.0.clone())
     }
 
     #[test]
@@ -4016,6 +4347,7 @@ mod tests {
             elevated: false,
             recycle_bin_days: clean::RECYCLE_DAYS,
             protected: Vec::new(),
+            machine_only: false,
         };
         app.cleanup.analysis = Some((clean::Places::default(), analysis));
         app.cleanup.slate.found = Some(Vec::new());
@@ -4031,6 +4363,57 @@ mod tests {
         }
         assert!(app.log.is_empty(), "{:?}", app.log);
         assert_eq!(app.jobs, 0);
+    }
+
+    #[test]
+    fn a_list_with_a_line_that_names_no_folder_stops_every_clearing_and_cleaning() {
+        let ctx = egui::Context::default();
+        let dir =
+            std::env::temp_dir().join(format!("oxidize-gui-broken-list-{}", std::process::id()));
+        let file = dir.join(r"Oxidize\protected.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for (lines, why) in [
+            (
+                "C:\\Keep\nWork\\Keep\n",
+                "is not a full path with a drive letter",
+            ),
+            (
+                "%OXIDIZE_NEVER_SET%\\Keep\n",
+                "names a variable that is not set",
+            ),
+            ("C:\\\n", "is a whole drive"),
+        ] {
+            std::fs::write(&file, lines).unwrap();
+            let mut app = OxidizeApp::blank(cleanup::Cleanup::from_file(Ok(file.clone())));
+            // The panel opens and names the line; the list it shows is what could be read.
+            let broken = app.cleanup.broken.clone().unwrap_or_default();
+            assert!(broken.contains(why), "{broken}");
+            assert!(app.cleanup.unreadable.is_none());
+            app.cleanup
+                .take_analysis(clean::Places::default(), cleanup::tests::analysis());
+            app.cleanup.slate.found = Some(Vec::new());
+            app.start_clear_traces(&ctx);
+            assert_eq!(app.status, broken);
+            app.start_clean(&ctx, clean::Choice::default());
+            assert_eq!(app.status, broken);
+            assert!(app.cleanup.analysis.is_some(), "the analysis stays");
+            app.start_analyse(&ctx);
+            assert_eq!(app.status, broken);
+            assert_eq!(app.jobs, 0, "nothing ran");
+            // Saving from the window keeps the line it could not read.
+            app.cleanup.new_protected = dir.join("Also").display().to_string();
+            app.cleanup.add_protected();
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert!(saved.contains(lines.lines().last().unwrap()), "{saved}");
+        }
+        // A list that cannot be read: a folder where the file should be.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+        let mut app = OxidizeApp::blank(cleanup::Cleanup::from_file(Ok(file.clone())));
+        app.start_clear_traces(&ctx);
+        assert!(app.status.contains("cannot be read"), "{}", app.status);
+        assert_eq!(app.jobs, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An analysis with the build output row ticked to look, as a click
@@ -4148,7 +4531,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = app();
         app.programs = vec![program.clone()];
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
 
         // The uninstaller ran and the program left the installed list.
         app.tx
@@ -4161,8 +4544,8 @@ mod tests {
         app.tx.send(Msg::Programs(Vec::new())).unwrap();
         app.drain_messages(&ctx);
 
-        assert_eq!(app.selected.as_deref(), Some(program.id()));
-        assert_eq!(app.selected_program().map(Program::id), Some(program.id()));
+        assert_eq!(app.selected.as_deref(), Some(pick(&program).as_str()));
+        assert_eq!(app.selected_program().map(pick), Some(pick(&program)));
 
         // And it is scanned again, now as a program that is gone, so its
         // leftovers can be ticked and removed.
@@ -4172,9 +4555,9 @@ mod tests {
             app.drain_messages(&ctx);
         }
         let report = app.scan.as_ref().expect("the program is scanned again");
-        assert_eq!(app.scan_for.as_deref(), Some(program.id()));
+        assert_eq!(app.scan_for.as_deref(), Some(pick(&program).as_str()));
         assert!(!report.installed);
-        assert_eq!(app.selected.as_deref(), Some(program.id()));
+        assert_eq!(app.selected.as_deref(), Some(pick(&program).as_str()));
 
         // A later reload, such as Refresh, keeps the leftovers on screen.
         assert_eq!(app.jobs, 0);
@@ -4182,6 +4565,125 @@ mod tests {
         app.drain_messages(&ctx);
         assert!(app.scan.is_some(), "the leftovers on screen were dropped");
         assert_eq!(app.jobs, 0, "a second scan started");
+    }
+
+    /// `Lumen_is1` once per machine and once per user.
+    fn two_copies() -> (Program, Program) {
+        let mut machine = example_program();
+        machine.registry_key = "Lumen_is1".to_string();
+        machine.display_name = "Lumen".to_string();
+        machine.source = RegistrySource::new(Hive::LocalMachine, RegistryView::Native64);
+        let mut user = machine.clone();
+        user.source = RegistrySource::new(Hive::CurrentUser, RegistryView::Native64);
+        (machine, user)
+    }
+
+    #[test]
+    fn the_second_of_two_entries_with_one_id_is_the_one_chosen() {
+        let (machine, user) = two_copies();
+        let mut app = app();
+        app.programs = vec![machine.clone(), user.clone()];
+        app.select_row(1);
+        let chosen = app.selected_program().expect("a program is selected");
+        assert_eq!(chosen.source, user.source);
+        assert_eq!(app.selected.as_deref(), Some(r"HKCU\Lumen_is1"));
+        // The table marks only the row clicked.
+        let marked: Vec<bool> = app
+            .programs
+            .iter()
+            .map(|p| app.selected.as_deref() == Some(pick(p).as_str()))
+            .collect();
+        assert_eq!(marked, [false, true]);
+    }
+
+    #[test]
+    fn a_removal_rescans_its_own_copy_and_never_the_one_selected_since() {
+        let (machine, user) = two_copies();
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.programs = vec![machine.clone(), user.clone()];
+        app.select_row(0);
+        let ctx_safety = SafetyContext {
+            dry_run: false,
+            make_backups: false,
+            keep_emptied_parents: false,
+        };
+        app.start_remove(&ctx, Vec::new(), "Lumen".to_string(), ctx_safety);
+        // The user clicks the other copy while the removal runs.
+        app.select_row(1);
+        let start = std::time::Instant::now();
+        while app.jobs > 0 && start.elapsed() < ANSWER_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            app.drain_messages(&ctx);
+        }
+        assert_ne!(app.scan_for.as_deref(), Some(r"HKCU\Lumen_is1"));
+        assert_eq!(app.keep_status_for, None);
+    }
+
+    #[test]
+    fn the_copy_that_stays_is_not_taken_for_the_one_uninstalled() {
+        let (machine, user) = two_copies();
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.programs = vec![machine.clone(), user.clone()];
+        app.select_row(0);
+        app.tx
+            .send(Msg::Uninstalled {
+                program: machine.clone(),
+                message: "done".to_string(),
+                still_installed: false,
+            })
+            .unwrap();
+        // The per-user copy still stands.
+        app.tx.send(Msg::Programs(vec![user.clone()])).unwrap();
+        app.drain_messages(&ctx);
+        let chosen = app
+            .selected_program()
+            .expect("the uninstalled one stays selected");
+        assert_eq!(chosen.source, machine.source);
+        // What is scanned next is what the machine-wide copy left, not the per-user copy.
+        let start = std::time::Instant::now();
+        while app.scan.is_none() && start.elapsed() < ANSWER_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            app.drain_messages(&ctx);
+        }
+        assert_eq!(app.scan_for.as_deref(), Some(r"HKLM\Lumen_is1"));
+    }
+
+    #[test]
+    fn an_uninstall_after_a_dry_run_drops_the_preview_and_scans_the_leftovers() {
+        let program = example_program();
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.programs = vec![program.clone()];
+        app.selected = Some(pick(&program));
+        app.on_completed(program.clone(), finished(None), true);
+        assert!(app.shown_complete().is_some());
+
+        // No uninstall string, so the job answers with an error at once.
+        app.start_uninstall(&ctx, program.clone(), true);
+        assert!(app.shown_complete().is_none(), "the dry run is still shown");
+        let start = std::time::Instant::now();
+        while app.jobs > 0 && start.elapsed() < ANSWER_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            app.drain_messages(&ctx);
+        }
+
+        app.tx
+            .send(Msg::Uninstalled {
+                program: program.clone(),
+                message: "done".to_string(),
+                still_installed: false,
+            })
+            .unwrap();
+        app.tx.send(Msg::Programs(Vec::new())).unwrap();
+        app.drain_messages(&ctx);
+        let start = std::time::Instant::now();
+        while app.scan.is_none() && start.elapsed() < ANSWER_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            app.drain_messages(&ctx);
+        }
+        assert!(app.scan.is_some(), "the leftovers were not scanned");
     }
 
     #[test]
@@ -4214,13 +4716,14 @@ mod tests {
 
     /// A scan of this program that is answered while another is selected.
     fn stale_scan(app: &mut OxidizeApp, program: &Program) -> Msg {
-        app.select(program.id());
+        app.select(&pick(program));
         app.status = scanning_status(&program.display_name);
         app.jobs = 1;
         app.select("another-program");
         Msg::Scan {
-            id: program.id().to_string(),
+            id: pick(program),
             report: ScanReport {
+                machine_only: false,
                 program_name: program.display_name.clone(),
                 ..ScanReport::default()
             },
@@ -4326,7 +4829,8 @@ mod tests {
         let program = example_program();
         let mut app = app();
         app.programs = vec![program.clone()];
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
+        app.removal_for = app.selected.clone();
         app.jobs = 1;
         let outcome = DeletionOutcome {
             attempted: 2,
@@ -4365,13 +4869,14 @@ mod tests {
         // A later scan of it says what it found, as before.
         app.jobs = 1;
         let report = ScanReport {
+            machine_only: false,
             program_name: "Example Player".to_string(),
             installed: false,
             items: Vec::new(),
         };
         app.tx
             .send(Msg::Scan {
-                id: program.id().to_string(),
+                id: pick(&program),
                 report,
             })
             .unwrap();
@@ -4390,7 +4895,8 @@ mod tests {
         };
         let mut app = app();
         app.programs = vec![program.clone(), other.clone()];
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
+        app.removal_for = app.selected.clone();
         app.jobs = 1;
         let outcome = DeletionOutcome {
             attempted: 2,
@@ -4404,7 +4910,7 @@ mod tests {
 
         // Another program is picked while the re-scan runs, so its answer is
         // dropped. The list reload is left out to keep that selection.
-        app.select(other.id());
+        app.select(&pick(&other));
         let answers = wait_for_answers(&mut app, 2);
         app.job_done();
         for msg in answers {
@@ -4416,7 +4922,7 @@ mod tests {
         assert!(!app.busy());
 
         // Back to the first program and a scan of it.
-        app.select(program.id());
+        app.select(&pick(&program));
         app.act(&ctx, Action::Scan(program.clone()));
         assert_eq!(app.status, "Scanning for leftovers of Example Player...");
         for msg in wait_for_answers(&mut app, 1) {
@@ -4451,7 +4957,7 @@ mod tests {
     fn undoing_one_backup_leaves_the_undo_of_another() {
         let program = example_program();
         let mut app = app();
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.on_completed(program.clone(), finished(Some("example-player-1")), false);
         assert_eq!(app.undo_backup(), Some("example-player-1"));
 
@@ -4459,6 +4965,7 @@ mod tests {
         let restored = Ok(vec![RestoreItem {
             path: "a folder".to_string(),
             result: Ok(()),
+            differs: None,
         }]);
         app.on_restored("Oxidize clean", restored.clone(), false);
         assert_eq!(app.undo_backup(), Some("example-player-1"));
@@ -4532,6 +5039,7 @@ mod tests {
             }],
             would_close: Vec::new(),
             would_end: Vec::new(),
+            would_stop: None,
             vendor: VendorStep::Skip {
                 reason: "installed for this user only".to_string(),
             },
@@ -4544,6 +5052,7 @@ mod tests {
                 backup_name: backup.map(str::to_string),
                 ..DeletionOutcome::default()
             }),
+            unseen: Vec::new(),
             verdict: complete::Verdict {
                 nothing_left: true,
                 still_installed: false,
@@ -4554,6 +5063,7 @@ mod tests {
             error: None,
             error_chain: None,
             refused: None,
+            end: oxidize::uninstall::End::Ran,
             seconds: 4.2,
         }
     }
@@ -4562,7 +5072,7 @@ mod tests {
     fn a_complete_removal_is_stored_with_its_undo_backup() {
         let program = example_program();
         let mut app = app();
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.jobs = 1;
 
         let reload = app.on_completed(program.clone(), finished(Some("example-player-1")), false);
@@ -4573,7 +5083,7 @@ mod tests {
         assert!(done.outcome.complete());
         assert_eq!(app.undo_backup(), Some("example-player-1"));
         // It stays reachable once it leaves the installed list.
-        assert_eq!(app.selected_program().map(Program::id), Some(program.id()));
+        assert_eq!(app.selected_program().map(pick), Some(pick(&program)));
         assert_eq!(app.status, "Example Player: nothing left.");
         for line in [
             "Closed 1 running process",
@@ -4591,7 +5101,7 @@ mod tests {
         let program = example_program();
         let ctx = egui::Context::default();
         let mut app = app();
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         let mut outcome = finished(Some("example-player-1"));
         outcome.closed.clear();
         outcome.removal = None;
@@ -4623,7 +5133,7 @@ mod tests {
     fn undo_shows_only_with_a_backup() {
         let program = example_program();
         let mut app = app();
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
 
         app.on_completed(program.clone(), finished(None), false);
         assert_eq!(app.undo_backup(), None, "no backup was made");
@@ -4666,17 +5176,19 @@ mod tests {
     fn undo_logs_each_item_and_clears_the_result_once_all_is_back() {
         let program = example_program();
         let mut app = app();
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.on_completed(program, finished(Some("example-player-1")), false);
 
         let items = vec![
             RestoreItem {
                 path: r"C:\Users\me\AppData\Local\ExamplePlayer".to_string(),
                 result: Ok(()),
+                differs: None,
             },
             RestoreItem {
                 path: r"HKCU\Software\Example Studio".to_string(),
                 result: Err("access denied".to_string()),
+                differs: None,
             },
         ];
         assert!(app.on_restored("example-player-1", Ok(items), false));
@@ -4694,6 +5206,7 @@ mod tests {
         let rest = vec![RestoreItem {
             path: "Example Studio".to_string(),
             result: Ok(()),
+            differs: None,
         }];
         assert!(app.on_restored("example-player-1", Ok(rest), false));
         assert!(app.complete.is_none());
@@ -4716,6 +5229,7 @@ mod tests {
             Ok(vec![RestoreItem {
                 path: r"D:\Games\ExamplePlayer".to_string(),
                 result: Ok(()),
+                differs: None,
             }])
         }
         let program = example_program();
@@ -4723,7 +5237,7 @@ mod tests {
         let mut app = app();
         app.restore_backup = stand_in;
         app.dry_run = true;
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.on_completed(program, finished(Some("example-player-1")), false);
 
         app.act(&ctx, Action::Undo("example-player-1".to_string()));
@@ -4754,17 +5268,82 @@ mod tests {
         };
         assert_eq!(
             complete_confirm_text("Example Player", &ctx(false, true)),
-            "Remove Example Player completely? Running copies are asked to close, everything \
-             found at high confidence is removed, a backup is kept. What its own uninstaller \
-             removes, if it runs, is not in the backup."
+            "Remove Example Player completely? Running copies are asked to close and what is \
+             listed here goes, also data its own uninstaller offers to keep, and a folder or key \
+             of the vendor's that is empty then. A backup is kept. What its own uninstaller removes, if it runs, is not in the backup."
         );
         assert_eq!(
             complete_confirm_text("Example Player", &ctx(false, false)),
-            "Remove Example Player completely? Running copies are asked to close, everything \
-             found at high confidence is removed permanently, no backup is kept."
+            "Remove Example Player completely? Running copies are asked to close and what is \
+             listed here goes permanently, also data its own uninstaller offers to keep, and a \
+             folder or key of the vendor's that is empty then. No backup is kept."
         );
         assert!(complete_confirm_text("Example Player", &ctx(true, true))
             .contains("nothing is closed or removed"));
+    }
+
+    #[test]
+    fn the_question_shows_what_goes_and_nothing_else() {
+        let key = |confidence, sub: &str| {
+            Leftover::reg_key(Hive::CurrentUser, sub, confidence, "named like it")
+        };
+        let mut kept = key(Confidence::High, r"Software\Kept");
+        kept.protected = Some("on the protected list".to_string());
+        let items = vec![
+            key(Confidence::High, r"Software\Example"),
+            key(Confidence::Medium, r"Software\Asked"),
+            kept,
+        ];
+        let mut shown = ScanReport {
+            installed: true,
+            items,
+            ..ScanReport::default()
+        };
+        let lines = goes_completely(&shown);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains(r"Software\Example"));
+        // Once it is gone there is no entry of its own left.
+        shown.installed = false;
+        assert_eq!(goes_completely(&shown).len(), 1);
+    }
+
+    #[test]
+    fn remove_completely_asks_once_the_scan_is_there() {
+        fn installed(program: &Program) -> ScanReport {
+            ScanReport {
+                installed: true,
+                ..stand_in_scan(program)
+            }
+        }
+        fn wait(app: &mut OxidizeApp, ctx: &egui::Context) {
+            let start = std::time::Instant::now();
+            while app.jobs > 0 && start.elapsed() < ANSWER_WAIT {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                app.drain_messages(ctx);
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.scan_program = installed;
+        app.act(&ctx, Action::RemoveCompletely(example_program()));
+        assert!(app.confirm.is_none() && app.ask_after_scan.is_some());
+        wait(&mut app, &ctx);
+        assert!(matches!(app.confirm, Some(Confirm::Complete(..))));
+        // With its scan there it asks at once, and a scan alone never asks.
+        app.confirm = None;
+        app.act(&ctx, Action::RemoveCompletely(example_program()));
+        assert!(app.confirm.is_some() && app.jobs == 0);
+        // A list from while it was gone shows less than what goes, so it scans again first.
+        app.confirm = None;
+        app.scan.as_mut().expect("the scan is shown").installed = false;
+        app.act(&ctx, Action::RemoveCompletely(example_program()));
+        assert!(app.confirm.is_none() && app.ask_after_scan.is_some());
+        wait(&mut app, &ctx);
+        assert!(app.confirm.is_some());
+        app.confirm = None;
+        app.ask_after_scan = Some(example_program());
+        app.act(&ctx, Action::Scan(example_program()));
+        assert!(app.ask_after_scan.is_none());
     }
 
     #[test]
@@ -5557,7 +6136,7 @@ mod tests {
         other.display_name = "Example Editor".to_string();
         app.programs = vec![example_program(), other];
         let display = app.display_indices(chrono::Local::now().date_naive());
-        let ids = [0, 1].map(|row| app.programs[display[row]].id().to_string());
+        let ids = [0, 1].map(|row| pick(&app.programs[display[row]]));
         app.selected = Some(ids[0].clone());
         app.jobs = 1;
         let item = Leftover::fs(
@@ -5569,6 +6148,7 @@ mod tests {
             false,
         );
         let report = ScanReport {
+            machine_only: false,
             program_name: "Example".to_string(),
             installed: false,
             items: vec![item],
@@ -5734,16 +6314,17 @@ mod tests {
             false,
         );
         let mut app = app();
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.jobs = 1;
         let report = ScanReport {
+            machine_only: false,
             program_name: "Example Player".to_string(),
             installed: false,
             items: vec![item.clone()],
         };
         app.tx
             .send(Msg::Scan {
-                id: program.id().to_string(),
+                id: pick(&program),
                 report,
             })
             .unwrap();
@@ -5807,15 +6388,20 @@ mod tests {
     #[test]
     fn a_missing_uninstaller_is_named_in_one_plain_sentence() {
         let plan = uninstall::UninstallPlan {
-            argv: vec!["oxidize-test-no-such-uninstaller.exe".to_string()],
+            argv: vec![r"C:\oxidize-test-gone\no-such-uninstaller.exe".to_string()],
+            quoted: true,
             is_msi: false,
             source: "UninstallString".to_string(),
             unattended: false,
+            folders: Vec::new(),
+            program: None,
         };
-        let e = uninstall::run_with(
+        let e = uninstall::start(
             &plan,
             std::process::Stdio::null(),
             std::process::Stdio::null(),
+            None,
+            String::new,
         )
         .unwrap_err();
         let shown = window_error(&format!("Uninstall failed: {e:#}"));
@@ -5830,10 +6416,78 @@ mod tests {
         let mut program = example_program();
         program.uninstall_string = Some(r"D:\Apps\Example\uninstall.exe".to_string());
         app.act(&ctx, Action::Uninstall(program));
+        for msg in wait_for_answers(&mut app, 1) {
+            app.tx.send(msg).unwrap();
+        }
+        app.drain_messages(&ctx);
         assert_eq!(
             app.status,
             r"dry run: would run D:\Apps\Example\uninstall.exe"
         );
+        assert!(!app.busy());
+    }
+
+    #[test]
+    fn a_dry_run_of_the_uninstaller_names_the_stop_of_the_protected_list() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.dry_run = true;
+        app.dry_run_refusal = |_| {
+            Some(
+                r"The uninstaller was not started: D:\Games holds or lies in D:\Games\Saves, which is on the protected list".to_string(),
+            )
+        };
+        let mut program = example_program();
+        program.uninstall_string = Some(r"D:\Games\uninstall.exe".to_string());
+        app.act(&ctx, Action::Uninstall(program));
+        // The look goes through folders, so it runs off the window's thread.
+        assert!(app.busy());
+        assert_eq!(
+            app.status,
+            "dry run: checking the protected list for Example Player..."
+        );
+        for msg in wait_for_answers(&mut app, 1) {
+            app.tx.send(msg).unwrap();
+        }
+        app.drain_messages(&ctx);
+        let line = r"dry run: The uninstaller was not started: D:\Games holds or lies in D:\Games\Saves, which is on the protected list";
+        assert_eq!(app.status, line);
+        assert_eq!(app.log.last().map(String::as_str), Some(line));
+        assert!(app.confirm.is_none());
+        assert!(!app.busy());
+        // Without a stop it says what it would run, as before.
+        assert_eq!(
+            uninstall_dry_run_line(r"D:\Games\uninstall.exe", None),
+            r"dry run: would run D:\Games\uninstall.exe"
+        );
+    }
+
+    #[test]
+    fn a_dry_run_of_an_uninstaller_whose_file_is_missing_says_so_as_the_run_does() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.dry_run = true;
+        // The real look: a missing file is told before the list would be read.
+        app.dry_run_refusal = uninstall::dry_run_refusal;
+        let gone = std::env::temp_dir()
+            .join("oxidize-dry-run-gone-uninstaller")
+            .join("uninstall.exe");
+        let mut program = example_program();
+        program.uninstall_string = Some(format!("\"{}\"", gone.display()));
+        app.act(&ctx, Action::Uninstall(program));
+        for msg in wait_for_answers(&mut app, 1) {
+            app.tx.send(msg).unwrap();
+        }
+        app.drain_messages(&ctx);
+        assert_eq!(
+            app.status,
+            format!(
+                "dry run: {}: {}",
+                uninstall::UNINSTALLER_MISSING,
+                gone.display()
+            )
+        );
+        assert!(app.confirm.is_none());
     }
 
     #[test]
@@ -6340,12 +6994,13 @@ mod tests {
         );
         let mut app = app();
         app.programs = vec![program.clone()];
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.jobs = 1;
         app.tx
             .send(Msg::Scan {
-                id: program.id().to_string(),
+                id: pick(&program),
                 report: ScanReport {
+                    machine_only: false,
                     program_name: "Example Player".to_string(),
                     installed: false,
                     items: vec![item],

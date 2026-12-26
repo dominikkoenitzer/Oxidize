@@ -15,7 +15,7 @@ use crate::model::{
     Confidence, Hive, Leftover, LeftoverKind, Package, Program, ScanReport, ScanTarget,
 };
 use crate::safety::{BackupRefused, DeletionOutcome, SafetyContext};
-use crate::uninstall::{Ran, UninstallPlan};
+use crate::uninstall::{Done, Ran, Started, UninstallPlan};
 use crate::{scanner, system};
 
 /// How long a program gets to close its windows before the flow stops.
@@ -220,13 +220,21 @@ pub fn vendor_step(
         .or_else(|| scanner::recorded_install_folder(program));
     let has_folder = match recorded.as_deref() {
         Some(loc) => {
-            scanner::own_install_folder(target).is_some()
+            // One that may hold a person's files stays until it is asked about.
+            scanner::own_install_folder(target)
+                .is_some_and(|own| !scanner::is_asked_about(own, footprint))
                 || high_dirs.any(|l| system::path_under(loc, Path::new(&l.path)))
         }
         None => high_dirs.next().is_some(),
     };
     if !has_folder {
-        return run("no folder of its own is known");
+        let asked = scanner::own_install_folder(target)
+            .is_some_and(|own| scanner::is_asked_about(own, footprint));
+        return run(if asked {
+            "its folder is asked about and may stay"
+        } else {
+            "no folder of its own is known"
+        });
     }
     let machine_wide = footprint.iter().any(|l| match l.kind {
         LeftoverKind::Service | LeftoverKind::FirewallRule => true,
@@ -292,7 +300,8 @@ pub fn verdict(still_installed: bool, rescan: &ScanReport, level: Confidence) ->
         .cloned()
         .partition(|l| l.confidence <= level);
     Verdict {
-        nothing_left: !still_installed && remaining.is_empty(),
+        // A run that covers only a part of the PC cannot say so for the whole.
+        nothing_left: !still_installed && remaining.is_empty() && !rescan.machine_only,
         still_installed,
         remaining,
         below_level: below.len(),
@@ -346,8 +355,14 @@ pub trait Pc {
     fn uninstaller_missing(&self, plan: &UninstallPlan) -> Option<String> {
         crate::uninstall::missing_program(plan)
     }
-    /// Wait until the program is unregistered; true when it is.
-    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan) -> bool;
+    /// Why the uninstaller would not start because of the protected list, read now.
+    fn uninstaller_stop(&self, plan: &UninstallPlan) -> Option<String> {
+        crate::uninstall::stop_for(plan).map(|stop| stop.0)
+    }
+    /// Wait until the uninstaller is done: its entry gone and nothing that looks like it running. `Ran::gone` takes the answer and looks at the protected list again.
+    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan, started: &Started) -> Done;
+    /// Does `remove` only list what would go? A dry run asks before it calls it.
+    fn only_lists(&self) -> bool;
     /// Remove the items, with a backup unless told otherwise.
     fn remove(&self, items: &[Leftover], label: &str) -> anyhow::Result<DeletionOutcome>;
     /// Remove items found only after `earlier`, into its backup when it
@@ -363,13 +378,15 @@ pub trait Pc {
     fn decided(&self, _vendor: &VendorStep) {}
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// The lowest confidence removed.
     pub level: Confidence,
     pub dry_run: bool,
     /// Run the vendor's uninstaller even when Oxidize could do without it.
     pub use_uninstaller: bool,
+    /// The list the person said yes to, where it was shown before the start. Without it the first scan is the list.
+    pub shown: Option<Vec<Leftover>>,
 }
 
 /// What one complete removal did.
@@ -381,6 +398,8 @@ pub struct Outcome {
     /// In a dry run, those of `would_close` that would be ended: they have
     /// no window and run from the program's own folder.
     pub would_end: Vec<Running>,
+    /// In a dry run, why the uninstaller would not be started because of the protected list, as the run says it. The run looks again all the same.
+    pub would_stop: Option<String>,
     pub vendor: VendorStep,
     /// How the vendor's uninstaller ended, when it ran.
     pub uninstaller: Option<String>,
@@ -389,6 +408,8 @@ pub struct Outcome {
     /// What was selected for removal, or would be in a dry run.
     pub selected: Vec<Leftover>,
     pub removal: Option<DeletionOutcome>,
+    /// What is there now and was on no list before the start. It stays; a scan of the leftovers shows it and can remove it.
+    pub unseen: Vec<Leftover>,
     pub verdict: Verdict,
     /// Why the flow stopped early, when it did.
     pub error: Option<String>,
@@ -397,6 +418,8 @@ pub struct Outcome {
     pub error_chain: Option<String>,
     /// The backup refusal that stopped the removal, for the window to word.
     pub refused: Option<BackupRefused>,
+    /// How the run ended for what runs after it: a listed entry gone or a wait that ran out ends a batch.
+    pub end: crate::uninstall::End,
     pub seconds: f64,
 }
 
@@ -405,7 +428,10 @@ impl Outcome {
     pub fn complete(&self) -> bool {
         self.error.is_none()
             && self.verdict.nothing_left
-            && self.removal.as_ref().is_none_or(|o| o.failed == 0)
+            && self
+                .removal
+                .as_ref()
+                .is_none_or(|o| o.failed == 0 && o.kept == 0 && o.documents.is_empty())
     }
 
     /// The vendor's uninstaller ran without error and the program is still registered.
@@ -413,6 +439,9 @@ impl Outcome {
         self.vendor.runs() && self.verdict.still_installed && self.error.is_none()
     }
 }
+
+/// Why a dry run stops when the removal under it would really remove.
+const NOT_A_DRY_RUN: &str = "Nothing was removed: this dry run was set up to remove for real.";
 
 /// Remove `program` completely: scan its footprint, close its processes,
 /// run its uninstaller only when needed, remove everything at `opts.level`
@@ -433,6 +462,11 @@ pub fn remove_completely(
         Some(report) => scanner::as_footprint(report, target),
         None => pc.scan(target, true),
     };
+    let whole = footprint.items.clone();
+    let footprint = match &opts.shown {
+        Some(shown) => as_shown(footprint, shown),
+        None => footprint,
+    };
     let registered = pc.still_installed(program);
     let vendor = if !registered {
         VendorStep::Skip {
@@ -444,18 +478,21 @@ pub fn remove_completely(
             reason: "asked for".to_string(),
         }
     } else {
-        vendor_step(program, plan, target, &footprint.items, &pc.machine_dirs())
+        // By all that is there now, not only by what the list had.
+        vendor_step(program, plan, target, &whole, &pc.machine_dirs())
     };
     pc.decided(&vendor);
     let mut out = Outcome {
         closed: Vec::new(),
         would_close: Vec::new(),
         would_end: Vec::new(),
+        would_stop: None,
         vendor,
         uninstaller: None,
         report: ScanReport::default(),
         selected: Vec::new(),
         removal: None,
+        unseen: Vec::new(),
         verdict: Verdict {
             still_installed: true,
             ..Verdict::default()
@@ -463,11 +500,23 @@ pub fn remove_completely(
         error: None,
         error_chain: None,
         refused: None,
+        end: crate::uninstall::End::Ran,
         seconds: 0.0,
     };
 
     let dirs = owned_dirs(target, &footprint.items);
     let picked = processes_in(&pc.running(), &dirs, std::process::id());
+
+    // An uninstaller that would not start stops the dry run as it stops the run: nothing is listed to go.
+    if let Some(e) = (opts.dry_run && out.vendor.runs())
+        .then(|| pc.uninstaller_missing(plan))
+        .flatten()
+    {
+        out.error = Some(e);
+        out.verdict.still_installed = pc.still_installed(program);
+        out.seconds = start.elapsed().as_secs_f64();
+        return out;
+    }
 
     if opts.dry_run {
         // Everything the removal would take: the footprint as leftovers.
@@ -478,9 +527,23 @@ pub fn remove_completely(
             .cloned()
             .collect();
         out.would_close = picked;
-        out.report = full.unwrap_or_default();
+        out.would_stop = out
+            .vendor
+            .runs()
+            .then(|| pc.uninstaller_stop(plan))
+            .flatten();
+        out.report = match &opts.shown {
+            // The own entry is on no list of a program that is installed, and goes with it.
+            Some(_) if registered => with_own_entry(footprint, target),
+            Some(_) => footprint,
+            None => full.unwrap_or_default(),
+        };
         out.selected = at_level(&out.report, opts.level);
-        out.removal = pc.remove(&out.selected, &program.display_name).ok();
+        if pc.only_lists() {
+            out.removal = pc.remove(&out.selected, &program.display_name).ok();
+        } else {
+            out.error = Some(NOT_A_DRY_RUN.to_string());
+        }
         out.seconds = start.elapsed().as_secs_f64();
         return out;
     }
@@ -529,7 +592,16 @@ pub fn remove_completely(
             }
         };
         out.uninstaller = Some(ran.said.clone());
-        installed = !ran.gone(|| pc.wait_until_gone(program, plan));
+        // A listed entry the uninstaller took, or a wait that ran out, ends the run here.
+        installed = match ran.gone(|| pc.wait_until_gone(program, plan, ran.started())) {
+            Ok(gone) => !gone,
+            Err(e) => {
+                set_error(&mut out, &e);
+                out.verdict.still_installed = pc.still_installed(program);
+                out.seconds = start.elapsed().as_secs_f64();
+                return out;
+            }
+        };
         if installed {
             // The scan would list the live install; leave it alone.
             out.verdict.still_installed = true;
@@ -540,8 +612,18 @@ pub fn remove_completely(
 
     // Skipped, the footprint is what goes, its uninstall entry with it; run,
     // what the uninstaller left is scanned for.
+    let mut shown_before = Vec::new();
     out.report = if out.vendor.runs() {
-        pc.scan(target, false)
+        let mut after = pc.scan(target, false);
+        keep_proven(&mut after, &footprint);
+        // What came while the uninstaller ran is new to the list that was shown.
+        if let Some(seen) = footprint.items.iter().find_map(|l| l.seen.clone()) {
+            for item in &mut after.items {
+                item.seen = Some(seen.clone());
+            }
+        }
+        shown_before = footprint.items;
+        as_shown(after, &shown_before)
     } else if registered {
         with_own_entry(footprint, target)
     } else {
@@ -562,11 +644,15 @@ pub fn remove_completely(
     }
     let mut rescan = pc.scan(target, installed);
     // Windows' records of a file the removal took, such as the history of a
-    // shortcut that went, can only be told apart once the file is gone. They
-    // go in one more pass, into the same backup; there is never a third.
+    // shortcut that went, can only be told apart once the file is gone. Those
+    // under a key the user was shown and chose go in one more pass, into the
+    // same backup; there is never a third. The rest stay, named by the scan after.
     let removed_some = out.removal.as_ref().is_some_and(|o| o.deleted > 0);
     if !installed && removed_some && out.error.is_none() {
-        let late = appeared(&out.report, &rescan);
+        let late: Vec<Leftover> = appeared(&out.report, &rescan)
+            .into_iter()
+            .filter(|l| under_shown_key(l, &out.selected))
+            .collect();
         if let Some(first) = out.removal.as_mut().filter(|_| !late.is_empty()) {
             match pc.remove_more(&late, &program.display_name, first) {
                 Ok(o) => first.absorb(o),
@@ -577,9 +663,89 @@ pub fn remove_completely(
             rescan = pc.scan(target, installed);
         }
     }
+    keep_proven(&mut rescan, &out.report);
+    shown_before.extend(out.report.items.iter().cloned());
+    out.unseen = rescan
+        .items
+        .iter()
+        .filter(|l| l.confidence <= opts.level && shown_grade(l, &shown_before).is_none())
+        .cloned()
+        .collect();
     out.verdict = verdict(installed, &rescan, opts.level);
     out.seconds = start.elapsed().as_secs_f64();
     out
+}
+
+/// What of `report` was on the list `shown`, or lies in a folder or key of it. Each item keeps the more careful of its two grades.
+fn as_shown(mut report: ScanReport, shown: &[Leftover]) -> ScanReport {
+    report.items.retain_mut(|item| {
+        let Some((grade, reason)) = shown_grade(item, shown) else {
+            return false;
+        };
+        if item.confidence < grade {
+            item.confidence = grade;
+            item.reason = reason.to_string();
+        }
+        true
+    });
+    report
+}
+
+/// The grade `item` was shown with, by itself or by the surest listed folder or key it lies in, and why. None when nobody was shown it. A folder the protected list keeps was shown as one that stays.
+fn shown_grade<'a>(item: &Leftover, shown: &'a [Leftover]) -> Option<(Confidence, &'a str)> {
+    let itself = shown
+        .iter()
+        .find(|s| s.kind == item.kind && s.path.eq_ignore_ascii_case(&item.path));
+    if itself.is_some_and(|s| s.protected.is_some()) && item.protected.is_none() {
+        return None;
+    }
+    let holds = |s: &&Leftover| match (s.kind, item.kind) {
+        (LeftoverKind::Directory, LeftoverKind::Directory | LeftoverKind::File) => {
+            system::path_under(Path::new(&item.path), Path::new(&s.path))
+        }
+        (LeftoverKind::RegistryKey, _) => under_shown_key(item, std::slice::from_ref(*s)),
+        _ => false,
+    };
+    itself
+        .or_else(|| {
+            shown
+                .iter()
+                .filter(|s| s.protected.is_none())
+                .filter(holds)
+                .min_by_key(|s| s.confidence)
+        })
+        .map(|s| (s.confidence, s.reason.as_str()))
+}
+
+/// An item the earlier scan found High keeps that level and its reason: its
+/// proof was read before the uninstaller or the removal could take it. A
+/// folder either scan asks about for what it holds stays asked about.
+fn keep_proven(report: &mut ScanReport, before: &ScanReport) {
+    let same =
+        |a: &Leftover, b: &Leftover| a.kind == b.kind && a.path.eq_ignore_ascii_case(&b.path);
+    let asks = |l: &Leftover| l.held.as_ref().is_some_and(|h| h.asks());
+    for item in report.items.iter_mut() {
+        // Of two looks into a folder the more careful one holds.
+        if let Some(asked) = before.items.iter().find(|b| asks(b) && same(b, item)) {
+            if item.confidence < asked.confidence {
+                item.confidence = asked.confidence;
+                item.reason = asked.reason.clone();
+            }
+            continue;
+        }
+        // `Low` says something speaks against it, never that a proof is gone.
+        if item.confidence != Confidence::Medium || asks(item) {
+            continue;
+        }
+        let proven = before
+            .items
+            .iter()
+            .find(|b| b.confidence == Confidence::High && same(b, item));
+        if let Some(proven) = proven {
+            item.confidence = Confidence::High;
+            item.reason = proven.reason.clone();
+        }
+    }
 }
 
 /// Keep why the removal stopped, and its kind when it was a backup refusal.
@@ -595,6 +761,7 @@ fn set_error(out: &mut Outcome, e: &anyhow::Error) {
     let chain = format!("{e:#}");
     out.error_chain = (chain != plain).then_some(chain);
     out.error = Some(plain);
+    out.end = crate::uninstall::end_of(e);
 }
 
 /// The High items of `rescan` that the scan the removal worked from did not
@@ -609,6 +776,34 @@ fn appeared(report: &ScanReport, rescan: &ScanReport) -> Vec<Leftover> {
         .filter(|l| !report.items.iter().any(|r| same(r, l)))
         .cloned()
         .collect()
+}
+
+/// Is `item` a registry key or value under a key the removal was shown and
+/// chose (`shown`)? Nothing else that appears after it goes unseen.
+fn under_shown_key(item: &Leftover, shown: &[Leftover]) -> bool {
+    if !matches!(
+        item.kind,
+        LeftoverKind::RegistryKey | LeftoverKind::RegistryValue
+    ) {
+        return false;
+    }
+    let (Some(hive), Some(sub)) = (item.hive, item.subpath.as_deref()) else {
+        return false;
+    };
+    shown
+        .iter()
+        .filter(|s| s.kind == LeftoverKind::RegistryKey && s.hive == Some(hive))
+        .filter_map(|s| s.subpath.as_deref())
+        .any(|key| key_within(sub, key))
+}
+
+/// Is the key path `sub` the key `key` or below it, in any case?
+fn key_within(sub: &str, key: &str) -> bool {
+    let (sub, key) = (sub.to_lowercase(), key.to_lowercase());
+    sub == key
+        || sub
+            .strip_prefix(&key)
+            .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 /// The footprint plus the program's own uninstall entry, which a scan of an
@@ -640,7 +835,7 @@ fn at_level(report: &ScanReport, level: Confidence) -> Vec<Leftover> {
     report
         .items
         .iter()
-        .filter(|l| l.confidence <= level)
+        .filter(|l| l.confidence <= level && l.protected.is_none())
         .cloned()
         .collect()
 }
@@ -653,6 +848,10 @@ pub struct ThisPc {
 }
 
 impl Pc for ThisPc {
+    fn only_lists(&self) -> bool {
+        self.safety.dry_run
+    }
+
     fn scan(&self, target: &ScanTarget, installed: bool) -> ScanReport {
         scanner::scan(target, installed)
     }
@@ -671,18 +870,20 @@ impl Pc for ThisPc {
 
     fn run_uninstaller(&self, plan: &UninstallPlan) -> anyhow::Result<Ran> {
         use std::process::Stdio;
-        let status = if self.quiet {
-            crate::uninstall::run_for(plan, Stdio::null(), Stdio::null(), VENDOR_WAIT)?
-        } else {
-            crate::uninstall::run_for(plan, Stdio::inherit(), Stdio::inherit(), VENDOR_WAIT)?
+        let io = || {
+            if self.quiet {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            }
         };
-        Ok(Ran::of(status, plan.is_msi, || {
+        crate::uninstall::start(plan, io(), io(), Some(VENDOR_WAIT), || {
             format!("was still running after {} s", VENDOR_WAIT.as_secs())
-        }))
+        })
     }
 
-    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan) -> bool {
-        crate::uninstall::wait_for_completion(program, plan, VENDOR_WAIT)
+    fn wait_until_gone(&self, program: &Program, plan: &UninstallPlan, started: &Started) -> Done {
+        crate::uninstall::wait_for_completion(program, plan, VENDOR_WAIT, started)
     }
 
     fn remove(&self, items: &[Leftover], label: &str) -> anyhow::Result<DeletionOutcome> {
@@ -771,6 +972,14 @@ mod tests {
         vendor_takes: Vec<String>,
         /// The vendor's uninstaller is still running when the wait ends.
         never_ends: bool,
+        /// Its copy is still running when the wait for it ends.
+        copy_outlives_wait: bool,
+        /// Listed entries there before the uninstaller that it takes.
+        takes_listed: Vec<String>,
+        /// What is there once the vendor's uninstaller ran.
+        vendor_leaves: Vec<Leftover>,
+        /// Why the protected list keeps the uninstaller from starting.
+        stop: Option<String>,
         /// The uninstaller's file is gone.
         uninstaller_gone: bool,
         /// Processes that stay when they are asked to close.
@@ -787,6 +996,8 @@ mod tests {
         no_backup: bool,
         /// The removal fails with an access-denied system error under a context.
         denied: bool,
+        /// `remove` only lists.
+        dry_run: bool,
         /// Backups made so far.
         backups: RefCell<usize>,
         calls: RefCell<Vec<String>>,
@@ -800,14 +1011,19 @@ mod tests {
                 stuck: Vec::new(),
                 vendor_takes: Vec::new(),
                 never_ends: false,
+                copy_outlives_wait: false,
+                takes_listed: Vec::new(),
+                stop: None,
                 uninstaller_gone: false,
                 stays: Vec::new(),
                 windowless: Vec::new(),
                 may_end: Vec::new(),
                 outlives_end: false,
+                vendor_leaves: Vec::new(),
                 shows_once_gone: RefCell::new(Vec::new()),
                 no_backup: false,
                 denied: false,
+                dry_run: false,
                 backups: RefCell::new(0),
                 calls: RefCell::new(Vec::new()),
             }
@@ -847,6 +1063,10 @@ mod tests {
     }
 
     impl Pc for FakePc {
+        fn only_lists(&self) -> bool {
+            self.dry_run
+        }
+
         fn scan(&self, target: &ScanTarget, installed: bool) -> ScanReport {
             self.calls.borrow_mut().push(format!("scan {installed}"));
             // A scan of an installed program leaves its own entry out.
@@ -855,6 +1075,7 @@ mod tests {
                 items.retain(|l| !l.path.ends_with(r"Uninstall\example-player"));
             }
             ScanReport {
+                machine_only: false,
                 program_name: target.display_name.clone(),
                 installed,
                 items,
@@ -932,16 +1153,18 @@ mod tests {
             self.items
                 .borrow_mut()
                 .retain(|l| !self.vendor_takes.contains(&l.path));
+            self.items
+                .borrow_mut()
+                .extend(self.vendor_leaves.iter().cloned());
+            let note = self
+                .takes_listed
+                .iter()
+                .map(|e| (e.clone(), (1, 1)))
+                .collect();
             if self.never_ends {
-                return Ok(Ran {
-                    said: "was still running after 60 s".to_string(),
-                    ended: false,
-                });
+                return Ok(Ran::noted("was still running after 60 s", false, note));
             }
-            Ok(Ran {
-                said: "finished".to_string(),
-                ended: true,
-            })
+            Ok(Ran::noted("finished", true, note))
         }
 
         fn uninstaller_missing(&self, _plan: &UninstallPlan) -> Option<String> {
@@ -949,15 +1172,34 @@ mod tests {
                 .then(|| format!("{}: uninstall.exe", crate::uninstall::UNINSTALLER_MISSING))
         }
 
-        fn wait_until_gone(&self, _program: &Program, _plan: &UninstallPlan) -> bool {
+        fn uninstaller_stop(&self, _plan: &UninstallPlan) -> Option<String> {
+            self.stop.clone()
+        }
+
+        fn wait_until_gone(
+            &self,
+            _program: &Program,
+            _plan: &UninstallPlan,
+            _started: &Started,
+        ) -> Done {
+            if self.copy_outlives_wait {
+                return Done::Running;
+            }
             *self.installed.borrow_mut() = false;
-            true
+            Done::Gone
         }
 
         fn remove(&self, items: &[Leftover], _label: &str) -> anyhow::Result<DeletionOutcome> {
             self.calls
                 .borrow_mut()
                 .push(format!("remove {}", items.len()));
+            if self.dry_run {
+                return Ok(DeletionOutcome {
+                    attempted: items.len(),
+                    dry_run: true,
+                    ..DeletionOutcome::default()
+                });
+            }
             if self.no_backup {
                 return Err(anyhow::Error::new(BackupRefused {
                     reason: "Access is denied. (os error 5)".to_string(),
@@ -1021,6 +1263,7 @@ mod tests {
             level,
             dry_run: false,
             use_uninstaller: false,
+            shown: None,
         }
     }
 
@@ -1181,10 +1424,27 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_whose_uninstaller_would_not_start_lists_nothing_to_go() {
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.uninstaller_gone = true;
+        let p = program(Hive::CurrentUser);
+        let opts = Options {
+            dry_run: true,
+            use_uninstaller: true,
+            ..opts(Confidence::High)
+        };
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &opts);
+        assert!(out.error.is_some(), "{out:?}");
+        assert!(out.selected.is_empty(), "{out:?}");
+        assert!(out.verdict.still_installed, "{out:?}");
+    }
+
+    #[test]
     fn a_dry_run_names_what_would_be_ended_and_ends_nothing() {
         let mut pc = FakePc::new(per_user_footprint());
         pc.windowless = vec![100];
         pc.may_end = vec![helper()];
+        pc.dry_run = true;
         let p = program(Hive::CurrentUser);
         let opts = Options {
             dry_run: true,
@@ -1266,13 +1526,15 @@ mod tests {
         assert!(out.error.is_none(), "{out:?}");
         assert!(!out.uninstaller_left_it_registered(), "{out:?}");
 
-        // An uninstaller that ran and has not finished: it may still be running.
+        // An uninstaller that ran and has not finished: it may still be running, and that is the error.
         let mut pc = FakePc::new(per_user_footprint());
         pc.never_ends = true;
         let p = program(Hive::LocalMachine);
         let out = remove_completely(&pc, &p, &target(), &plan(false), &opts(Confidence::High));
         assert!(out.vendor.runs(), "{out:?}");
-        assert!(out.uninstaller_left_it_registered(), "{out:?}");
+        assert_eq!(out.error.as_deref(), Some(crate::uninstall::STILL_RUNNING));
+        assert!(out.verdict.still_installed, "{out:?}");
+        assert!(!out.complete(), "{out:?}");
 
         // One that never started is not said to be running.
         let mut out = out;
@@ -1337,12 +1599,82 @@ mod tests {
         items
     }
 
+    /// The program's own key, shown and chosen, and a value below it found at High once the shortcut is gone.
+    fn shown_key() -> Leftover {
+        Leftover::reg_key(
+            Hive::CurrentUser,
+            r"Software\ExamplePlayer",
+            Confidence::High,
+            "named like the program",
+        )
+    }
+
     #[test]
-    fn what_shows_only_once_its_file_is_gone_goes_in_one_more_pass() {
+    fn what_appears_under_a_key_shown_but_not_chosen_is_named_and_left() {
+        let mut items = with_shortcut();
+        let mut shared = shown_key();
+        shared.confidence = Confidence::Medium;
+        items.push(shared);
+        let pc = FakePc::new(items);
+        pc.shows_once_gone
+            .borrow_mut()
+            .push((SHORTCUT.to_string(), history("35")));
+        let p = program(Hive::CurrentUser);
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &opts(Confidence::High));
+        assert!(
+            pc.calls().iter().all(|c| !c.contains("more")),
+            "{:?}",
+            pc.calls()
+        );
+        assert!(!out.complete());
+    }
+
+    fn history(name: &str) -> Leftover {
+        Leftover::reg_value(
+            Hive::CurrentUser,
+            r"Software\ExamplePlayer\History",
+            name,
+            Confidence::High,
+            "names a file of the program",
+        )
+    }
+
+    fn with_shortcut_and_key() -> Vec<Leftover> {
+        let mut items = with_shortcut();
+        items.push(shown_key());
+        items
+    }
+
+    #[test]
+    fn what_appears_outside_a_key_shown_before_is_named_and_left() {
         let pc = FakePc::new(with_shortcut());
         pc.shows_once_gone
             .borrow_mut()
             .push((SHORTCUT.to_string(), record("35")));
+        let p = program(Hive::CurrentUser);
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &opts(Confidence::High));
+        assert!(
+            pc.calls().iter().all(|c| !c.contains("more")),
+            "{:?}",
+            pc.calls()
+        );
+        assert!(!out.complete());
+        let left: Vec<&str> = out
+            .verdict
+            .remaining
+            .iter()
+            .map(|l| l.path.as_str())
+            .collect();
+        assert_eq!(left, [record("35").path.as_str()]);
+        assert_eq!(out.selected.len(), 3);
+    }
+
+    #[test]
+    fn what_shows_only_once_its_file_is_gone_goes_in_one_more_pass() {
+        let pc = FakePc::new(with_shortcut_and_key());
+        pc.shows_once_gone
+            .borrow_mut()
+            .push((SHORTCUT.to_string(), history("35")));
         let p = program(Hive::CurrentUser);
         let out = remove_completely(&pc, &p, &target(), &plan(false), &opts(Confidence::High));
         assert_eq!(
@@ -1350,7 +1682,7 @@ mod tests {
             [
                 "scan true",
                 "close 100",
-                "remove 3",
+                "remove 4",
                 "scan false",
                 "remove 1 more into backup 1",
                 "scan false"
@@ -1359,16 +1691,191 @@ mod tests {
         assert!(out.complete(), "{out:?}");
         // One removal, one backup, counted together.
         let removal = out.removal.as_ref().unwrap();
-        assert_eq!((removal.attempted, removal.deleted), (4, 4));
+        assert_eq!((removal.attempted, removal.deleted), (5, 5));
         assert_eq!(removal.backup_name.as_deref(), Some("backup 1"));
-        assert_eq!(out.selected.len(), 4);
-        assert!(out.report.items.iter().any(|l| l.path == record("35").path));
+        assert_eq!(out.selected.len(), 5);
+        assert!(out
+            .report
+            .items
+            .iter()
+            .any(|l| l.path == history("35").path));
+    }
+
+    /// A program whose uninstaller runs, takes its entry and lets `after` appear.
+    fn pc_with_uninstaller(shown: &[Leftover], after: Vec<Leftover>) -> FakePc {
+        let mut items = vec![entry()];
+        items.extend(shown.iter().cloned());
+        let mut pc = FakePc::new(items);
+        pc.vendor_takes = vec![entry().path];
+        pc.vendor_leaves = after;
+        pc
+    }
+
+    fn uninstalled(pc: &FakePc, level: Confidence, dry_run: bool) -> Outcome {
+        let opts = Options {
+            dry_run,
+            use_uninstaller: true,
+            ..opts(level)
+        };
+        remove_completely(
+            pc,
+            &program(Hive::CurrentUser),
+            &target(),
+            &plan(false),
+            &opts,
+        )
+    }
+
+    fn paths(items: &[Leftover]) -> Vec<&str> {
+        items.iter().map(|l| l.path.as_str()).collect()
+    }
+
+    const DATA: &str = r"C:\Users\me\AppData\Roaming\Example Data";
+
+    #[test]
+    fn what_only_the_second_scan_finds_stays_and_is_named() {
+        let home = dir(r"C:\Users\me\AppData\Local\ExamplePlayer", Confidence::High);
+        let inside = dir(
+            r"C:\Users\me\AppData\Local\ExamplePlayer\Logs",
+            Confidence::High,
+        );
+        let new = dir(DATA, Confidence::High);
+        let pc = pc_with_uninstaller(
+            std::slice::from_ref(&home),
+            vec![inside.clone(), new.clone()],
+        );
+        let out = uninstalled(&pc, Confidence::High, false);
+        assert_eq!(paths(&out.selected), [&home.path, &inside.path]);
+        assert_eq!(paths(&out.unseen), [DATA]);
+        assert_eq!(paths(&out.verdict.remaining), [DATA]);
+        assert!(!out.complete());
+    }
+
+    #[test]
+    fn the_more_careful_of_the_two_grades_holds() {
+        let run = |before, after, level| {
+            let mut pc = pc_with_uninstaller(&[dir(DATA, before)], vec![dir(DATA, after)]);
+            pc.vendor_takes.push(DATA.to_string());
+            let out = uninstalled(&pc, level, false);
+            assert!(out.unseen.is_empty());
+            !out.selected.is_empty()
+        };
+        let (high, medium, low) = (Confidence::High, Confidence::Medium, Confidence::Low);
+        assert!(!run(medium, high, high));
+        assert!(run(medium, high, medium));
+        assert!(!run(medium, low, medium));
+        assert!(!run(high, low, medium));
+        // Its proof went with the uninstaller, nothing speaks against it.
+        assert!(run(high, medium, high));
+        // What lies in a folder that was asked about is asked about too.
+        let inside = dir(&format!(r"{DATA}\Logs"), high);
+        let pc = pc_with_uninstaller(&[dir(DATA, medium)], vec![inside.clone()]);
+        assert!(uninstalled(&pc, high, false).selected.is_empty());
+        // A folder the protected list keeps was shown as one that stays.
+        let mut kept = dir(DATA, high);
+        kept.protected = Some("on the protected list".to_string());
+        let pc = pc_with_uninstaller(&[kept], vec![inside.clone()]);
+        let out = uninstalled(&pc, high, false);
+        assert!(out.selected.is_empty());
+        assert!(paths(&out.unseen).contains(&inside.path.as_str()));
+    }
+
+    #[test]
+    fn what_was_shown_as_kept_stays_when_the_list_no_longer_keeps_it() {
+        let mut kept = dir(DATA, Confidence::High);
+        kept.protected = Some("on the protected list".to_string());
+        let now = dir(DATA, Confidence::High);
+        assert!(shown_grade(&now, std::slice::from_ref(&kept)).is_none());
+        assert!(shown_grade(&kept, std::slice::from_ref(&kept)).is_some());
+    }
+
+    #[test]
+    fn what_came_while_the_uninstaller_ran_is_new_to_the_list() {
+        use crate::scanner::again::{Installed, Seen};
+        let moment = || {
+            let then = Installed {
+                programs: Vec::new(),
+                apps: Some(Vec::new()),
+            };
+            Some(std::sync::Arc::new(Seen::of_scan(&target(), then)))
+        };
+        let (mut before, mut after) = (dir(DATA, Confidence::High), dir(DATA, Confidence::High));
+        (before.seen, after.seen) = (moment(), moment());
+        let mut pc = pc_with_uninstaller(std::slice::from_ref(&before), vec![after]);
+        pc.vendor_takes.push(DATA.to_string());
+        let out = uninstalled(&pc, Confidence::High, false);
+        let seen = out.selected[0].seen.as_ref().unwrap();
+        assert!(std::sync::Arc::ptr_eq(seen, before.seen.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn a_short_list_does_not_make_the_uninstaller_needless() {
+        let home = dir(r"C:\Users\me\AppData\Local\ExamplePlayer", Confidence::High);
+        let service =
+            Leftover::service("Example".to_string(), "", Confidence::High, "runs from it");
+        let pc = pc_with_uninstaller(&[home.clone(), service], Vec::new());
+        let opts = Options {
+            shown: Some(vec![home]),
+            ..opts(Confidence::High)
+        };
+        let p = program(Hive::CurrentUser);
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &opts);
+        assert!(out.vendor.runs());
+    }
+
+    #[test]
+    fn the_preview_and_the_run_name_the_same() {
+        let home = dir(r"C:\Users\me\AppData\Local\ExamplePlayer", Confidence::High);
+        let ran = uninstalled(
+            &pc_with_uninstaller(
+                std::slice::from_ref(&home),
+                vec![dir(DATA, Confidence::High)],
+            ),
+            Confidence::High,
+            false,
+        );
+        let mut pc = pc_with_uninstaller(&[home], Vec::new());
+        pc.dry_run = true;
+        let previewed = uninstalled(&pc, Confidence::High, true);
+        let own = entry().path;
+        let shown: Vec<&str> = paths(&previewed.selected)
+            .into_iter()
+            .filter(|p| *p != own)
+            .collect();
+        assert_eq!(paths(&ran.selected), shown);
+    }
+
+    #[test]
+    fn nothing_goes_that_the_list_of_the_question_did_not_have() {
+        let home = dir(r"C:\Users\me\AppData\Local\ExamplePlayer", Confidence::High);
+        let new = dir(DATA, Confidence::High);
+        for (use_uninstaller, dry_run) in [(false, false), (true, false), (false, true)] {
+            let mut pc = pc_with_uninstaller(&[home.clone(), new.clone()], Vec::new());
+            pc.dry_run = dry_run;
+            let opts = Options {
+                dry_run,
+                use_uninstaller,
+                shown: Some(vec![home.clone()]),
+                ..opts(Confidence::High)
+            };
+            let p = program(Hive::CurrentUser);
+            let out = remove_completely(&pc, &p, &target(), &plan(false), &opts);
+            let went = paths(&out.selected);
+            assert!(
+                went.contains(&home.path.as_str()) && !went.contains(&DATA),
+                "{went:?}"
+            );
+            assert_eq!(went.contains(&entry().path.as_str()), !use_uninstaller);
+            if !dry_run {
+                assert_eq!(paths(&out.unseen), [DATA]);
+            }
+        }
     }
 
     #[test]
     fn there_is_never_a_third_pass() {
-        let pc = FakePc::new(with_shortcut());
-        let (first, second) = (record("35"), record("36"));
+        let pc = FakePc::new(with_shortcut_and_key());
+        let (first, second) = (history("35"), history("36"));
         pc.shows_once_gone.borrow_mut().extend([
             (SHORTCUT.to_string(), first.clone()),
             (first.path.clone(), second.clone()),
@@ -1428,7 +1935,8 @@ mod tests {
         let mut o = opts(Confidence::High);
         let real = remove_completely(&pc, &p, &target(), &plan(false), &o).vendor;
         o.dry_run = true;
-        let pc = FakePc::new(per_user_footprint());
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.dry_run = true;
         *pc.installed.borrow_mut() = false;
         let dry = remove_completely(&pc, &p, &target(), &plan(false), &o).vendor;
         assert_eq!(dry, real);
@@ -1515,6 +2023,80 @@ mod tests {
             out.uninstaller.as_deref(),
             Some("was still running after 60 s")
         );
+        assert_eq!(out.error.as_deref(), Some(crate::uninstall::STILL_RUNNING));
+        assert_eq!(out.end, crate::uninstall::End::StillRunning);
+    }
+
+    #[test]
+    fn a_listed_entry_gone_once_the_uninstaller_is_done_ends_the_run_before_any_leftover() {
+        // Noted before the start, gone once the uninstaller's copy is done.
+        let keep = crate::backup::test_path("oxidize_flow_listed_gone").join("Keep");
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.takes_listed = vec![keep.display().to_string()];
+        let p = program(Hive::CurrentUser);
+        let mut o = opts(Confidence::High);
+        o.use_uninstaller = true;
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &o);
+        // No leftover goes and there is no second pass.
+        assert_eq!(pc.calls(), ["scan true", "close 100", "uninstall"]);
+        assert!(out.removal.is_none(), "{out:?}");
+        let error = out.error.as_deref().unwrap_or_default();
+        assert!(error.contains(&keep.display().to_string()), "{error}");
+        assert!(error.contains("protected list"), "{error}");
+        assert!(!out.complete());
+        assert_eq!(out.end, crate::uninstall::End::ListedGone);
+    }
+
+    #[test]
+    fn a_dry_run_names_the_stop_of_the_protected_list_and_the_run_looks_again() {
+        let stop = "The uninstaller was not started: C:\\Apps\\Example holds or lies in C:\\Apps\\Example\\Keep, which is on the protected list, and the uninstaller could delete it. What happens to C:\\Apps\\Example\\Keep is the user's decision.";
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.stop = Some(stop.to_string());
+        pc.dry_run = true;
+        let p = program(Hive::CurrentUser);
+        let mut o = opts(Confidence::High);
+        o.use_uninstaller = true;
+        o.dry_run = true;
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &o);
+        assert_eq!(out.would_stop.as_deref(), Some(stop));
+        assert!(!pc.calls().contains(&"uninstall".to_string()));
+        // Without the uninstaller there is nothing to stop.
+        let mut skip = opts(Confidence::High);
+        skip.dry_run = true;
+        let pc2 = FakePc {
+            stop: Some(stop.to_string()),
+            dry_run: true,
+            ..FakePc::new(per_user_footprint())
+        };
+        let out = remove_completely(
+            &pc2,
+            &program(Hive::CurrentUser),
+            &target(),
+            &plan(false),
+            &skip,
+        );
+        assert_eq!(out.would_stop.is_some(), out.vendor.runs());
+        // The real run does not take the dry run's word: it starts the uninstaller, which looks itself.
+        o.dry_run = false;
+        pc.dry_run = false;
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &o);
+        assert!(pc.calls().contains(&"uninstall".to_string()));
+        assert!(out.would_stop.is_none());
+    }
+
+    #[test]
+    fn a_copy_still_running_when_the_wait_ends_is_no_success() {
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.copy_outlives_wait = true;
+        let p = program(Hive::CurrentUser);
+        let mut o = opts(Confidence::High);
+        o.use_uninstaller = true;
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &o);
+        assert_eq!(pc.calls(), ["scan true", "close 100", "uninstall"]);
+        assert!(out.removal.is_none(), "{out:?}");
+        assert_eq!(out.error.as_deref(), Some(crate::uninstall::STILL_RUNNING));
+        assert_eq!(out.end, crate::uninstall::End::StillRunning);
+        assert!(!out.complete());
     }
 
     #[test]
@@ -1535,8 +2117,34 @@ mod tests {
     }
 
     #[test]
-    fn a_dry_run_lists_every_item_and_changes_nothing() {
+    fn a_dry_run_over_a_removal_that_is_not_one_removes_nothing() {
         let pc = FakePc::new(per_user_footprint());
+        let p = program(Hive::CurrentUser);
+        let mut o = opts(Confidence::High);
+        o.dry_run = true;
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &o);
+        assert_eq!(out.error.as_deref(), Some(NOT_A_DRY_RUN));
+        assert!(out.removal.is_none(), "{out:?}");
+        assert!(!pc.calls().iter().any(|c| c.starts_with("remove")));
+        assert_eq!(pc.items.borrow().len(), 3);
+        // The real one says what its safety settings say.
+        for dry_run in [true, false] {
+            let pc = ThisPc {
+                safety: SafetyContext {
+                    dry_run,
+                    make_backups: false,
+                    keep_emptied_parents: false,
+                },
+                quiet: true,
+            };
+            assert_eq!(pc.only_lists(), dry_run);
+        }
+    }
+
+    #[test]
+    fn a_dry_run_lists_every_item_and_changes_nothing() {
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.dry_run = true;
         let p = program(Hive::CurrentUser);
         let mut o = opts(Confidence::Medium);
         o.dry_run = true;
@@ -1545,6 +2153,8 @@ mod tests {
         // The fake's remove is the dry-run path of the real one; nothing
         // was closed and no uninstaller ran.
         assert_eq!(pc.calls(), ["scan false", "remove 3"]);
+        assert_eq!(pc.items.borrow().len(), 3);
+        assert!(*pc.installed.borrow());
         let pids: Vec<u32> = out.would_close.iter().map(|p| p.pid).collect();
         assert_eq!(pids, [100]);
         assert!(!out.complete());
@@ -1553,6 +2163,7 @@ mod tests {
     #[test]
     fn a_footprint_is_the_scan_without_the_own_uninstall_entry() {
         let report = ScanReport {
+            machine_only: false,
             program_name: "Example Player".into(),
             installed: false,
             items: per_user_footprint(),
@@ -1587,9 +2198,12 @@ mod tests {
     fn plan(is_msi: bool) -> UninstallPlan {
         UninstallPlan {
             argv: vec![r"C:\Users\me\AppData\Local\ExamplePlayer\uninstall.exe".to_string()],
+            quoted: false,
             is_msi,
             source: "UninstallString".to_string(),
             unattended: is_msi,
+            folders: Vec::new(),
+            program: None,
         }
     }
 
@@ -1738,6 +2352,79 @@ mod tests {
         assert!(!step.runs(), "{step:?}");
     }
 
+    /// The program's own folder with a person's file in it, as the scan lists it.
+    fn asked(path: &str) -> Leftover {
+        let mut item = dir(path, Confidence::Medium);
+        item.held = Some(std::sync::Arc::new(crate::model::Held {
+            names: ["plan.odt".to_string()].into(),
+            ..crate::model::Held::default()
+        }));
+        item
+    }
+
+    #[test]
+    fn an_install_folder_with_a_persons_files_keeps_the_uninstaller() {
+        let p = program(Hive::CurrentUser);
+        let base = std::env::temp_dir().join("oxidize_no_such_folder");
+        let own = base.join("ExamplePlayer");
+        let mut t = target();
+        t.install_location = Some(own.clone());
+        let step = |item: Leftover| {
+            let items = [item];
+            vendor_step(&p, &plan(false), &t, &items, &machine())
+        };
+        assert!(!step(dir(&own.to_string_lossy(), Confidence::High)).runs());
+        assert!(step(asked(&own.to_string_lossy())).runs());
+        assert!(matches!(
+            step(asked(&own.to_string_lossy())),
+            VendorStep::Run { reason, .. } if reason.contains("asked about")
+        ));
+        // Also when only the vendor's folder around it is listed.
+        assert!(step(asked(&base.to_string_lossy())).runs());
+    }
+
+    #[test]
+    fn a_look_at_the_machine_alone_never_says_nothing_is_left() {
+        let mut rescan = ScanReport::default();
+        assert!(verdict(false, &rescan, Confidence::High).nothing_left);
+        rescan.machine_only = true;
+        assert!(!verdict(false, &rescan, Confidence::High).nothing_left);
+    }
+
+    #[test]
+    fn a_removal_that_left_something_out_is_not_complete() {
+        let pc = FakePc::new(per_user_footprint());
+        let p = program(Hive::CurrentUser);
+        let high = opts(Confidence::High);
+        let mut out = remove_completely(&pc, &p, &target(), &plan(false), &high);
+        assert!(out.complete());
+        out.removal.as_mut().unwrap().kept = 1;
+        assert!(!out.complete());
+    }
+
+    #[test]
+    fn a_folder_either_scan_asks_about_is_never_raised() {
+        let path = r"D:\Quillmark";
+        let report = |item: Leftover| ScanReport {
+            machine_only: false,
+            program_name: "Quillmark".to_string(),
+            installed: false,
+            items: vec![item],
+        };
+        for (before, after) in [
+            (dir(path, Confidence::High), asked(path)),
+            (asked(path), dir(path, Confidence::High)),
+            (asked(path), dir(path, Confidence::Medium)),
+        ] {
+            let mut rescan = report(after);
+            keep_proven(&mut rescan, &report(before));
+            assert_eq!(rescan.items[0].confidence, Confidence::Medium);
+        }
+        let mut rescan = report(dir(path, Confidence::Medium));
+        keep_proven(&mut rescan, &report(dir(path, Confidence::High)));
+        assert_eq!(rescan.items[0].confidence, Confidence::High);
+    }
+
     #[test]
     fn a_shared_recorded_folder_keeps_the_uninstaller() {
         // Another program records the same folder, so the target drops it and the scan leaves it.
@@ -1844,6 +2531,7 @@ mod tests {
     #[test]
     fn the_second_scan_says_nothing_left_only_when_nothing_at_the_level_remains() {
         let rescan = ScanReport {
+            machine_only: false,
             program_name: "Example Player".to_string(),
             installed: false,
             items: vec![dir(r"C:\x\Example", Confidence::Low)],
@@ -1862,5 +2550,31 @@ mod tests {
         let empty = ScanReport::default();
         let v = verdict(true, &empty, Confidence::High);
         assert!(!v.nothing_left, "still installed is never nothing left");
+    }
+
+    #[test]
+    fn a_leftover_proven_before_the_uninstaller_stays_sure_after_it() {
+        let before = ScanReport {
+            machine_only: false,
+            program_name: "Example Player".to_string(),
+            installed: false,
+            items: vec![dir(r"C:\x\ExamplePlayer", Confidence::High)],
+        };
+        // The uninstaller took the file that proved it; the folder stayed.
+        let mut rescan = ScanReport {
+            machine_only: false,
+            program_name: "Example Player".to_string(),
+            installed: false,
+            items: vec![
+                dir(r"C:\X\ExamplePlayer", Confidence::Medium),
+                dir(r"C:\x\Other", Confidence::Medium),
+            ],
+        };
+        keep_proven(&mut rescan, &before);
+        assert_eq!(rescan.items[0].confidence, Confidence::High);
+        assert_eq!(rescan.items[1].confidence, Confidence::Medium);
+        let v = verdict(false, &rescan, Confidence::High);
+        assert!(!v.nothing_left);
+        assert_eq!(v.remaining.len(), 1);
     }
 }

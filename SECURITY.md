@@ -24,10 +24,12 @@ What matters most:
 
 - Anything deleted that should not have been. Every destructive action goes
   through one choke point, `remove_leftovers` in `src/safety.rs`, and
-  `is_protected_path` and `path_within_shared_dir` in `src/scanner.rs` are what
-  stand between a match and a Windows directory or a folder shared with another
-  program. A path that gets past them is the worst bug this repository can have.
-- A deletion that cannot be undone. Registry keys are exported with
+  `is_protected_path` and `path_within_shared_dir` in `src/scanner.rs` and the
+  user's protected list in `src/clean/protect.rs` are what stand between a match
+  and a Windows directory, a folder shared with another program or one the user
+  wants kept. A path that gets past them is the worst bug this repository can have.
+- With backups on, a deletion that cannot be undone. They are off unless asked
+  for, and a removal without them says that it is permanent. Registry keys are exported with
   `reg.exe export` and the file is checked for its BOM, its header and the key
   it should contain before anything is touched; files are moved to quarantine
   instead of deleted. Anything that deletes without a verified backup, or loses

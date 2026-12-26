@@ -1,12 +1,17 @@
 //! Shared data model. Nothing here touches Windows, so the matching and
 //! formatting logic can be unit-tested without a real registry.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::scanner::again::Seen;
+use crate::scanner::content::InstallLook;
+
 /// Which registry hive an entry came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Hive {
     /// `HKEY_LOCAL_MACHINE`, machine-wide. Needs admin to modify.
     LocalMachine,
@@ -36,7 +41,7 @@ impl Hive {
 /// register under `SOFTWARE\...`, 32-bit ones physically under
 /// `SOFTWARE\WOW6432Node\...`. Keys are always addressed by their physical
 /// path so backup, export and delete land on the same key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RegistryView {
     Native64,
     Wow6432,
@@ -62,7 +67,7 @@ impl RegistryView {
 }
 
 /// Where (hive + view) a program's uninstall entry was found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RegistrySource {
     pub hive: Hive,
     pub view: RegistryView,
@@ -179,10 +184,10 @@ impl Package {
 /// is a plain comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Confidence {
-    /// Strong evidence: inside the install folder, the program's own key,
-    /// an exact name match. Removed by default.
+    /// The name and a second proof: in or into the install folder, under the
+    /// publisher's folder or key, a file of the program. Removed by default.
     High,
-    /// Plausible but could belong to something else. Review first.
+    /// Found by the name alone, or could belong to something else. Review first.
     Medium,
     /// Weak signal, shown for context.
     Low,
@@ -261,6 +266,24 @@ impl LeftoverKind {
     }
 }
 
+/// What a folder held, when it was looked into, that may not be the program's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Held {
+    /// The names, below the folder, of what nobody vouches for. Empty when everything in it is known.
+    pub names: BTreeSet<String>,
+    /// The vendor's folders that were looked into.
+    pub vendor_dirs: Vec<PathBuf>,
+    /// Was the install folder looked into for a person's files?
+    pub install: bool,
+}
+
+impl Held {
+    /// Is there anything in it a person has to be asked about?
+    pub fn asks(&self) -> bool {
+        !self.names.is_empty()
+    }
+}
+
 /// One leftover discovered by the scanner.
 #[derive(Debug, Clone, Serialize)]
 pub struct Leftover {
@@ -283,6 +306,19 @@ pub struct Leftover {
     pub value_name: Option<String>,
     /// Service name, task path, or the PATH entry text.
     pub name: Option<String>,
+    /// Set when the user's protected list keeps this file or folder: why, in
+    /// one sentence. Such an item is shown, never removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected: Option<String>,
+    /// Set for a folder whose content decides whether it goes whole: what the scan saw in it.
+    #[serde(skip)]
+    pub held: Option<Arc<Held>>,
+    /// What the list this item is on was made from, to ask once more right before it goes.
+    #[serde(skip)]
+    pub seen: Option<Arc<Seen>>,
+    /// The documents of a person's in it that were asked about by themselves and may go. Any other stays.
+    #[serde(skip)]
+    pub agreed: Option<Arc<BTreeSet<crate::documents::Document>>>,
 }
 
 impl Leftover {
@@ -303,6 +339,10 @@ impl Leftover {
             subpath: None,
             value_name: None,
             name: None,
+            protected: None,
+            held: None,
+            seen: None,
+            agreed: None,
         }
     }
 
@@ -456,6 +496,8 @@ pub struct ScanReport {
     /// True when the program is still registered, so the items are its
     /// current footprint rather than leftovers.
     pub installed: bool,
+    /// The run is not under the account that is signed in, so what belongs to an account is left out.
+    pub machine_only: bool,
     pub items: Vec<Leftover>,
 }
 
@@ -476,9 +518,19 @@ impl ScanReport {
         self.items.iter().filter(move |l| l.kind.group() == group)
     }
 
-    /// Sum of `size_bytes` across file and folder leftovers.
+    /// Sum of `size_bytes` across file and folder leftovers, each counted once:
+    /// one inside another listed folder is already in that folder's size.
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.group(Group::Files).filter_map(|l| l.size_bytes).sum()
+        let norm = |p: &str| p.to_lowercase().replace('/', "\\");
+        let dirs: Vec<String> = self
+            .group(Group::Files)
+            .filter(|l| l.kind == LeftoverKind::Directory)
+            .map(|l| format!("{}\\", norm(&l.path).trim_end_matches('\\')))
+            .collect();
+        self.group(Group::Files)
+            .filter(|l| !dirs.iter().any(|d| norm(&l.path).starts_with(d.as_str())))
+            .filter_map(|l| l.size_bytes)
+            .sum()
     }
 }
 
@@ -498,6 +550,8 @@ pub struct ScanTarget {
     pub exe_names: Vec<String>,
     /// Significant lower-cased tokens of the display name.
     pub name_tokens: Vec<String>,
+    /// Those of them that only the install folder's name has. They tell a longer name from another, and find nothing by themselves.
+    pub folder_words: Vec<String>,
     /// Significant lower-cased tokens of the publisher.
     pub publisher_tokens: Vec<String>,
     /// The Uninstall subkey and its source. `None` for name-only targets.
@@ -525,15 +579,73 @@ pub struct ScanTarget {
     /// The vendor's folder the install folder sits in, when nothing else
     /// installed is in it and nothing else of the vendor's is installed.
     pub vendor_dir: Option<PathBuf>,
+    /// The vendor's folder the install folder sits in, when something in it is not known to be the program's: it is asked about.
+    pub vendor_dir_asked: Option<PathBuf>,
+    /// Somebody else has an account on this PC and what is installed for them cannot be read, so nobody knows whether the vendor is alone.
+    pub others_unread: bool,
+    /// The version the uninstall entry records.
+    pub version: Option<String>,
+    /// The day of the install the uninstall entry records, as `YYYY-MM-DD`.
+    pub install_date: Option<String>,
+    /// The folders of the uninstaller and the icon the uninstall entry records.
+    pub entry_folders: Vec<PathBuf>,
+    /// The first look into the install folder, before anything ran, for every copy of this target.
+    pub(crate) first_look: Arc<OnceLock<InstallLook>>,
+    /// The look of the scan at hand.
+    pub(crate) look: OnceLock<Arc<InstallLook>>,
     /// The names of other installed programs made of only some of this
     /// program's words, sorted: the stable build's when this is its Beta. A
     /// folder or key named exactly so is theirs.
     pub shorter_namesakes: Vec<Vec<String>>,
+    /// Another installed program carries the product's name, another version
+    /// of it among them, so the name alone says less whose a key or folder is.
+    pub name_in_use: bool,
+    /// The names of the other installed programs that carry the product's
+    /// name. A name made of their words alone is theirs as much as this one's.
+    pub namesakes: Vec<String>,
+    /// Those of `namesakes` by the program's publisher or by none: a name all
+    /// of whose words stand in theirs is theirs as much.
+    pub kin_namesakes: Vec<String>,
+    /// An installed Windows Installer entry that records no folder at all
+    /// shares the program's name or publisher: nothing tells what of the
+    /// vendor's key is its, so that key is Medium at most.
+    pub foldless_kin: bool,
+    /// The folders other installed programs record: install folders and the
+    /// folders of their uninstallers and icons. A file in one is theirs.
+    pub other_installs: Vec<PathBuf>,
+    /// The publisher was guessed from the first word of a typed name, so a
+    /// folder or key named after it proves nothing.
+    pub publisher_guessed: bool,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_inside_a_listed_folder_is_not_counted_twice() {
+        let dir = |p: &str, c, size| {
+            Leftover::fs(
+                LeftoverKind::Directory,
+                PathBuf::from(p),
+                c,
+                "folder",
+                Some(size),
+                false,
+            )
+        };
+        let report = ScanReport {
+            machine_only: false,
+            program_name: "Lumen".to_string(),
+            installed: true,
+            items: vec![
+                dir(r"C:\Program Files\Brightway", Confidence::Medium, 100),
+                dir(r"C:\Program Files\Brightway\Lumen", Confidence::High, 90),
+                dir(r"C:\Program Files\Brightway Tools", Confidence::High, 5),
+            ],
+        };
+        assert_eq!(report.reclaimable_bytes(), 105);
+    }
 
     #[test]
     fn confidence_orders_high_first() {

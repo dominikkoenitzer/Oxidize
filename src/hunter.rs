@@ -129,18 +129,28 @@ pub fn hunt(query: &str, programs: &[Program]) -> Vec<HunterMatch> {
 
     dedup(&mut exe_paths);
     dedup(&mut dirs);
+    rank(query, &exe_paths, &dirs, programs)
+}
 
+/// The programs `hunt` matched to the executables and folders it found for `query`, best first.
+fn rank(
+    query: &str,
+    exe_paths: &[PathBuf],
+    dirs: &[PathBuf],
+    programs: &[Program],
+) -> Vec<HunterMatch> {
     let exe_basenames: Vec<String> = exe_paths
         .iter()
         .filter_map(|p| util::file_basename_lower(&p.to_string_lossy()))
         .collect();
     let query_basename = util::file_basename_lower(query);
 
-    let mut matches: Vec<HunterMatch> = Vec::new();
+    let mut matches: Vec<(HunterMatch, Option<Claim>)> = Vec::new();
 
     for program in programs {
         let mut score = 0u32;
         let mut reasons: Vec<String> = Vec::new();
+        let mut claim = None;
 
         let install = program
             .install_location
@@ -155,7 +165,7 @@ pub fn hunt(query: &str, programs: &[Program]) -> Vec<HunterMatch> {
             .map(PathBuf::from)
             // An entry that records a drive or `Program Files` as its folder
             // would own every executable on it.
-            .filter(|p| p.is_absolute() && !crate::scanner::is_protected_path(p));
+            .filter(|p| p.is_absolute() && !crate::scanner::is_kept_folder(p));
 
         // Path signals are weighted an order of magnitude above the name/icon
         // bonuses below, so a genuine "exe lives in this install folder" match
@@ -163,12 +173,37 @@ pub fn hunt(query: &str, programs: &[Program]) -> Vec<HunterMatch> {
         // Of two folders that both hold it, the deeper one is the closer.
         if let Some(install) = &install {
             let depth = install.components().count() as u32;
+            // Depth only decides when the folder holds every hit, not between unrelated folders.
+            let closer = |hits: &[PathBuf]| {
+                if hits.iter().all(|p| path_under(p, install)) {
+                    depth
+                } else {
+                    0
+                }
+            };
+            let held = |hits: &[PathBuf]| -> Vec<usize> {
+                (0..hits.len())
+                    .filter(|&i| path_under(&hits[i], install))
+                    .collect()
+            };
             if exe_paths.iter().any(|exe| path_under(exe, install)) {
-                score += 1000 + depth;
+                score += 1000 + closer(exe_paths);
                 reasons.push("executable runs from this program's install folder".to_string());
+                claim = Some(Claim {
+                    folder: install.clone(),
+                    exe: true,
+                    held: held(exe_paths),
+                    score: 0,
+                });
             } else if dirs.iter().any(|d| path_under(d, install)) {
-                score += 500 + depth;
+                score += 500 + closer(dirs);
                 reasons.push("located inside this program's install folder".to_string());
+                claim = Some(Claim {
+                    folder: install.clone(),
+                    exe: false,
+                    held: held(dirs),
+                    score: 0,
+                });
             }
         }
 
@@ -217,20 +252,74 @@ pub fn hunt(query: &str, programs: &[Program]) -> Vec<HunterMatch> {
         }
 
         if score > 0 {
-            matches.push(HunterMatch {
+            let found = HunterMatch {
                 program: program.clone(),
                 score,
                 reason: reasons.join("; "),
-            });
+            };
+            let claim = claim.map(|c| Claim { score, ..c });
+            matches.push((found, claim));
         }
     }
 
-    matches.sort_by(|a, b| {
+    matches.sort_by(|(a, _), (b, _)| {
         b.score
             .cmp(&a.score)
             .then_with(|| a.program.display_name.cmp(&b.program.display_name))
     });
-    matches
+    let claims: Vec<Option<Claim>> = matches.iter_mut().map(|(_, c)| c.take()).collect();
+    let mut matches: Vec<Option<HunterMatch>> = matches.into_iter().map(|(m, _)| Some(m)).collect();
+    nearer_order(&claims, path_under)
+        .into_iter()
+        .filter_map(|i| matches[i].take())
+        .collect()
+}
+
+/// The install folder a match holds hits in, whether they are executables, which hits, and its score.
+struct Claim {
+    folder: PathBuf,
+    exe: bool,
+    held: Vec<usize>,
+    score: u32,
+}
+
+/// The ranked list's order with each folder ahead of an outer one of the same score that holds no hit it does not.
+fn nearer_order(claims: &[Option<Claim>], under: impl Fn(&Path, &Path) -> bool) -> Vec<usize> {
+    let nearer = |a: &Claim, b: &Claim| {
+        // Only a tie is reordered: `trace --uninstall` takes the first and refuses a tie.
+        a.score == b.score
+            && a.exe == b.exe
+            && !a.held.is_empty()
+            && a.held == b.held
+            && under(&a.folder, &b.folder)
+            && !under(&b.folder, &a.folder)
+    };
+    let mut order: Vec<usize> = (0..claims.len()).collect();
+    let mut i = 0;
+    while i < order.len() {
+        let Some(here) = &claims[order[i]] else {
+            i += 1;
+            continue;
+        };
+        // The deepest folder inside this one that holds the same hits takes its place.
+        let mut best: Option<(usize, usize)> = None;
+        for (j, &k) in order.iter().enumerate().skip(i + 1) {
+            if let Some(c) = claims[k].as_ref().filter(|c| nearer(c, here)) {
+                let depth = c.folder.components().count();
+                if best.is_none_or(|(_, d)| depth > d) {
+                    best = Some((j, depth));
+                }
+            }
+        }
+        match best {
+            Some((j, _)) => {
+                let k = order.remove(j);
+                order.insert(i, k);
+            }
+            None => i += 1,
+        }
+    }
+    order
 }
 
 #[cfg(test)]
@@ -360,6 +449,166 @@ mod tests {
         let matches = hunt(&tool.join("tool.exe").to_string_lossy(), &programs);
         assert_eq!(matches[0].program.display_name, "Example Tool");
         assert!(matches[0].score > matches[1].score);
+    }
+
+    #[test]
+    fn the_nearer_program_comes_first_when_a_second_copy_runs_elsewhere() {
+        let pf = crate::scanner::env_dir("ProgramFiles").unwrap();
+        // Names that sort the outer program first and share no word with the folders.
+        let suite = pf.join("Example Vendor");
+        let tool = suite.join("Modules");
+        let programs = vec![
+            program("Aster Suite", Some(&suite.to_string_lossy())),
+            program("Ridge Helper", Some(&tool.to_string_lossy())),
+        ];
+        let inside = tool.join("tool.exe");
+        let elsewhere = PathBuf::from(r"Z:\oxidize-test-portable\tool.exe");
+        for exes in [
+            vec![inside.clone(), elsewhere.clone()],
+            vec![elsewhere.clone(), inside.clone()],
+        ] {
+            let dirs: Vec<PathBuf> = exes
+                .iter()
+                .filter_map(|e| e.parent().map(Path::to_path_buf))
+                .collect();
+            let matches = rank("tool", &exes, &dirs, &programs);
+            let names: Vec<&str> = matches
+                .iter()
+                .map(|m| m.program.display_name.as_str())
+                .collect();
+            assert_eq!(names, ["Ridge Helper", "Aster Suite"], "{exes:?}");
+            // Only the order changes: both keep the score they had.
+            assert!(matches.iter().all(|m| m.score == 1000), "{matches:?}");
+        }
+    }
+
+    /// `nearer_order` with folders as plain text, `\`-separated, compared case-sensitively.
+    fn order_of(claims: &[Option<(&str, bool, &[usize])>]) -> Vec<usize> {
+        let scored: Vec<_> = claims
+            .iter()
+            .map(|c| c.map(|(f, e, h)| (f, e, h, 1000)))
+            .collect();
+        order_scored(&scored)
+    }
+
+    /// A made-up claim: folder, executables or not, the hits held, the score.
+    type Row<'a> = (&'a str, bool, &'a [usize], u32);
+
+    /// `order_of` with each match's score given.
+    fn order_scored(claims: &[Option<Row>]) -> Vec<usize> {
+        let claims: Vec<Option<Claim>> = claims
+            .iter()
+            .map(|c| {
+                c.map(|(folder, exe, held, score)| Claim {
+                    folder: PathBuf::from(folder),
+                    exe,
+                    held: held.to_vec(),
+                    score,
+                })
+            })
+            .collect();
+        let under = |p: &Path, d: &Path| {
+            let (p, d) = (p.to_string_lossy(), d.to_string_lossy());
+            p == d || p.starts_with(&format!("{d}\\"))
+        };
+        nearer_order(&claims, under)
+    }
+
+    #[test]
+    fn a_folder_inside_another_goes_first_for_the_hits_it_holds() {
+        let hit: &[usize] = &[0];
+        // The outer folder ranked first, the inner one holds the same hit: the inner goes first.
+        assert_eq!(
+            order_of(&[
+                Some((r"C:\Suite", true, hit)),
+                Some((r"C:\Suite\Tool", true, hit))
+            ]),
+            [1, 0]
+        );
+        // Already in order, it stays.
+        assert_eq!(
+            order_of(&[
+                Some((r"C:\Suite\Tool", true, hit)),
+                Some((r"C:\Suite", true, hit))
+            ]),
+            [0, 1]
+        );
+        // Three deep, with an unrelated match between them: deepest first, the rest keep their order.
+        assert_eq!(
+            order_of(&[
+                Some((r"C:\Suite", true, hit)),
+                Some((r"D:\Other", true, &[1])),
+                Some((r"C:\Suite\Tool", true, hit)),
+                None,
+                Some((r"C:\Suite\Tool\Helper", true, hit)),
+            ]),
+            [4, 2, 0, 1, 3]
+        );
+        // The outer folder holds a hit the inner one does not: the outer keeps its place.
+        assert_eq!(
+            order_of(&[
+                Some((r"C:\Suite", true, &[0, 1])),
+                Some((r"C:\Suite\Tool", true, &[0]))
+            ]),
+            [0, 1]
+        );
+        // Unrelated folders, or a folder that only begins with the same letters, are not reordered.
+        assert_eq!(
+            order_of(&[
+                Some((r"C:\Apps", true, hit)),
+                Some((r"D:\Apps\Tool", true, hit))
+            ]),
+            [0, 1]
+        );
+        assert_eq!(
+            order_of(&[
+                Some((r"C:\Suite", true, hit)),
+                Some((r"C:\SuiteTool", true, hit))
+            ]),
+            [0, 1]
+        );
+        // An executable in the outer folder against a folder hit in the inner one: not the same hits.
+        assert_eq!(
+            order_of(&[
+                Some((r"C:\Suite", true, hit)),
+                Some((r"C:\Suite\Tool", false, hit))
+            ]),
+            [0, 1]
+        );
+        // A match without a folder claim, or one holding nothing, is never moved.
+        assert_eq!(order_of(&[Some((r"C:\Suite", true, hit)), None]), [0, 1]);
+        assert_eq!(
+            order_of(&[
+                Some((r"C:\Suite", true, &[])),
+                Some((r"C:\Suite\Tool", true, &[]))
+            ]),
+            [0, 1]
+        );
+        // The same folder twice is not nearer than itself.
+        assert_eq!(
+            order_of(&[
+                Some((r"C:\Suite", true, hit)),
+                Some((r"C:\Suite", true, hit))
+            ]),
+            [0, 1]
+        );
+        // A higher score above stays above: the uninstall by trace takes the first match.
+        assert_eq!(
+            order_scored(&[
+                Some((r"C:\Suite", true, hit, 1082)),
+                Some((r"C:\Suite\Tool", true, hit, 1003))
+            ]),
+            [0, 1]
+        );
+        // Among the matches of one score only.
+        assert_eq!(
+            order_scored(&[
+                Some((r"C:\Suite", true, hit, 1080)),
+                Some((r"D:\Other", true, &[1], 1080)),
+                Some((r"C:\Suite\Tool", true, hit, 1000)),
+            ]),
+            [0, 1, 2]
+        );
     }
 
     #[test]

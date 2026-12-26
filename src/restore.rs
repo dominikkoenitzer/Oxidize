@@ -1,5 +1,6 @@
 //! Undo a removal from its backup manifest.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -10,27 +11,61 @@ use crate::backup::{self, BackupInfo, Undo};
 use crate::model::{environment_key, Hive};
 use crate::{registry, system};
 
+use now::Compared;
+
+mod now;
+mod share;
+
 /// Result for one manifest entry.
 #[derive(Debug, Clone)]
 pub struct RestoreItem {
     pub path: String,
     pub result: Result<(), String>,
+    /// Set when the entry stays because something else is there now: its place in the backup, to name in `replace`.
+    pub differs: Option<usize>,
 }
 
 /// Put back everything in the backup. Entries are restored in reverse order
 /// of removal, so a folder comes back before the shortcut that pointed at it.
-/// `dry_run` only lists what would happen.
+/// `dry_run` only lists what would happen. Everything is compared with what is
+/// there now before anything is written, and what is different stays.
 pub fn restore(info: &BackupInfo, dry_run: bool) -> Result<Vec<RestoreItem>> {
+    restore_replacing(info, dry_run, &BTreeSet::new())
+}
+
+/// `restore`, writing the entries in `replace` also over what is different now. Only a person's yes to a question that names the entry puts it there.
+pub fn restore_replacing(
+    info: &BackupInfo,
+    dry_run: bool,
+    replace: &BTreeSet<usize>,
+) -> Result<Vec<RestoreItem>> {
     let manifest = backup::read_manifest(&info.path)?;
     // A backup restored whole before entries were recorded counts as all home.
     let came_home = |i: usize| manifest.restored.is_some() || manifest.home.contains(&i);
     let mut moved_home = Vec::new();
     let mut out = Vec::new();
-    for (i, entry) in manifest.entries.iter().enumerate().rev() {
-        let result = match stays_inside(&info.path, &entry.undo) {
+    // Compared before the first write: one entry may write into the key of another.
+    let ready: Vec<Result<Compared>> = manifest
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            stays_inside(&info.path, &entry.undo)?;
+            check(&entry.undo, came_home(i), dry_run)?;
+            Ok(now::compare(&entry.undo))
+        })
+        .collect();
+    for ((i, entry), ready) in manifest.entries.iter().enumerate().zip(ready).rev() {
+        let mut differs = None;
+        let result = match ready {
             Err(e) => Err(e),
-            Ok(()) if dry_run => check(&entry.undo, came_home(i)),
-            Ok(()) => undo(&entry.undo, came_home(i)),
+            Ok(Compared::Differs(why)) if !replace.contains(&i) => {
+                differs = Some(i);
+                Err(anyhow::anyhow!(why))
+            }
+            Ok(Compared::Same) => Ok(()),
+            Ok(_) if dry_run => Ok(()),
+            Ok(_) => undo(&entry.undo, came_home(i)),
         };
         if !dry_run && result.is_ok() && matches!(entry.undo, Undo::MoveBack { .. }) {
             moved_home.push(i);
@@ -38,6 +73,7 @@ pub fn restore(info: &BackupInfo, dry_run: bool) -> Result<Vec<RestoreItem>> {
         out.push(RestoreItem {
             path: entry.path.clone(),
             result: result.map_err(|e| format!("{e:#}")),
+            differs,
         });
     }
     // Listed as restored from now on, so its old item count does not read
@@ -102,13 +138,43 @@ fn stays_inside(root: &Path, action: &Undo) -> Result<()> {
                     to.display()
                 );
             }
-            if crate::scanner::is_protected_path(to) {
+            // The name first: the protected-folder check would reach through the share to answer.
+            // A folder that only holds a kept one may go home: an earlier removal took it.
+            if admin_share(to) || crate::scanner::is_kept_folder(to) {
                 anyhow::bail!("refused: {} is a protected folder", to.display());
             }
         }
         Undo::PathAdd { .. } | Undo::ValueWrite { .. } | Undo::RawValueWrite { .. } => {}
     }
     Ok(())
+}
+
+/// `\\host\x$\...` with `host` this machine: an administrative share, which
+/// reaches a local folder by a name the protected-folder check does not know.
+fn admin_share(p: &Path) -> bool {
+    let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let s = p.to_string_lossy();
+    // Only a path that starts with two separators can name a host.
+    let unc = s.starts_with(['\\', '/']) && s[1..].starts_with(['\\', '/', '?']);
+    let own = if unc && !computer.is_empty() {
+        own_addresses(&computer)
+    } else {
+        &[]
+    };
+    share::is_admin_share(&s, &computer, own)
+}
+
+/// The addresses this machine's own name resolves to, which Windows answers
+/// from the machine itself.
+fn own_addresses(computer: &str) -> &'static [std::net::IpAddr] {
+    use std::net::ToSocketAddrs;
+    static OWN: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        (computer, 0)
+            .to_socket_addrs()
+            .map(|addrs| addrs.map(|a| a.ip()).collect())
+            .unwrap_or_default()
+    })
 }
 
 fn norm(p: &Path) -> String {
@@ -177,8 +243,9 @@ fn origin_of(root: &Path, from: &Path) -> Option<std::path::PathBuf> {
 
 /// What a dry run can say without writing anything: the pieces the undo needs
 /// are still there. A dry run that reports "would restore" for an entry whose
-/// quarantined copy is gone is worse than no dry run at all.
-fn check(action: &Undo, came_home: bool) -> Result<()> {
+/// quarantined copy is gone is worse than no dry run at all. The real run asks
+/// the same first, but goes on where a part can go back.
+fn check(action: &Undo, came_home: bool, dry_run: bool) -> Result<()> {
     match action {
         Undo::RegImport { file, .. } | Undo::TaskImport { file, .. } => {
             if file.exists() {
@@ -190,7 +257,10 @@ fn check(action: &Undo, came_home: bool) -> Result<()> {
         // The same answers the real run gives: a copy with something new in
         // its place stays where it is, and one already home is fine.
         Undo::MoveBack { from, to, partial } => match (from.exists(), to.exists()) {
-            (true, true) if *partial && missing_part(from, to) => Ok(()),
+            (true, true) if *partial && missing_part(from, to) => match made_anew(from, to)? {
+                n if n > 0 && dry_run => anyhow::bail!(MADE_ANEW),
+                _ => Ok(()),
+            },
             (true, true) => anyhow::bail!("already exists: {}", to.display()),
             (false, false) => {
                 anyhow::bail!("the quarantined copy is missing: {}", from.display())
@@ -300,7 +370,14 @@ fn move_back(from: &Path, to: &Path, partial: bool, came_home: bool) -> Result<(
     }
     if partial && to.exists() && missing_part(from, to) {
         put_back_missing(from, to)?;
-        // What is left in the copy is what the delete never took.
+        // What is left in the copy is what the delete never took, unless a file was made anew since.
+        let differ = made_anew(from, to)?;
+        if differ > 0 {
+            anyhow::bail!(MADE_ANEW);
+        }
+        if let Some(why) = crate::clean::protect::refusal(from, true) {
+            anyhow::bail!(why);
+        }
         return backup::remove_path(from)
             .with_context(|| format!("removing the rest of {}", from.display()));
     }
@@ -321,6 +398,55 @@ fn missing_part(from: &Path, to: &Path) -> bool {
     // A link is not a folder by this reading, so neither side is followed.
     let dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     dir(from) && dir(to) && !backup::still_whole(to, from)
+}
+
+/// Said when only a part of a folder could go back.
+const MADE_ANEW: &str =
+    "what was missing goes back, but some files there are different now, so the backup keeps its own";
+
+/// How many files of the copy have another one in their place now. The copy may be the only one of what they held.
+fn made_anew(from: &Path, to: &Path) -> Result<usize> {
+    let reading = |p: &Path| format!("reading {}", p.display());
+    let mut differ = 0;
+    for entry in fs::read_dir(from).with_context(|| reading(from))? {
+        let entry = entry.with_context(|| reading(from))?;
+        let copy_is = entry.file_type().with_context(|| reading(from))?;
+        let (copy, home) = (entry.path(), to.join(entry.file_name()));
+        let there = match fs::symlink_metadata(&home) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            there => there.with_context(|| reading(&home))?,
+        };
+        if copy_is.is_dir() && there.is_dir() {
+            differ += made_anew(&copy, &home)?;
+        } else if copy_is.is_symlink() && there.file_type().is_symlink() {
+            differ += usize::from(fs::read_link(&copy).ok() != fs::read_link(&home).ok());
+        } else {
+            let same = copy_is.is_file()
+                && there.is_file()
+                && same_bytes(&copy, &home).with_context(|| reading(&home))?;
+            differ += usize::from(!same);
+        }
+    }
+    Ok(differ)
+}
+
+/// Do two files hold the same?
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut one, mut two) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+    loop {
+        let n = a.read(&mut one)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        if b.read_exact(&mut two[..n]).is_err() || one[..n] != two[..n] {
+            return Ok(false);
+        }
+    }
 }
 
 /// Move each item of the copy that is not at the target back into it.
@@ -624,6 +750,129 @@ mod tests {
         }
     }
 
+    /// A key of the test's own, gone again at the end.
+    struct TestKey(String);
+
+    impl TestKey {
+        fn new(name: &str) -> Self {
+            let sub = format!(r"Software\OxidizeTest{name}{}", std::process::id());
+            let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+            hkcu.create_subkey(&sub).unwrap();
+            TestKey(sub)
+        }
+
+        fn set(&self, name: &str, text: &str) {
+            let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+            let (key, _) = hkcu.create_subkey(&self.0).unwrap();
+            key.set_value(name, &text).unwrap();
+        }
+
+        fn get(&self, name: &str) -> Option<String> {
+            registry::read_string(Hive::CurrentUser, &self.0, name)
+        }
+    }
+
+    impl Drop for TestKey {
+        fn drop(&mut self) {
+            let _ = registry::delete_key_tree(Hive::CurrentUser, &self.0);
+        }
+    }
+
+    fn value_entry(key: &TestKey, name: &str, data: &str) -> Undo {
+        Undo::ValueWrite {
+            hive: Hive::CurrentUser,
+            subpath: key.0.clone(),
+            name: name.to_string(),
+            data: data.to_string(),
+            vtype: 1,
+        }
+    }
+
+    #[test]
+    fn a_value_set_anew_stays_and_one_that_is_gone_comes_back() {
+        let session = BackupSession::new("Oxidize Newer Value Test").unwrap();
+        let _cleanup = cleanup(&session, &[]);
+        let key = TestKey::new("NewerValue");
+        for (name, old) in [("Theme", "dark"), ("Gone", "back"), ("Kept", "as is")] {
+            add_entry(&session, value_entry(&key, name, old));
+        }
+        key.set("Theme", "light");
+        key.set("Kept", "as is");
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            let stays: Vec<_> = items
+                .iter()
+                .map(|i| (i.differs, i.result.is_ok()))
+                .collect();
+            // The last one removed comes first.
+            assert_eq!(stays, [(None, true), (None, true), (Some(0), false)]);
+            assert_eq!(key.get("Gone").is_some(), !dry_run);
+        }
+        assert_eq!(key.get("Theme").as_deref(), Some("light"));
+        // What stayed waits in the backup.
+        assert!(listed(&session).restored.is_none());
+        let named = BTreeSet::from([0]);
+        restore_replacing(&listed(&session), true, &named).unwrap();
+        assert_eq!(key.get("Theme").as_deref(), Some("light"));
+        let items = restore_replacing(&listed(&session), false, &named).unwrap();
+        assert!(items.iter().all(|i| i.result.is_ok()));
+        assert_eq!(key.get("Theme").as_deref(), Some("dark"));
+    }
+
+    #[test]
+    fn the_key_of_a_program_installed_again_stays_as_it_is_set_up() {
+        let session = BackupSession::new("Oxidize Newer Key Test").unwrap();
+        let _cleanup = cleanup(&session, &[]);
+        let key = TestKey::new("NewerKey");
+        let full = format!(r"HKEY_CURRENT_USER\{}", key.0);
+        let file = session.root().join("registry").join("own.reg");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // It holds one value: Planted, yes.
+        reg_file(&file, &[&full]);
+        add_entry(
+            &session,
+            Undo::RegImport {
+                file,
+                key: Some(full),
+            },
+        );
+        for (name, text, stays) in [
+            ("Welcome", "seen", true),
+            ("Planted", "no", true),
+            ("Planted", "yes", false),
+        ] {
+            key.set(name, text);
+            for dry_run in [true, false] {
+                let items = restore(&listed(&session), dry_run).unwrap();
+                assert_eq!(items[0].differs.is_some(), stays, "{name} {text}");
+            }
+            assert_eq!(key.get(name).as_deref(), Some(text));
+        }
+        assert_eq!(key.get("Welcome").as_deref(), Some("seen"));
+    }
+
+    #[test]
+    fn a_key_that_is_gone_comes_back() {
+        let session = BackupSession::new("Oxidize Gone Key Test").unwrap();
+        let _cleanup = cleanup(&session, &[]);
+        let key = TestKey::new("GoneKey");
+        let full = format!(r"HKEY_CURRENT_USER\{}", key.0);
+        let file = session.root().join("registry").join("own.reg");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        reg_file(&file, &[&full]);
+        add_entry(
+            &session,
+            Undo::RegImport {
+                file,
+                key: Some(full),
+            },
+        );
+        registry::delete_key_tree(Hive::CurrentUser, &key.0).unwrap();
+        let items = restore(&listed(&session), false).unwrap();
+        assert_eq!(items[0].result, Ok(()));
+        assert_eq!(key.get("Planted").as_deref(), Some("yes"));
+    }
+
     #[test]
     fn a_registry_export_planted_in_a_backup_is_never_imported() {
         let root = fixture("reg_planted");
@@ -646,6 +895,58 @@ mod tests {
         let imported = !registry::key_absent(Hive::CurrentUser, &target);
         let _ = registry::delete_key_tree(Hive::CurrentUser, &target);
         assert!(!imported, "the planted key was written");
+    }
+
+    #[test]
+    fn an_admin_share_is_known_by_every_name_that_reaches_it() {
+        for p in [
+            r"\\.\UNC\localhost\c$\Windows\x.dll",
+            r"\\?\UNC\localhost\c$\Windows\x.dll",
+            r"\\localhost.\c$\Windows\x.dll",
+            r"\\pc.corp.example.invalid\c$\Windows\x.dll",
+            r"\\192.0.2.7\admin$\x.dll",
+            r"\\localhost\\c$\Windows\x.dll",
+            r"\\.\UNC\\localhost\c$\Windows\x",
+            r"\\.\.\UNC\localhost\c$\Windows\x",
+            r"\??\UNC\localhost\c$\Windows\x",
+        ] {
+            assert!(admin_share(Path::new(p)), "{p}");
+        }
+        assert!(!admin_share(Path::new(r"\\fileserver.invalid\apps\x.dll")));
+        assert!(!admin_share(Path::new(r"\\fileserver.invalid\apps$\x.dll")));
+    }
+
+    #[test]
+    fn a_copy_is_never_put_back_through_an_admin_share() {
+        let session = BackupSession::new("Oxidize Admin Share Test").unwrap();
+        let _cleanup = cleanup(&session, &[]);
+        let windir = std::env::var("windir").unwrap();
+        let to = std::path::PathBuf::from(format!(
+            r"\\localhost\{}$\{}\oxidize_planted.txt",
+            &windir[..1],
+            windir[3..].trim_matches('\\')
+        ));
+        let from = session
+            .root()
+            .join("files")
+            .join("UNC")
+            .join(to.to_string_lossy().trim_start_matches('\\'));
+        fs::create_dir_all(from.parent().unwrap()).unwrap();
+        fs::write(&from, "planted").unwrap();
+        add_entry(
+            &session,
+            Undo::MoveBack {
+                from: from.clone(),
+                to: to.clone(),
+                partial: false,
+            },
+        );
+        let err = planted_result(&session);
+        assert!(
+            err.starts_with("refused:") && err.contains("protected"),
+            "{err}"
+        );
+        assert!(from.exists());
     }
 
     #[test]
@@ -779,15 +1080,16 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_was_only_partly_removed_comes_back_whole() {
+    fn a_folder_that_was_only_partly_removed_comes_back_beside_what_changed() {
         let (app, session, _cleanup) = partly_removed("partly_removed");
         // What the delete never took was changed since, and stays as it is.
         fs::write(app.join("z.txt"), "changed").unwrap();
 
         let dry = restore(&listed(&session), true).unwrap();
-        assert!(dry.iter().all(|i| i.result.is_ok()), "{dry:?}");
         let items = restore(&listed(&session), false).unwrap();
-        assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
+        for said in [&dry[0].result, &items[0].result] {
+            assert_eq!(said.as_ref().unwrap_err(), MADE_ANEW);
+        }
         for (file, text) in [
             ("a.txt", "first"),
             (r"sub\b.txt", "inner"),
@@ -795,10 +1097,57 @@ mod tests {
         ] {
             assert_eq!(fs::read_to_string(app.join(file)).unwrap(), text, "{file}");
         }
+        // The backup holds the only copy of what the changed file was.
+        assert!(listed(&session).restored.is_none());
+        let copy = copy_of(&session, &app);
+        assert_eq!(fs::read_to_string(copy.join("z.txt")).unwrap(), "last");
+    }
+
+    #[test]
+    fn a_partly_removed_folder_with_nothing_changed_comes_back_whole() {
+        let (app, session, _cleanup) = partly_removed("partly_unchanged");
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
+        }
+        assert!(app.join("a.txt").exists());
         assert!(listed(&session).restored.is_some());
         assert!(!session.root().join("files").exists());
         let again = restore(&listed(&session), false).unwrap();
         assert!(again.iter().all(|i| i.result.is_ok()), "{again:?}");
+    }
+
+    #[test]
+    fn a_file_made_anew_does_not_cost_the_copy_of_the_old_one() {
+        let root = crate::backup::TestDir::new("oxidize_restore_made_anew");
+        let (copy, home) = (root.join("copy"), root.join("home"));
+        for dir in [copy.join("sub"), home.join("sub")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(copy.join("drafts.db"), "drafts").unwrap();
+        fs::write(copy.join("locked.log"), "same").unwrap();
+        fs::write(home.join("locked.log"), "same").unwrap();
+        fs::write(copy.join("sub").join("notes.db"), "old").unwrap();
+        fs::write(home.join("sub").join("notes.db"), "new").unwrap();
+        // The dry run says so; the real run is not stopped by it before it put anything back.
+        let entry = Undo::MoveBack {
+            from: copy.clone(),
+            to: home.clone(),
+            partial: true,
+        };
+        let said = check(&entry, false, true).unwrap_err();
+        assert_eq!(said.to_string(), MADE_ANEW);
+        check(&entry, false, false).unwrap();
+        let said = undo(&entry, false).unwrap_err();
+        assert_eq!(said.to_string(), MADE_ANEW);
+        assert!(home.join("drafts.db").exists());
+        let read = |dir: &Path| fs::read_to_string(dir.join("sub").join("notes.db")).unwrap();
+        assert_eq!((read(&home).as_str(), read(&copy).as_str()), ("new", "old"));
+        // The rest of a copy that holds nothing else goes.
+        fs::write(copy.join("late.txt"), "x").unwrap();
+        fs::write(copy.join("sub").join("notes.db"), "new").unwrap();
+        move_back(&copy, &home, true, false).unwrap();
+        assert!(!copy.exists() && home.join("late.txt").exists());
     }
 
     #[test]
@@ -840,7 +1189,8 @@ mod tests {
                 to: to.clone(),
                 partial: false
             },
-            false
+            false,
+            true
         )
         .is_err());
 
@@ -999,5 +1349,27 @@ mod tests {
         assert!(listed(&session).restored.is_none());
         // The copy that could not go back is still there to try again.
         assert!(session.root().join("files").exists());
+    }
+
+    #[test]
+    fn a_backup_restores_and_is_deleted_while_a_protected_list_is_there() {
+        let root = fixture("protect_list");
+        let list = root.join(r"list\Oxidize\protected.txt");
+        fs::create_dir_all(list.parent().unwrap()).unwrap();
+        let elsewhere = root.join("Elsewhere");
+        fs::write(&list, format!("# mine\r\n{}\r\n", elsewhere.display())).unwrap();
+        crate::clean::protect::use_test_list(&list);
+        let src = root.join("Lumen");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("settings.ini"), "theme=dark").unwrap();
+        let mut session = BackupSession::new("Oxidize Protect Restore Test").unwrap();
+        let _clean = cleanup(&session, &[&root]);
+        session.quarantine(LeftoverKind::Directory, &src).unwrap();
+        assert!(!src.exists());
+        let info = listed(&session);
+        restore(&info, false).unwrap();
+        assert!(src.join("settings.ini").exists());
+        backup::delete_backup(&info).unwrap();
+        assert!(!info.path.exists());
     }
 }
