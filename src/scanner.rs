@@ -16,6 +16,7 @@ use crate::model::{
     Confidence, Held, Hive, Leftover, LeftoverKind, Package, Program, RegistrySource, ScanReport,
     ScanTarget,
 };
+use crate::reach::Reach;
 use crate::registry;
 use crate::system;
 use crate::util::{self, normalize, significant_tokens};
@@ -4220,6 +4221,7 @@ pub fn as_footprint(report: &ScanReport, target: &ScanTarget) -> ScanReport {
         })
     };
     ScanReport {
+        machine_only: false,
         program_name: report.program_name.clone(),
         installed: true,
         items: report
@@ -4325,11 +4327,14 @@ pub fn scan_with(target: &ScanTarget, installed: bool, snap: &Snapshot) -> ScanR
     let allowed = links::scan_allowed_link_types(&items, target);
     items.extend(allowed);
     mark_protected(&mut items);
+    let reach = Reach::now();
+    items.retain(|l| !reach.leaves_out(l));
     let seen = Arc::new(again::Seen::of_scan(target, snap.installed()));
     for item in &mut items {
         item.seen = Some(seen.clone());
     }
     ScanReport {
+        machine_only: reach.machine_only(),
         program_name: target.display_name.clone(),
         installed,
         items,
@@ -6585,6 +6590,30 @@ mod tests {
         assert!(why.contains(r"My Projects\plan.odt"), "{why}");
         q.write("drawing.qmk", 1);
         assert!(q.install_folder().1.contains("and 1 more"));
+    }
+
+    #[test]
+    fn a_scan_by_another_account_lists_no_profile() {
+        let base = crate::backup::TestDir::new("oxidize_reach_scan");
+        let roots = ["admin", "mara", "ProgramData"].map(|p| base.join(p));
+        for root in &roots {
+            fs::create_dir_all(root.join("Quillmark").join("Logs")).unwrap();
+        }
+        let target = name_target("Quillmark", Some("Example Studio"));
+        let look = || {
+            let snap = installed_under(roots.to_vec(), Vec::new());
+            let report = scan_with(&target, false, &snap);
+            let found = report
+                .items
+                .iter()
+                .filter(|l| l.kind == LeftoverKind::Directory);
+            let found: Vec<PathBuf> = found.map(|l| PathBuf::from(&l.path)).collect();
+            (found, report.machine_only)
+        };
+        let (all, alone) = look();
+        assert_eq!((all.len(), alone), (3, false));
+        let _run = crate::reach::test_machine_only(roots[..2].to_vec());
+        assert_eq!(look(), (vec![roots[2].join("Quillmark")], true));
     }
 
     #[test]

@@ -687,10 +687,22 @@ impl OxidizeApp {
         });
         let protected = for_traces;
         self.spawn(ctx, move || {
+            // The lists of recent use are all an account's own.
+            if oxidize::reach::Reach::now().machine_only() {
+                return Msg::TracesFound(Vec::new());
+            }
             let places = clean::traces::TracePlaces::this_pc();
             let shell = clean::traces::shell_for(&places);
             Msg::TracesFound(clean::traces::analyse(&places, &protected, shell.as_ref()))
         });
+    }
+
+    /// Say that a run under another account covers only a part of the PC.
+    fn say_part(&mut self, machine_only: bool) {
+        if machine_only {
+            self.status = oxidize::reach::MACHINE_ONLY.to_string();
+            self.log.push(self.status.clone());
+        }
     }
 
     fn start_find_build_output(&mut self, ctx: &egui::Context) {
@@ -715,6 +727,9 @@ impl OxidizeApp {
         self.status = "Clearing usage traces...".to_string();
         self.log.push("Clearing usage traces".to_string());
         self.spawn(ctx, move || {
+            if oxidize::reach::Reach::now().machine_only() {
+                return Msg::TracesCleared(Vec::new());
+            }
             let places = clean::traces::TracePlaces::this_pc();
             let shell = clean::traces::shell_for(&places);
             Msg::TracesCleared(clean::traces::clear(&places, &protected, shell.as_ref()))
@@ -979,6 +994,7 @@ impl OxidizeApp {
                             )
                         };
                     }
+                    self.say_part(report.machine_only);
                     self.scan_for = Some(id);
                     self.scan = Some(report);
                     self.job_done();
@@ -1077,6 +1093,7 @@ impl OxidizeApp {
                 Msg::Analysed(found) => {
                     let (places, analysis) = *found;
                     self.status = analysed_status(&analysis, &analysis.default_choice());
+                    self.say_part(analysis.machine_only);
                     self.cleanup.take_analysis(places, analysis);
                     self.analysis_part_done();
                     self.job_done();
@@ -1503,6 +1520,8 @@ fn complete_status(name: &str, out: &Outcome, dry_run: bool) -> String {
             "{name}: {} still there.",
             count(out.verdict.remaining.len(), "item is", "items are")
         )
+    } else if out.report.machine_only {
+        oxidize::reach::MACHINE_ONLY.to_string()
     } else if out.removal.as_ref().is_some_and(|o| o.failed == 0 && o.kept > 0) {
         format!("{name}: some items stay, as they changed since they were shown.")
     } else {
@@ -3956,6 +3975,7 @@ mod tests {
     /// A scan that finds nothing of a program that is gone.
     fn stand_in_scan(program: &Program) -> ScanReport {
         ScanReport {
+            machine_only: false,
             program_name: program.display_name.clone(),
             installed: false,
             items: Vec::new(),
@@ -4161,6 +4181,7 @@ mod tests {
             elevated: false,
             recycle_bin_days: clean::RECYCLE_DAYS,
             protected: Vec::new(),
+            machine_only: false,
         };
         app.cleanup.analysis = Some((clean::Places::default(), analysis));
         app.cleanup.slate.found = Some(Vec::new());
@@ -4536,6 +4557,7 @@ mod tests {
         Msg::Scan {
             id: pick(program),
             report: ScanReport {
+                machine_only: false,
                 program_name: program.display_name.clone(),
                 ..ScanReport::default()
             },
@@ -4681,6 +4703,7 @@ mod tests {
         // A later scan of it says what it found, as before.
         app.jobs = 1;
         let report = ScanReport {
+            machine_only: false,
             program_name: "Example Player".to_string(),
             installed: false,
             items: Vec::new(),
@@ -5888,6 +5911,7 @@ mod tests {
             false,
         );
         let report = ScanReport {
+            machine_only: false,
             program_name: "Example".to_string(),
             installed: false,
             items: vec![item],
@@ -6056,6 +6080,7 @@ mod tests {
         app.selected = Some(pick(&program));
         app.jobs = 1;
         let report = ScanReport {
+            machine_only: false,
             program_name: "Example Player".to_string(),
             installed: false,
             items: vec![item.clone()],
@@ -6738,6 +6763,7 @@ mod tests {
             .send(Msg::Scan {
                 id: pick(&program),
                 report: ScanReport {
+                    machine_only: false,
                     program_name: "Example Player".to_string(),
                     installed: false,
                     items: vec![item],

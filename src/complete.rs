@@ -294,7 +294,8 @@ pub fn verdict(still_installed: bool, rescan: &ScanReport, level: Confidence) ->
         .cloned()
         .partition(|l| l.confidence <= level);
     Verdict {
-        nothing_left: !still_installed && remaining.is_empty(),
+        // A run that covers only a part of the PC cannot say so for the whole.
+        nothing_left: !still_installed && remaining.is_empty() && !rescan.machine_only,
         still_installed,
         remaining,
         below_level: below.len(),
@@ -992,6 +993,7 @@ mod tests {
                 items.retain(|l| !l.path.ends_with(r"Uninstall\example-player"));
             }
             ScanReport {
+                machine_only: false,
                 program_name: target.display_name.clone(),
                 installed,
                 items,
@@ -1904,6 +1906,7 @@ mod tests {
     #[test]
     fn a_footprint_is_the_scan_without_the_own_uninstall_entry() {
         let report = ScanReport {
+            machine_only: false,
             program_name: "Example Player".into(),
             installed: false,
             items: per_user_footprint(),
@@ -2120,6 +2123,14 @@ mod tests {
     }
 
     #[test]
+    fn a_look_at_the_machine_alone_never_says_nothing_is_left() {
+        let mut rescan = ScanReport::default();
+        assert!(verdict(false, &rescan, Confidence::High).nothing_left);
+        rescan.machine_only = true;
+        assert!(!verdict(false, &rescan, Confidence::High).nothing_left);
+    }
+
+    #[test]
     fn a_removal_that_left_something_out_is_not_complete() {
         let pc = FakePc::new(per_user_footprint());
         let p = program(Hive::CurrentUser);
@@ -2134,6 +2145,7 @@ mod tests {
     fn a_folder_either_scan_asks_about_is_never_raised() {
         let path = r"D:\Quillmark";
         let report = |item: Leftover| ScanReport {
+            machine_only: false,
             program_name: "Quillmark".to_string(),
             installed: false,
             items: vec![item],
@@ -2258,6 +2270,7 @@ mod tests {
     #[test]
     fn the_second_scan_says_nothing_left_only_when_nothing_at_the_level_remains() {
         let rescan = ScanReport {
+            machine_only: false,
             program_name: "Example Player".to_string(),
             installed: false,
             items: vec![dir(r"C:\x\Example", Confidence::Low)],
@@ -2281,12 +2294,14 @@ mod tests {
     #[test]
     fn a_leftover_proven_before_the_uninstaller_stays_sure_after_it() {
         let before = ScanReport {
+            machine_only: false,
             program_name: "Example Player".to_string(),
             installed: false,
             items: vec![dir(r"C:\x\ExamplePlayer", Confidence::High)],
         };
         // The uninstaller took the file that proved it; the folder stayed.
         let mut rescan = ScanReport {
+            machine_only: false,
             program_name: "Example Player".to_string(),
             installed: false,
             items: vec![

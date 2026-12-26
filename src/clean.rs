@@ -32,6 +32,7 @@ use serde::Serialize;
 
 use crate::model::{Confidence, Leftover, LeftoverKind, Program};
 use crate::orphans::OrphanFolder;
+use crate::reach::Reach;
 use crate::safety::{self, ItemStatus, SafetyContext};
 use crate::scanner::again::Seen;
 use crate::{scanner, util};
@@ -479,6 +480,8 @@ pub struct Analysis {
     pub recycle_bin_days: u64,
     /// The protected folders as the user wrote them.
     pub protected: Vec<String>,
+    /// The run is not under the account that is signed in, so what belongs to an account is left out.
+    pub machine_only: bool,
 }
 
 impl Analysis {
@@ -693,6 +696,8 @@ pub struct Places {
     pub system_drive: Option<PathBuf>,
     /// Where stale build output is looked for: the user's profile.
     pub build_roots: Vec<PathBuf>,
+    /// The places of the accounts are left out, as the run is not under the one signed in.
+    pub machine_only: bool,
 }
 
 /// A folder or file of dumps, and which of its files count.
@@ -706,6 +711,27 @@ const DUMPS: &[&str] = &["dmp", "mdmp", "hdmp"];
 
 impl Places {
     pub fn this_pc() -> Places {
+        Self::everywhere().within(&Reach::now())
+    }
+
+    /// These places less those of an account, for a run that does not reach them.
+    fn within(self, reach: &Reach) -> Places {
+        if !reach.machine_only() {
+            return self;
+        }
+        Places {
+            user_temp: None,
+            user_dumps: Vec::new(),
+            recycle_bins: Vec::new(),
+            local_appdata: None,
+            roaming_appdata: None,
+            build_roots: Vec::new(),
+            machine_only: true,
+            ..self
+        }
+    }
+
+    fn everywhere() -> Places {
         let env = scanner::env_dir;
         let windir = crate::system::windows_dir();
         let local = env("LOCALAPPDATA");
@@ -758,6 +784,7 @@ impl Places {
             windows_old: windows::windows_old(),
             system_drive: windir.ancestors().last().map(Path::to_path_buf),
             build_roots: env("USERPROFILE").into_iter().collect(),
+            machine_only: false,
         }
     }
 }
@@ -821,6 +848,7 @@ pub fn analyse(places: &Places, opts: &Options) -> Analysis {
         elevated: opts.elevated,
         recycle_bin_days: opts.recycle_bin_days,
         protected: opts.protected.entries().to_vec(),
+        machine_only: places.machine_only,
     }
 }
 

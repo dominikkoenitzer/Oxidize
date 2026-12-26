@@ -151,6 +151,7 @@ impl Pc {
             windows_old: Some(root.join("Windows.old")),
             system_drive: Some(root.to_path_buf()),
             build_roots: vec![root.to_path_buf()],
+            machine_only: false,
         };
         Pc { root, places }
     }
@@ -1838,5 +1839,39 @@ fn a_dead_folder_goes_to_the_removal_with_what_was_installed_when_it_was_found()
         let taken = orphan_leftover(item);
         let (seen, shown) = (taken.seen.unwrap(), item.seen.as_ref().unwrap());
         assert!(Arc::ptr_eq(&seen, shown));
+    }
+}
+
+#[test]
+fn a_run_by_another_account_cleans_nothing_of_an_account() {
+    let mut pc = Pc::new("machine_only");
+    pc.fill();
+    let tools = FakeTools::default();
+    let look = |pc: &Pc| analyse_with(pc, &Protected::default(), true, &[], &tools, &no_orphans);
+    let own = pc.places.clone();
+    let count = |a: &Analysis, c| a.finding(c).map_or(0, |f| f.count);
+    let theirs = [Category::RecycleBin, Category::BrowserCache];
+    // The signed-in user as administrator: all of it, as before.
+    pc.places = own.clone().within(&Reach::of(true, Some(true), Vec::new));
+    let same = look(&pc);
+    assert!(!same.machine_only && count(&same, Category::RecycleBin) > 0);
+    for answer in [Some(false), None] {
+        pc.places = own.clone().within(&Reach::of(true, answer, Vec::new));
+        let a = look(&pc);
+        assert!(a.machine_only);
+        for category in theirs {
+            assert_eq!(count(&a, category), 0, "{category:?}");
+        }
+        assert!(pc.places.user_dumps.is_empty() && pc.places.build_roots.is_empty());
+        assert!(pc.places.user_temp.is_none() && pc.places.windows_temp.is_some());
+        // Chosen all the same, the Recycle Bin stays as it is.
+        let choice = a.choice(&theirs, Confidence::Low);
+        let done = clean_with(&pc, &a, &choice, &Protected::default(), false, &tools);
+        assert_eq!(done.iter().map(|c| c.removed).sum::<usize>(), 0);
+        pc.places = own.clone();
+        assert_eq!(
+            count(&look(&pc), Category::RecycleBin),
+            count(&same, Category::RecycleBin)
+        );
     }
 }

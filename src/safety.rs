@@ -19,6 +19,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::backup::BackupSession;
 use crate::model::{Leftover, LeftoverKind};
+use crate::reach::{Reach, LEFT_OUT};
 use crate::scanner;
 use crate::scanner::again::{Again, Installed};
 use crate::{clean, registry, system};
@@ -472,6 +473,7 @@ pub(crate) fn remove_as_shown(
     }
     scanner::forget_guards();
     let again = Again::new(items, installed)?;
+    let reach = Reach::now();
 
     if ctx.dry_run {
         outcome.dry_run = true;
@@ -481,7 +483,7 @@ pub(crate) fn remove_as_shown(
             .map(|l| ItemOutcome {
                 path: l.path.clone(),
                 kind: l.kind,
-                status: match kept_reason(l) {
+                status: match kept_reason(l, &reach) {
                     Some(why) => ItemStatus::Failed(why),
                     None if again.changed(l) => ItemStatus::Changed,
                     None => ItemStatus::WouldRemove,
@@ -537,7 +539,7 @@ pub(crate) fn remove_as_shown(
             continue;
         }
         outcome.attempted += 1;
-        let status = match remove_one(item, session.as_mut(), &tasks) {
+        let status = match remove_one(item, session.as_mut(), &tasks, &reach) {
             Ok(ItemStatus::AlreadyGone) => {
                 outcome.skipped += 1;
                 ItemStatus::AlreadyGone
@@ -734,7 +736,10 @@ pub fn protected_reason(item: &Leftover) -> Option<String> {
 }
 
 /// Why no removal takes a file or folder item, whoever hands it in: Windows or Oxidize keeps it or something in it, or the protected list names it.
-fn kept_reason(item: &Leftover) -> Option<String> {
+fn kept_reason(item: &Leftover, reach: &Reach) -> Option<String> {
+    if reach.leaves_out(item) {
+        return Some(LEFT_OUT.to_string());
+    }
     let is_path = matches!(item.kind, LeftoverKind::File | LeftoverKind::Directory);
     if is_path && scanner::is_protected_path(Path::new(&item.path)) {
         return Some("Windows or Oxidize keeps this folder or one inside it".to_string());
@@ -754,7 +759,11 @@ fn remove_one(
     item: &Leftover,
     mut session: Option<&mut BackupSession>,
     tasks: &[system::TaskInfo],
+    reach: &Reach,
 ) -> Result<ItemStatus> {
+    if reach.leaves_out(item) {
+        bail!(LEFT_OUT);
+    }
     match item.kind {
         LeftoverKind::RegistryKey => {
             let hive = item.hive.context("registry leftover missing hive")?;
@@ -808,7 +817,7 @@ fn remove_one(
                 return Ok(ItemStatus::AlreadyGone);
             }
             // The user's protected list too, read now, right before the removal.
-            if let Some(why) = kept_reason(item) {
+            if let Some(why) = kept_reason(item, reach) {
                 bail!(why);
             }
             match session {

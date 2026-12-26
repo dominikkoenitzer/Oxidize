@@ -33,6 +33,7 @@ use crate::model::{
 use crate::packages::{
     self, package_guard, PackageStore, Refusal, RemovalOutcome, WindowsPackageStore,
 };
+use crate::reach::{Reach, MACHINE_ONLY};
 use crate::safety::{DeletionOutcome, ItemOutcome, ItemStatus, SafetyContext};
 use crate::{
     complete, hunter, orphans, registry, restore, safety, scanner, system, term, uninstall, util,
@@ -1421,6 +1422,7 @@ fn complete_json(
         "uninstaller_step": out.vendor,
         "level": level.label(),
         "report": out.report,
+        "machine_only": out.report.machine_only,
         "seconds": (out.seconds * 10.0).round() / 10.0,
     });
     if dry_run {
@@ -1511,6 +1513,7 @@ fn print_complete(name: &str, out: &complete::Outcome, dry_run: bool) {
             "{name} is still registered. The uninstaller may have been cancelled or is still running."
         ));
     }
+    say_part(out.report.machine_only);
     if let Some(kept) = out.removal.as_ref().and_then(|o| kept_part(o.kept)) {
         println!("{kept}");
     }
@@ -1636,6 +1639,7 @@ impl complete::Pc for CliPc<'_> {
     fn remove(&self, items: &[Leftover], label: &str) -> Result<DeletionOutcome> {
         if !self.g.json {
             render_report(&ScanReport {
+                machine_only: false,
                 program_name: label.to_string(),
                 installed: false,
                 items: items.to_vec(),
@@ -1672,6 +1676,7 @@ impl complete::Pc for CliPc<'_> {
             println!();
             println!("{}", term::dim("found once the files were gone"));
             render_report(&ScanReport {
+                machine_only: false,
                 program_name: label.to_string(),
                 installed: false,
                 items: items.to_vec(),
@@ -2088,6 +2093,7 @@ fn run_package(
             );
         }
         ScanReport {
+            machine_only: false,
             program_name: name.clone(),
             installed: true,
             items: Vec::new(),
@@ -2146,6 +2152,7 @@ pub(crate) fn store_app_leftovers(
 ) -> ScanReport {
     let target = packages::scan_target(app);
     ScanReport {
+        machine_only: false,
         program_name: app.display_name.clone(),
         installed: false,
         items: packages::leftovers(app, local_appdata, scan_by_name(&target)),
@@ -2194,6 +2201,9 @@ pub(crate) fn package_stop(
     app: &Package,
     local_appdata: Option<&std::path::Path>,
 ) -> Option<uninstall::ProtectedStop> {
+    if let Some(why) = Reach::now().refuses_app(app) {
+        return Some(uninstall::ProtectedStop(why));
+    }
     let data =
         local_appdata.and_then(|local| crate::packages::data_folder(local, &app.family_name));
     let folders: Vec<PathBuf> = data.into_iter().collect();
@@ -2321,6 +2331,7 @@ fn cmd_orphans(args: &OrphansArgs, g: &Global) -> Result<()> {
     }
 
     if !g.json {
+        say_part(report.machine_only);
         println!("{}", term::bold("Folders no installed program claims"));
         if report.folders.is_empty() {
             println!("  {}", term::dim("none"));
@@ -2727,6 +2738,7 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
         return Ok(());
     }
     if !g.json {
+        say_part(analysis.machine_only);
         print_clean_analysis(&analysis, &choice, &named);
     }
     if !run {
@@ -2747,6 +2759,7 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
                     "cleaned": [],
                     "freed": 0,
                     "summary": clean::Summary::default(),
+                    "machine_only": analysis.machine_only,
                     "orphans_waiting": waiting,
                 }))?
             );
@@ -2770,6 +2783,7 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
                 "cleaned": done,
                 "freed": freed,
                 "summary": clean::cleaned_summary(&done),
+                "machine_only": analysis.machine_only,
                 "orphans_waiting": waiting,
             }))?
         );
@@ -2792,6 +2806,17 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
 /// `--yes`.
 fn cmd_clean_traces(g: &Global) -> Result<()> {
     let protected = clean::protect::load_for_clean()?;
+    let reach = Reach::now();
+    if reach.machine_only() {
+        // These lists are all an account's own.
+        if g.json {
+            let none = json!({ "traces": [], "count": 0, "bytes": 0, "machine_only": true });
+            println!("{}", serde_json::to_string_pretty(&none)?);
+        } else {
+            say_part(true);
+        }
+        return Ok(());
+    }
     let places = traces::TracePlaces::this_pc();
     let shell = traces::shell_for(&places);
     let run = g.yes && !g.dry_run;
@@ -3312,6 +3337,7 @@ fn print_trailer(prefix: &str, size: &str, reason: &str) {
 
 fn render_report(report: &ScanReport) {
     println!();
+    say_part(report.machine_only);
     if report.installed {
         println!(
             "{}  {}",
@@ -3367,6 +3393,13 @@ fn remove_from_report(
         return Ok(None);
     }
     remove_items(&selected, label, g).map(Some)
+}
+
+/// Say that a run under another account covers only a part of the PC.
+fn say_part(machine_only: bool) {
+    if machine_only {
+        term::warn(MACHINE_ONLY);
+    }
 }
 
 /// The leftovers a removal at `levels` acts on.
@@ -4644,6 +4677,7 @@ mod tests {
             },
             uninstaller: None,
             report: ScanReport {
+                machine_only: false,
                 program_name: "Example Player".to_string(),
                 installed: false,
                 items: vec![folder.clone()],

@@ -492,6 +492,8 @@ pub struct ScanReport {
     /// True when the program is still registered, so the items are its
     /// current footprint rather than leftovers.
     pub installed: bool,
+    /// The run is not under the account that is signed in, so what belongs to an account is left out.
+    pub machine_only: bool,
     pub items: Vec<Leftover>,
 }
 
@@ -623,6 +625,7 @@ mod tests {
             )
         };
         let report = ScanReport {
+            machine_only: false,
             program_name: "Lumen".to_string(),
             installed: true,
             items: vec![

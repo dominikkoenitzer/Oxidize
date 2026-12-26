@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::model::{Confidence, Hive, Leftover, LeftoverKind, Package, Program};
+use crate::reach::Reach;
 use crate::scanner;
 use crate::system;
 use crate::util::{self, normalize, significant_tokens};
@@ -32,6 +33,8 @@ pub struct OrphanReport {
     pub folders: Vec<OrphanFolder>,
     /// References to files that no longer exist. Safe to remove.
     pub dangling: Vec<Leftover>,
+    /// The run is not under the account that is signed in, so what belongs to an account is left out.
+    pub machine_only: bool,
 }
 
 /// Everything installed programs are known to own.
@@ -181,10 +184,14 @@ fn modified_date(p: &Path) -> Option<String> {
 
 /// Folders under the usual roots that no installed program claims.
 pub fn unclaimed_folders(programs: &[Program]) -> Vec<OrphanFolder> {
+    unclaimed_below(orphan_roots(), programs)
+}
+
+fn unclaimed_below(roots: Vec<PathBuf>, programs: &[Program]) -> Vec<OrphanFolder> {
     scanner::forget_guards();
     let claims = Claims::build(programs);
     let mut out = Vec::new();
-    for root in orphan_roots() {
+    for root in roots {
         let Ok(entries) = std::fs::read_dir(&root) else {
             continue;
         };
@@ -211,6 +218,8 @@ pub fn unclaimed_folders(programs: &[Program]) -> Vec<OrphanFolder> {
             });
         }
     }
+    let reach = Reach::now();
+    out.retain(|f| !reach.leaves_out_folder(&f.path));
     out.sort_by_key(|f| std::cmp::Reverse(f.size_bytes));
     out
 }
@@ -315,6 +324,8 @@ pub fn dangling_references() -> Vec<Leftover> {
         }
     }
 
+    let reach = Reach::now();
+    out.retain(|l| !reach.leaves_out(l));
     out
 }
 
@@ -348,6 +359,7 @@ pub fn sweep(programs: &[Program]) -> OrphanReport {
     OrphanReport {
         folders: unclaimed_folders(programs),
         dangling: dangling_references(),
+        machine_only: Reach::now().machine_only(),
     }
 }
 
@@ -387,6 +399,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
+    }
+
+    #[test]
+    fn a_run_by_another_account_lists_no_folder_of_an_account() {
+        let base = scratch("reach");
+        let roots = || vec![base.0.join("mara"), base.0.join("shared")];
+        for root in roots() {
+            std::fs::create_dir_all(root.join("Zzquillmark")).unwrap();
+        }
+        assert_eq!(unclaimed_below(roots(), &[]).len(), 2);
+        let _run = crate::reach::test_machine_only(vec![base.0.join("mara")]);
+        let found = unclaimed_below(roots(), &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, base.0.join("shared").join("Zzquillmark"));
     }
 
     #[test]

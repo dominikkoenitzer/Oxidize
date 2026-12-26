@@ -560,6 +560,7 @@ pub(crate) const HOW_IT_RUNS: &str = "Running copies of each program are closed 
     touched, except a vendor folder or key the removal leaves empty.";
 
 fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
+    let reach = crate::reach::Reach::now();
     let steps: Vec<Value> = plan
         .steps
         .iter()
@@ -621,6 +622,8 @@ fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
         "bytes": file_bytes(&all),
         "needs_admin": safety::needs_elevation(&all),
         "elevated": m.is_elevated(),
+        "machine_only": reach.machine_only(),
+        "note": reach.note(),
         "backup": plan.backup,
         "permanent": !plan.backup,
         "backup_folder": if plan.backup { m.backups_folder() } else { None },
@@ -907,6 +910,8 @@ fn apply_step(
     };
     let verdict = complete::verdict(installed, &after, level.confidence());
     out["remaining"] = json!(after.items);
+    out["machine_only"] = json!(after.machine_only);
+    out["note"] = json!(after.machine_only.then_some(crate::reach::MACHINE_ONLY));
     // What changed since the plan was shown stays, and the second scan may not list it any more.
     out["nothing_left"] = json!(verdict.nothing_left && kept == 0);
     out["failed"] = json!(failed);
@@ -1247,6 +1252,7 @@ mod tests {
                 }
             }
             ScanReport {
+                machine_only: false,
                 program_name: target.display_name.clone(),
                 installed,
                 items,
@@ -1260,6 +1266,7 @@ mod tests {
                     modified: Some("2026-01-02".to_string()),
                 }],
                 dangling: Vec::new(),
+                machine_only: false,
             }
         }
         fn trace(&self, query: &str, programs: &[Program]) -> Vec<HunterMatch> {

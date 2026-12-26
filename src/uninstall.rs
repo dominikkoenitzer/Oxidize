@@ -79,6 +79,9 @@ fn looks_like_guid(s: &str) -> bool {
 
 /// Decide how to uninstall `program`.
 pub fn plan(program: &Program, silent: bool) -> Result<UninstallPlan> {
+    if let Some(why) = crate::reach::Reach::now().refuses_program(program) {
+        bail!(why);
+    }
     if program.is_windows_installer && looks_like_guid(&program.registry_key) {
         let mut argv = vec![
             system::system32("msiexec.exe"),
