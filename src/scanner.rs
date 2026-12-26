@@ -3142,6 +3142,10 @@ fn scan_children(
                 };
                 let (conf, reason) = match proof {
                     Some(why) => (Confidence::High, format!("exact name, {why}")),
+                    None if desktop => {
+                        let reason = "exact name".to_string();
+                        by_name_alone(&path, target, Confidence::Medium, reason)
+                    }
                     None => (Confidence::Medium, "exact name".to_string()),
                 };
                 push_dir_leftover(out, path, conf, reason, roots);
@@ -3175,6 +3179,11 @@ fn scan_children(
                     conf.max(Confidence::Medium)
                 };
                 if !family(&path) {
+                    let (conf, reason) = if desktop {
+                        by_name_alone(&path, target, conf.max(Confidence::Medium), reason)
+                    } else {
+                        (conf, reason)
+                    };
                     push_dir_leftover(out, path, conf, reason, roots);
                 }
             }
@@ -3203,6 +3212,25 @@ fn scan_children(
             }
         }
     }
+}
+
+/// The grade of a folder of a person's that only its name gives to the program, such as the one a sync program keeps in step: `Low` when it may hold their files, else `conf` for `reason`.
+fn by_name_alone(
+    dir: &Path,
+    target: &ScanTarget,
+    conf: Confidence,
+    reason: String,
+) -> (Confidence, String) {
+    let look = look_into(dir, target, None, &[], LOOK_ENTRIES);
+    let why = if look.stays_open.is_some() {
+        "only its name is the program's, and not all of it could be looked through".to_string()
+    } else if look.persons.is_empty() {
+        return (conf, reason);
+    } else {
+        let what = content::first_and_more(look.persons.iter());
+        format!("only its name is the program's, and it holds {what}, which may be your own")
+    };
+    (Confidence::Low, why)
 }
 
 /// Is this file a program's settings by name alone: `quillmark.json`,
@@ -3271,13 +3299,13 @@ fn scan_user_folder(
                 if holds_own || houses_other {
                     continue;
                 }
-                if in_config || bare.is_some() {
-                    push_dir_leftover(out, path, sure, place.to_string(), roots);
+                let reason = if in_config || bare.is_some() {
+                    place
                 } else {
-                    let reason =
-                        "exact name, but a plain folder in the user's folder may be the user's own";
-                    push_dir_leftover(out, path, Confidence::Medium, reason.to_string(), roots);
-                }
+                    "exact name, but a plain folder in the user's folder may be the user's own"
+                };
+                let (conf, reason) = by_name_alone(&path, target, sure, reason.to_string());
+                push_dir_leftover(out, path, conf, reason, roots);
             } else if ft.is_file() && is_settings_file_of(&name, target) {
                 let size = entry.metadata().map(|m| m.len()).ok();
                 out.push(Leftover::fs(
@@ -7825,6 +7853,63 @@ mod tests {
         // Only the name says whose they are: nothing here is sure to be ours.
         assert_eq!(out.len(), want.len());
         assert!(out.iter().all(|l| l.confidence == Confidence::Medium));
+    }
+
+    #[test]
+    fn a_folder_of_the_programs_name_with_a_persons_files_is_never_taken_by_medium() {
+        let t = name_target("Cloudnest", Some("Foo Works"));
+        for holder in ["", ".config"] {
+            for (file, conf) in [
+                ("report.docx", Confidence::Low),
+                ("notes.db", Confidence::Low),
+                ("settings.json", Confidence::Medium),
+            ] {
+                let home = crate::backup::TestDir::new("oxidize_synced_folder");
+                let dir = home.join(holder).join("Cloudnest");
+                fs::create_dir_all(dir.join("Work")).unwrap();
+                fs::write(dir.join("Work").join(file), "x").unwrap();
+                let mut out = Vec::new();
+                scan_user_folder(&home, &t, &[], &[], &mut out);
+                assert_eq!(out.len(), 1, "{out:?}");
+                assert_eq!(
+                    out[0].confidence, conf,
+                    "{holder} {file}: {}",
+                    out[0].reason
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_on_the_desktop_with_a_persons_files_is_never_taken_by_medium() {
+        let t = name_target("Cloudnest", Some("Foo Works"));
+        let root = crate::backup::TestDir::new("oxidize_desktop_folder");
+        let dir = root.join("Cloudnest");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("report.docx"), "x").unwrap();
+        let grade = |desktop| {
+            let place = Place {
+                name_shared: false,
+                desktop,
+            };
+            let mut out = Vec::new();
+            scan_children(&root, &t, &[], place, &[], &mut out);
+            out[0].confidence
+        };
+        assert_eq!(grade(true), Confidence::Low);
+        assert_eq!(grade(false), Confidence::Medium);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_looked_through_is_not_taken_by_medium() {
+        let home = crate::backup::TestDir::new("oxidize_synced_much");
+        fs::create_dir_all(home.join("Cloudnest")).unwrap();
+        let t = name_target("Cloudnest", Some("Foo Works"));
+        let grade =
+            |dir: &str| by_name_alone(&home.join(dir), &t, Confidence::Medium, String::new()).0;
+        assert_eq!(grade("Cloudnest"), Confidence::Medium);
+        fs::write(home.join("Cloudnest").join("film.mp4"), "x").unwrap();
+        assert_eq!(grade("Cloudnest"), Confidence::Low);
     }
 
     #[test]
