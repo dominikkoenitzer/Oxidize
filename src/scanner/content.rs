@@ -42,6 +42,11 @@ pub(super) fn ending(name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Is `word` one a program gives its helpers, as "Uninstall Corvane Glide"?
+pub(super) fn helper_word(word: &str) -> bool {
+    word.len() >= 6 && HELPERS.iter().any(|h| h.starts_with(word))
+}
+
 /// Is a folder of this name made anew by whatever program runs?
 pub(crate) fn made_anew(name: &str) -> bool {
     MADE_ANEW.contains(&squash(name).as_str())

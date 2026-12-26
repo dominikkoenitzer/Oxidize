@@ -2031,49 +2031,82 @@ pub fn folder_score(name: &str, target: &ScanTarget) -> Option<(Confidence, Stri
     score_product(name, target).filter(|_| stands_alone(name, target))
 }
 
-/// Does a name that [`name_hit`] accepts say by itself whose it is? It has to carry every word of the program's name, the maker's too. Without the maker's word nothing foreign may stand beside the rest: "Inkwell Studio" is not "Quillmark Studio"'s. And a single word of a longer name, "Studio", may be anybody's, unless the program's own file has it.
+/// Does a name that [`name_hit`] accepts say by itself whose it is? It has to carry every word of the program's name, the maker's, the short and the common ones too: "Bramble Games" is not "Bramble Games Launcher". Without the maker's word nothing foreign may stand beside the rest: "Inkwell Studio" is not "Quillmark Studio"'s. And a single word of a longer name, "Studio", may be anybody's, unless the program's own file has it.
 fn stands_alone(name: &str, target: &ScanTarget) -> bool {
     // Such a name was matched whole already.
-    if !target.lone_words_match || target.exact_names.contains(&normalize(name)) {
+    let whole_only = !target.lone_words_match && target.name_tokens.len() < 2;
+    if whole_only || target.exact_names.contains(&normalize(name)) {
         return true;
     }
-    let whole = product_tokens(&target.display_name, &[]);
-    let have = significant_tokens(name);
-    let maker = &target.publisher_tokens;
-    // A name of one word is another's with a foreign word before it: "Inkwell Notes" is not "Notes".
-    if let [only] = whole.as_slice() {
-        let first = have.iter().find(|w| *w == only || !maker.contains(w));
-        if have.contains(only) && first != Some(only) {
-            return false;
-        }
+    let (whole, maker) = (whole_name(target), maker_words(target));
+    let have = plain_words(name);
+    // A foreign word before the name makes it another's: "Inkwell Notes" is not "Notes".
+    let ours = |w: &String| whole.contains(w) || maker.contains(w);
+    if whole.iter().all(|w| have.contains(w)) {
+        let front = have.iter().find(|w| ours(w) || !content::helper_word(w));
+        return front.is_none_or(ours);
     }
-    if whole.iter().all(|w| have.contains(w)) || normalize(name).contains(&whole.concat()) {
+    if have.concat().starts_with(&whole.concat()) {
         return true;
     }
-    if !have.iter().all(|w| whole.contains(w) || maker.contains(w)) {
+    if !have.iter().all(ours) {
         return false;
     }
-    let rest: Vec<&String> = whole.iter().filter(|w| !maker.contains(w)).collect();
-    let several = rest.len() >= 2
-        || (carries_whole_name(name, target)
-            && plain_words(&target.display_name)
-                .iter()
-                .any(|w| util::is_stopword(w) && !util::is_noise_word(w)));
-    if several && !rest.is_empty() && rest.iter().all(|w| have.contains(w)) {
-        return true;
+    let rest = whole.iter().filter(|w| !maker.contains(w));
+    rest.clone().count() >= 2 && rest.clone().all(|w| have.contains(w))
+        || own_file_has(&have, target)
+}
+
+/// The words of the program's name, the common and the short ones too, without noise, versions and the account's name.
+fn whole_name(target: &ScanTarget) -> Vec<String> {
+    let all = plain_words(&target.display_name);
+    let account = util::account_tokens();
+    let own: Vec<String> = all
+        .iter()
+        .filter(|w| !account.contains(w))
+        .cloned()
+        .collect();
+    if own.is_empty() {
+        all
+    } else {
+        own
     }
-    have.iter().any(|w| {
+}
+
+fn maker_words(target: &ScanTarget) -> Vec<String> {
+    let mut words = target.publisher_tokens.clone();
+    words.extend(
+        target
+            .publisher
+            .as_deref()
+            .map(plain_words)
+            .unwrap_or_default(),
+    );
+    words
+}
+
+/// Is the program's own file called one of these words, and the word not a common one?
+fn own_file_has(words: &[String], target: &ScanTarget) -> bool {
+    words.iter().any(|w| {
         is_own_word(w, target)
             && !BRAND_STOP.contains(&w.as_str())
             && target.exe_names.contains(&format!("{w}.exe"))
     })
 }
 
-/// The same for `name` in a folder or key named `parent`: the maker's word may stand there.
+/// The same for `name` in a folder or key named `parent`: the maker's word may stand there, and then every other word of the name has to be in `name`.
 fn stands_in(parent: &str, name: &str, target: &ScanTarget) -> bool {
-    stands_alone(name, target)
-        || publisher_proves(parent, target)
-        || stands_alone(&format!("{parent} {name}"), target)
+    if stands_alone(name, target) || stands_alone(&format!("{parent} {name}"), target) {
+        return true;
+    }
+    if !publisher_proves(parent, target) {
+        return false;
+    }
+    let (have, maker) = (plain_words(name), maker_words(target));
+    whole_name(target)
+        .iter()
+        .all(|w| maker.contains(w) || have.contains(w))
+        || own_file_has(&have, target)
 }
 
 /// A match by name as it is listed: Low where only a part of the name says so.
@@ -3964,8 +3997,15 @@ fn take_own_subkeys(
             continue;
         }
         let sub = format!("{path}\\{name}");
-        if let Some((conf, why)) = key_names_product(&name, target) {
-            let conf = if hive == Hive::LocalMachine && another_copy_unread(target) {
+        // Right below the vendor's key the exact name is sure. Further down the key above may be another product's, and "Studio" in it a part of that one.
+        let first = depth <= 1;
+        let above = path.rsplit('\\').next().unwrap_or_default();
+        let named = key_names_product(&name, target);
+        if let Some((conf, why)) = named
+            .clone()
+            .filter(|_| first || stands_in(above, &name, target))
+        {
+            let conf = if !first || hive == Hive::LocalMachine && another_copy_unread(target) {
                 conf
             } else {
                 under_publisher(&name, target, conf)
@@ -3974,7 +4014,9 @@ fn take_own_subkeys(
             take_product_key(hive, &sub, target, conf, &why, depth, out);
         } else if holds_others(hive, &sub, target) {
             take_own_subkeys(hive, &sub, vendor, target, depth + 1, out);
-        } else if let Some((conf, why)) = subkey_goes_with_program(hive, &sub, &name, target) {
+        } else if let Some((conf, why)) = key_names_program_file(hive, &sub, target)
+            .or_else(|| named.map(|hit| graded(hit, false, target)))
+        {
             out.push(Leftover::reg_key(
                 hive,
                 sub,
@@ -9579,6 +9621,151 @@ mod tests {
                 assert_eq!(conf, Some(Confidence::Medium), "{name}: {publisher:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_dropped_common_or_short_word_is_still_a_part_of_the_name() {
+        let low = |gone: &str, publisher: Option<&str>, foreign: &[&str]| {
+            let t = named(gone, publisher);
+            for name in foreign {
+                assert_eq!(
+                    folder_score(name, &t),
+                    None,
+                    "{name}: {gone}, {publisher:?}"
+                );
+            }
+            for own in [gone.to_string(), gone.replace(' ', "")] {
+                let conf = folder_score(&own, &t).map(|(c, _)| c);
+                assert_eq!(conf, Some(Confidence::Medium), "{own}: {publisher:?}");
+            }
+        };
+        for publisher in [None, Some("Bramble Games"), Some("Bramble Games, Inc.")] {
+            low(
+                "Bramble Games Launcher",
+                publisher,
+                &[
+                    "Bramble Games",
+                    "Bramble",
+                    "BrambleGames",
+                    "Bramble Games Store",
+                ],
+            );
+        }
+        for publisher in [None, Some("Quillmark")] {
+            low(
+                "Quillmark Player",
+                publisher,
+                &["Quillmark", "Quillmark Editor", "Player"],
+            );
+        }
+        for publisher in [None, Some("Bramble Games")] {
+            low("Bramble Client", publisher, &["Bramble Games", "Bramble"]);
+        }
+        // A maker of two letters.
+        for publisher in [None, Some("QM"), Some("QM Inc.")] {
+            low("QM Smart", publisher, &["Smart", "Smart Switch"]);
+            low(
+                "QM Support Assistant",
+                publisher,
+                &["Support", "Support Tools"],
+            );
+        }
+        // A foreign word before a longer name; a helper of the program's is not foreign.
+        low(
+            "Photo Studio",
+            None,
+            &["Inkwell Photo Studio", "InkwellPhotoStudio"],
+        );
+        let t = named("Quillmark Studio", None);
+        assert!(folder_score("Uninstall Quillmark Studio", &t).is_some());
+
+        // The program's own file has the word.
+        let mut t = named("Quillo media player", Some("Example Org"));
+        assert_eq!(folder_score("quillo", &t), None);
+        t.exe_names = vec!["quillo.exe".to_string()];
+        assert!(folder_score("quillo", &t).is_some());
+    }
+
+    #[test]
+    fn a_part_of_a_name_in_another_products_key_is_that_products() {
+        let keys = TestKey(format!(r"Software\OxidizeDeepPart{}", std::process::id()));
+        let maker = format!(r"{}\Quillmark", keys.0);
+        for key in [
+            r"Studio",
+            r"Painter\Studio",
+            r"Painter\Panels\Studio",
+            r"Extensions\Studio",
+            r"Painter\Quillmark Studio",
+        ] {
+            set_test_value(&format!(r"{maker}\{key}"), "x", "1");
+        }
+        // Painter is another program, still installed.
+        let painter = crate::backup::TestDir::new("oxidize_deep_part_test");
+        fs::create_dir_all(&painter).unwrap();
+        let exe = painter.join("painter.exe");
+        fs::write(&exe, b"x").unwrap();
+        for key in ["Painter", r"Painter\Panels"] {
+            set_test_value(
+                &format!(r"{maker}\{key}"),
+                "Path",
+                &exe.display().to_string(),
+            );
+        }
+        let mut t = named("Quillmark Studio", Some("Quillmark"));
+        t.other_installs = vec![painter.to_path_buf()];
+        let mut out = Vec::new();
+        scan_software_root(Hive::CurrentUser, &keys.0, &t, true, &mut out);
+        let conf = |key: &str| {
+            let end = format!(r"\{maker}\{key}").to_lowercase();
+            out.iter()
+                .find(|l| l.path.to_lowercase().ends_with(&end))
+                .map(|l| l.confidence)
+        };
+        assert_eq!(conf("Studio"), Some(Confidence::High), "{out:?}");
+        for part in [
+            r"Painter\Studio",
+            r"Painter\Panels\Studio",
+            r"Extensions\Studio",
+        ] {
+            assert!(
+                conf(part).is_none_or(|c| c == Confidence::Low),
+                "{part}: {out:?}"
+            );
+        }
+        // Its whole name there is a name alone.
+        assert_eq!(
+            conf(r"Painter\Quillmark Studio"),
+            Some(Confidence::Medium),
+            "{out:?}"
+        );
+        for whole in ["", "Painter", "Extensions"] {
+            assert_eq!(conf(whole), None, "{whole}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn another_product_in_the_makers_folder_is_not_the_programs() {
+        let root = crate::backup::TestDir::new("oxidize_makers_other_product_test");
+        for dir in ["Paint Player", "Paint Editor", "Paint"] {
+            fs::create_dir_all(root.join("Quillmark").join(dir)).unwrap();
+        }
+        let t = named("Quillmark Paint Player", Some("Quillmark"));
+        let mut out = Vec::new();
+        scan_dir_children(&root, &t, &[], false, &fs_roots(), &mut out);
+        for l in &out {
+            let own = Path::new(&l.path) == root.join("Quillmark").join("Paint Player");
+            assert_eq!(
+                l.confidence == Confidence::Low,
+                !own,
+                "{}: {:?}",
+                l.path,
+                l.confidence
+            );
+        }
+        assert!(
+            out.iter().any(|l| l.confidence != Confidence::Low),
+            "{out:?}"
+        );
     }
 
     #[test]

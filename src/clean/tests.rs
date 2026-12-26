@@ -817,8 +817,12 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     let loose = pc.orphan("Quillmark", 30);
     let other = pc.orphan("PortableThing", 50);
     let stranger = pc.orphan("Inkwell Studio", 70);
+    let games = pc.orphan("Bramble Games", 90);
     let kept_folder = pc.orphan("Kept Folder", 10);
-    let removed = vec![("Quillmark Studio".to_string(), None)];
+    let removed = vec![
+        ("Quillmark Studio".to_string(), None),
+        ("Bramble Games Launcher".to_string(), None),
+    ];
     let snap = scanner::Snapshot::with_programs(Vec::new()).with_store_apps(Vec::new());
     let scored = score_orphans(
         &[
@@ -826,6 +830,7 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
             loose.clone(),
             other.clone(),
             stranger.clone(),
+            games.clone(),
             kept_folder.clone(),
         ],
         &removed,
@@ -839,6 +844,8 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     assert_eq!(conf(&loose.path), Confidence::Low);
     // Only the common word of it: another program's.
     assert_eq!(conf(&stranger.path), Confidence::Low);
+    // The maker's folder, where the games lie, is not its launcher's.
+    assert_eq!(conf(&games.path), Confidence::Low);
 
     let protected = Protected::new([kept_folder.path.display().to_string()]);
     let source = move || scored.clone();
@@ -847,7 +854,7 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     let f = a.finding(Category::Orphans).unwrap();
     // Nothing in it is High, so the category does not start ticked.
     assert!(!f.preselected);
-    assert_eq!(f.folders.len(), 4);
+    assert_eq!(f.folders.len(), 5);
     assert_eq!(kept(&f.kept, &KeptReason::Protected).0, 1);
     let choice = a.default_choice();
     assert!(choice.folders.is_empty(), "{:?}", choice.folders);
@@ -882,7 +889,7 @@ fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     assert_eq!((o.removed, o.freed), (1, 120));
     assert!(!exact.path.exists() && loose.path.exists());
     assert!(other.path.exists() && stranger.path.exists());
-    assert!(kept_folder.path.exists());
+    assert!(games.path.exists() && kept_folder.path.exists());
 
     // The folder went into a backup and comes back from it.
     let name = o.backup.clone().expect("a backup");

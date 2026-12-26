@@ -6,6 +6,10 @@
   program's name, as "Inkwell Studio" or "Studio" with "Quillmark Studio", is
   now listed as Low and no longer taken by `--medium`. The whole name counts,
   also when the maker's word stands on the folder above.
+  Common and short words belong to it: a removed launcher no longer takes the
+  folder of its maker, where the games lie.
+- In a vendor's registry key, a key inside another product's key is no longer
+  High for having a word of the program's name.
 - A folder `%APPDATA%\<name>` whose publisher differs now waits for the user.
 - A vendor's registry key is no longer offered whole while another installed
   program has the name of the one that goes. Only the subkeys that go with
