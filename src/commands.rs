@@ -2764,29 +2764,32 @@ fn replace_what_differs(
 // clean
 // -----
 
+/// Said when a script still gives `--delete-dead`.
+const DELETE_DEAD: &str = "--delete-dead deletes nothing by itself any more; --orphans with --medium takes the folders of removed programs.";
+
 fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
     if args.traces {
         return cmd_clean_traces(g);
     }
     let protected = clean::protect::load_for_clean()?;
+    if args.delete_dead {
+        term::warn(DELETE_DEAD);
+    }
     if !g.json {
         term::info("Analysing...");
     }
     let asked = clean::Asked {
         build_output: args.build_output,
-        dead: args.delete_dead,
+        dead: false,
     };
     let (places, mut analysis) = clean::analyse_this_pc(&protected, args.recycle_bin_days, asked);
     analysis.narrow_dumps(&args.dumps(), &args.skip_dumps_of);
     let named = args.named();
-    let mut choice = if named.is_empty() {
+    let choice = if named.is_empty() {
         analysis.default_choice()
     } else {
         analysis.choice(&named, args.levels.threshold())
     };
-    if args.delete_dead {
-        analysis.delete_dead(&mut choice);
-    }
     let run = g.yes && !g.dry_run;
     let waiting = analysis.orphans_waiting(&named, &choice);
 

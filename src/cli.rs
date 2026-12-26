@@ -274,7 +274,9 @@ pub struct CleanArgs {
     pub delivery_optimization: bool,
 
     /// The previous Windows installation (Windows.old), through Disk
-    /// Cleanup. Afterwards there is no going back to that Windows.
+    /// Cleanup. Afterwards there is no going back to that Windows. It can
+    /// hold the only copy of a person's documents, and they cannot be
+    /// brought back.
     #[arg(long)]
     pub windows_old: bool,
 
@@ -284,13 +286,8 @@ pub struct CleanArgs {
     #[arg(long)]
     pub orphans: bool,
 
-    /// With --orphans: delete the chosen folders that are proven dead
-    /// outright, so their space comes back at once. Proven dead: matched to
-    /// a removed program at high confidence, no file in it changed for 30
-    /// days or held open, nothing running from it and no git repository in
-    /// it or above it. With --backup, the other folders still go into a
-    /// backup. Folders are proven dead only when this is given.
-    #[arg(long, requires = "orphans")]
+    /// Taken so that scripts keep running; it deletes nothing by itself.
+    #[arg(long, requires = "orphans", hide = true)]
     pub delete_dead: bool,
 
     /// Stale build output in your profile: folders build and package tools
@@ -710,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_dead_folders_outright_needs_the_orphans_flag() {
+    fn the_old_delete_dead_flag_is_still_taken_with_orphans() {
         let Commands::Clean(a) = parse("clean --orphans --delete-dead").command else {
             panic!("not clean");
         };

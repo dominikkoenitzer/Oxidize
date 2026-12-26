@@ -6856,6 +6856,55 @@ mod tests {
     }
 
     #[test]
+    fn a_program_in_a_folder_that_holds_documents_still_owns_what_leads_there() {
+        let base = crate::backup::TestDir::new("oxidize_owner_with_documents");
+        let (ours, theirs) = (base.join("Quillmark"), base.join("Sketchbox"));
+        let documents = theirs.join("Documents");
+        for dir in [&ours, &documents] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for exe in [ours.join("quillmark.exe"), theirs.join("sketchbox.exe")] {
+            fs::write(exe, "x").unwrap();
+        }
+        let _kept = KeptInTest::add(&documents);
+        forget_guards();
+        // The folder itself is protected now, and its program is its owner all the same.
+        assert!(is_protected_path(&theirs));
+        let quillmark = located_as("Quillmark", "Example Studio", &ours.to_string_lossy());
+        let sketchbox = located_as("Sketchbox", "Somebody", &theirs.to_string_lossy());
+
+        let root = r"Software\OxidizeOwnerWithDocumentsTest";
+        struct Gone(&'static str);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = registry::delete_key_tree(Hive::CurrentUser, self.0);
+            }
+        }
+        let _gone = Gone(root);
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let (key, _) = hkcu.create_subkey(root).unwrap();
+        let text = |p: PathBuf| p.to_string_lossy().into_owned();
+        key.set_value("Path", &text(ours.join("quillmark.exe")))
+            .unwrap();
+        let (sub, _) = hkcu.create_subkey(format!(r"{root}\Shared")).unwrap();
+        sub.set_value("Library", &text(theirs.join("Library")))
+            .unwrap();
+
+        let sure = |programs: Vec<Program>| {
+            let snap = Snapshot::with_somebody_else(OtherAccounts::default(), Vec::new(), programs)
+                .with_store_apps(Vec::new())
+                .with_services(Vec::new())
+                .with_tasks(Vec::new())
+                .with_roots(vec![base.to_path_buf()]);
+            let mut target = build_target_with(&quillmark, &snap);
+            target.install_vouched = true;
+            key_proof(Hive::CurrentUser, root, &target).is_some()
+        };
+        assert!(sure(vec![quillmark.clone()]));
+        assert!(!sure(vec![quillmark.clone(), sketchbox]));
+    }
+
+    #[test]
     fn the_folder_of_an_entry_without_a_name_is_somebodys() {
         let glide = located_as("Corvane Glide", "Corvane", r"D:\Corvane\Glide");
         let folders = |folder: &str| {
