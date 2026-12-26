@@ -86,6 +86,7 @@ Enum values, exactly as printed:
 | `subpath` | string or null |
 | `value_name` | string or null, set when the item is one registry value |
 | `name` | string or null: service name, task path or PATH entry text |
+| `protected` | string, left out unless the user's protected list keeps this file or folder: why, in one sentence. Such an item is never removed |
 
 ### ScanReport
 
@@ -125,7 +126,7 @@ Enum values, exactly as printed:
 
 ## list
 
-An array. Each entry is a Program with `"kind": "program"` in front, or a Package with `"kind": "store"` and `"protected"`: the reason the app is never removed, or null when it may go. Reasons: `"part of Windows"`, `"a framework other apps run on"`, `"a resource package of another app"`, `"a bundle, not an app"`, `"belongs to a program; uninstall the program instead"`, `"a Windows component Oxidize keeps"`, `"<name> depends on it"`.
+An array. Each entry is a Program with `"kind": "program"` in front and `"qualified_id"` added, the id that picks this one entry where another has the same `registry_key`: `HKCU\ID`, `HKLM\ID` or `HKLM\WOW6432Node\ID`, which `uninstall` and `scan` take; or a Package with `"kind": "store"` and `"protected"`: the reason the app is never removed, or null when it may go. Reasons: `"part of Windows"`, `"a framework other apps run on"`, `"a resource package of another app"`, `"a bundle, not an app"`, `"belongs to a program; uninstall the program instead"`, `"a Windows component Oxidize keeps"`, `"<name> depends on it"`.
 
 ## uninstall, one program
 
@@ -143,6 +144,8 @@ An object:
 | `would_close` | dry run only: `[{ "pid", "exe" }]`, the processes that would be closed |
 | `would_end` | dry run only: `[{ "pid", "exe" }]`, those of `would_close` with no window that run from the program's own install folder, which the confirmed run ends by id |
 | `would_remove` | dry run only: `[Leftover]`, every item that would go |
+| `would_empty_folders` | dry run only: `[string]`, the folders that would go too because the removal leaves them empty |
+| `would_empty_keys` | dry run only: `[string]`, the vendor keys that would go too because the removal leaves them empty |
 | `closed` | missing in a dry run: `[{ "pid", "exe", "how" }]`. `how` is `"closed"` (it closed by itself), `"ended"` (no window, from the program's own install folder, ended by id once confirmed), `"running"` (still running after three seconds, or never asked for want of a window) or `"failed"` (it could not be asked or ended), the last with an `error`. One with no window to be asked through has `"windowless": true`. Any process not `"closed"` or `"ended"` stops the run before the uninstaller, and `error` names it. |
 | `uninstaller` | missing in a dry run. `"skipped, <reason>"`, or how it ended: `"finished"`, `"finished, a reboot is required"`, `"finished, a reboot has been started"`, `"reported the product as not installed (1605)"`, `"was cancelled (1602)"`, `"found another installation in progress (1618)"`, `"exited with code N"`, `"ended without an exit code"` or `"was still running after N s"`. `null` when it could not start; `error` says why. |
 | `still_installed` | bool, missing in a dry run |

@@ -147,8 +147,16 @@ pub fn select(
 pub fn delete(items: &[BinItem], protected: &Protected, kept: &mut Vec<Kept>) -> (u64, usize) {
     let mut freed = 0;
     let mut gone = 0;
+    // The list read again now; one that cannot be used keeps every item.
+    let now_listed = super::protect::load_for_clean().ok();
     for item in items {
-        if protected.covers(&item.info) || protected.touches(Path::new(&item.original)) {
+        let listed_now = now_listed
+            .as_ref()
+            .is_none_or(|l| l.covers(&item.info) || l.touches(Path::new(&item.original)));
+        if listed_now
+            || protected.covers(&item.info)
+            || protected.touches(Path::new(&item.original))
+        {
             super::files::add(kept, KeptReason::Protected, 1, item.bytes);
             continue;
         }

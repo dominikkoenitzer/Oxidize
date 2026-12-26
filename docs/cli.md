@@ -117,11 +117,16 @@ reasons), `closed` (the processes it closed), `uninstaller`,
 when no backup was kept) and `seconds`; a run that stopped early has
 `error`, the plain sentence, and `error_chain` with every cause when that
 says more. A dry
-run has `would_close`, `would_end` and `would_remove` instead. With several names a batch
+run has `would_close`, `would_end` and `would_remove` instead, and
+`would_empty_folders` and `would_empty_keys`, what goes too because the
+removal leaves it empty; the dry run and the question in the terminal list
+those as well. With several names a batch
 prints `{"programs": [...], "uninstalled", "failed", "cancelled"}`; a single
 name keeps the single-program shape. `oxidize scan <program> --json` prints
 `program_name`, `installed` and `items`. In `oxidize list --json` every entry
-has a `kind`, `program` or `store`.
+has a `kind`, `program` or `store`; a program also has `qualified_id`, its
+hive, view and id (`HKCU\ID`, `HKLM\ID`, `HKLM\WOW6432Node\ID`), which names
+one of several copies that share a registry id.
 
 `oxidize clean --json` prints `backup` (whether the folders of removed
 programs would go into one), `analysis` (each category in `findings` with
@@ -149,6 +154,16 @@ has the code `pinned`.
 `protected`, `by` (the entry as written that covers it, or `null`) and
 `holds`, the entries inside it, which keep it from being removed as a whole.
 Without `--check` it prints the list's `file` and its `entries`.
+
+The protected list holds for `uninstall`, `scan --remove`, `orphans --remove`
+and the MCP server as well as for `clean`: a listed file or folder, one inside
+it or a folder holding one is never removed, with or without `--yes`,
+`--medium` or `--all`. In the JSON of a scan such an item carries
+`"protected"`, the sentence why, and in a removal its `status` is a failure
+with that sentence; a dry run shows it the same way, never as one that goes.
+An uninstaller whose install or data folder holds a listed entry is not
+started, and one that deleted a listed entry anyway ends the run with an
+error naming it.
 
 ## What gets checked
 

@@ -138,6 +138,8 @@ mod tests {
             is_msi: false,
             source: "test".into(),
             unattended: true,
+            folders: Vec::new(),
+            program: None,
         };
         let ran = Remover.uninstall(&plan).unwrap();
         assert!(ran.ended, "{ran:?}");

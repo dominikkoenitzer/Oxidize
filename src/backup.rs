@@ -355,7 +355,11 @@ impl BackupSession {
     }
 
     /// Move a file or folder into quarantine, keeping its path layout.
+    /// Nothing the protected list keeps is moved.
     pub fn quarantine(&mut self, kind: LeftoverKind, original: &Path) -> Result<PathBuf> {
+        if let Some(why) = crate::clean::protect::refusal(original, false) {
+            bail!(why);
+        }
         let dest = self.quarantine_dest(original);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -711,6 +715,10 @@ pub fn delete_backup(info: &BackupInfo) -> Result<()> {
     if !info.path.starts_with(&base) {
         bail!("refusing to delete outside the backups folder");
     }
+    // The backups folder is Oxidize's own; only what the user listed counts.
+    if let Some(why) = crate::clean::protect::refusal(&info.path, true) {
+        bail!(why);
+    }
     fs::remove_dir_all(&info.path).with_context(|| format!("deleting {}", info.path.display()))
 }
 
@@ -939,6 +947,12 @@ pub fn remove_path(p: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 pub fn remove_whole(p: &Path) -> std::io::Result<()> {
     let meta = fs::symlink_metadata(p)?;
+    if let Some(why) = crate::clean::protect::refusal(p, false) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            why,
+        ));
+    }
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return remove_path(p);
     }

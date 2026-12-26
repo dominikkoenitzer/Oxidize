@@ -332,6 +332,9 @@ fn move_back(from: &Path, to: &Path, partial: bool, came_home: bool) -> Result<(
     if partial && to.exists() && missing_part(from, to) {
         put_back_missing(from, to)?;
         // What is left in the copy is what the delete never took.
+        if let Some(why) = crate::clean::protect::refusal(from, true) {
+            anyhow::bail!(why);
+        }
         return backup::remove_path(from)
             .with_context(|| format!("removing the rest of {}", from.display()));
     }
@@ -1082,5 +1085,27 @@ mod tests {
         assert!(listed(&session).restored.is_none());
         // The copy that could not go back is still there to try again.
         assert!(session.root().join("files").exists());
+    }
+
+    #[test]
+    fn a_backup_restores_and_is_deleted_while_a_protected_list_is_there() {
+        let root = fixture("protect_list");
+        let list = root.join(r"list\Oxidize\protected.txt");
+        fs::create_dir_all(list.parent().unwrap()).unwrap();
+        let elsewhere = root.join("Elsewhere");
+        fs::write(&list, format!("# mine\r\n{}\r\n", elsewhere.display())).unwrap();
+        crate::clean::protect::use_test_list(&list);
+        let src = root.join("Lumen");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("settings.ini"), "theme=dark").unwrap();
+        let mut session = BackupSession::new("Oxidize Protect Restore Test").unwrap();
+        let _clean = cleanup(&session, &[&root]);
+        session.quarantine(LeftoverKind::Directory, &src).unwrap();
+        assert!(!src.exists());
+        let info = listed(&session);
+        restore(&info, false).unwrap();
+        assert!(src.join("settings.ini").exists());
+        backup::delete_backup(&info).unwrap();
+        assert!(!info.path.exists());
     }
 }

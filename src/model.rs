@@ -283,6 +283,10 @@ pub struct Leftover {
     pub value_name: Option<String>,
     /// Service name, task path, or the PATH entry text.
     pub name: Option<String>,
+    /// Set when the user's protected list keeps this file or folder: why, in
+    /// one sentence. Such an item is shown, never removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected: Option<String>,
 }
 
 impl Leftover {
@@ -303,6 +307,7 @@ impl Leftover {
             subpath: None,
             value_name: None,
             name: None,
+            protected: None,
         }
     }
 
@@ -545,9 +550,16 @@ pub struct ScanTarget {
     /// The names of the other installed programs that carry the product's
     /// name. A name made of their words alone is theirs as much as this one's.
     pub namesakes: Vec<String>,
+    /// Those of `namesakes` by the program's publisher or by none: a name all
+    /// of whose words stand in theirs is theirs as much.
+    pub kin_namesakes: Vec<String>,
     /// One of them has the program's name, versions and architectures aside:
     /// a second copy, per user beside per machine. It caps the name at Medium.
     pub twin_installed: bool,
+    /// An installed Windows Installer entry that records no folder at all
+    /// shares the program's name or publisher: nothing tells what of the
+    /// vendor's key is its, so that key is Medium at most.
+    pub foldless_kin: bool,
     /// The folders other installed programs record: install folders and the
     /// folders of their uninstallers and icons. A file in one is theirs.
     pub other_installs: Vec<PathBuf>,

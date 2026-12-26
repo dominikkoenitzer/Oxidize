@@ -133,15 +133,17 @@ fn long_path_name(p: &Path) -> Option<PathBuf> {
 }
 
 /// Case-insensitive "is `p` inside `dir`" on string paths, each read by its
-/// long names.
+/// long names and with doubled separators read once, as Windows reads them.
 pub fn path_under(p: &Path, dir: &Path) -> bool {
     let norm = |x: &Path| {
-        long_path(x)
-            .to_string_lossy()
-            .to_lowercase()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_string()
+        crate::scanner::single_separators(
+            &long_path(x)
+                .to_string_lossy()
+                .to_lowercase()
+                .replace('/', "\\"),
+        )
+        .trim_end_matches('\\')
+        .to_string()
     };
     let (p, d) = (norm(p), norm(dir));
     !d.is_empty() && (p == d || p.starts_with(&format!("{d}\\")))
@@ -249,6 +251,12 @@ fn read_known_folders(_set: KnownSet) -> Vec<PathBuf> {
 
 pub fn in_windows_dir(p: &Path) -> bool {
     path_under(p, &windir())
+}
+
+/// Is nothing at `p`, as Windows says? A path it cannot look at, for want of
+/// rights or for any other reason, is not missing.
+pub fn is_missing(p: &Path) -> bool {
+    matches!(p.try_exists(), Ok(false))
 }
 
 /// Is the drive or share this path sits on mounted? A path on an unplugged

@@ -54,7 +54,7 @@ oxidize backups                  what earlier removals backed up
 oxidize restore <backup>         put a backup back
 oxidize clean                    temp files, crash dumps, caches, folders of removed programs
 oxidize clean --traces           recent items, jump lists, histories: a clean slate
-oxidize protect --check <path>   is this path kept out of every clean
+oxidize protect --check <path>   is this path kept out of every clean and every removal
 oxidize mcp                      let an AI assistant use Oxidize
 ```
 

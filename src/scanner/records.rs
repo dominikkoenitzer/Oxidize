@@ -413,6 +413,8 @@ fn app_id_names_another(id: &str, target: &ScanTarget) -> bool {
         &target.display_name,
         target.twin_installed,
         &target.namesakes,
+        &target.kin_namesakes,
+        &target.publisher_tokens,
     )
 }
 

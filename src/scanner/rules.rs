@@ -67,14 +67,18 @@ fn leads(short: &str, long: &str) -> bool {
 /// that share it; a name made of their words alone is theirs (see `names_another`).
 /// `twin`: one of them has the program's name, versions and architectures
 /// aside, so even the program's own name is no proof while that one carries it.
+/// `kin` are those of them by the program's publisher or by none;
+/// `publisher` are the publisher's words.
 pub(super) fn version_is_own(
     name: &str,
     own: &str,
     name_in_use: bool,
     twin: bool,
     others: &[String],
+    kin: &[String],
+    publisher: &[String],
 ) -> bool {
-    if shared_name(name, own, twin, others) || other_arch(name, own) {
+    if shared_name(name, own, twin, others, kin, publisher) || other_arch(name, own) {
         return false;
     }
     if squash(name) == squash(own) {
@@ -116,19 +120,55 @@ fn name_words(name: &str) -> Vec<String> {
         .collect()
 }
 
+/// The words without the publisher's, unless nothing else is left.
+fn without_publisher(words: Vec<String>, publisher: &[String]) -> Vec<String> {
+    if words.iter().any(|w| !publisher.contains(w)) {
+        words
+            .into_iter()
+            .filter(|w| !publisher.contains(w))
+            .collect()
+    } else {
+        words
+    }
+}
+
+/// Is `name` the program's own full name, the publisher's words aside on both sides?
+fn is_own_name(name: &str, own: &str, publisher: &[String]) -> bool {
+    let words = |n: &str| {
+        let mut w = without_publisher(name_words(n), publisher);
+        w.sort();
+        w.dedup();
+        w
+    };
+    squash(name) == squash(own) || (!words(name).is_empty() && words(name) == words(own))
+}
+
 /// Is `name`, while it is not the program's own name, made of the words of
 /// another installed program's name alone? Then it names that program as much
-/// as this one: the bare "Lumen" beside an installed "Lumen" or "Lumen (x86)",
-/// "Lumen 3.5" beside "Lumen 3.5". `others` are the installed programs' names.
-pub(super) fn names_another(name: &str, own: &str, others: &[String]) -> bool {
+/// as this one: the bare "Lumen" beside an installed "Lumen", "Lumen (x86)" or
+/// "Lumen (de)", "Lumen 3.5" beside "Lumen 3.5". Of a program by the same
+/// publisher or by none (`kin`), every word of the name, the publisher's
+/// left out, has to stand in its name, which may have more; of one by another
+/// publisher (`others`), the words have to be the same. `others` are the
+/// installed programs' names that carry the program's.
+pub(super) fn names_another(
+    name: &str,
+    own: &str,
+    others: &[String],
+    kin: &[String],
+    publisher: &[String],
+) -> bool {
     let bare =
         |n: &str| -> Vec<String> { name_words(n).into_iter().filter(|w| !is_arch(w)).collect() };
-    let words = bare(name);
-    // A name that holds every word of the program's own, an architecture beside it or not, is its own here.
+    let words = without_publisher(bare(name), publisher);
+    // A name that holds every word of the program's own, the publisher's aside
+    // and an architecture beside it or not, is its own here.
     let all = name_words(name);
     if words.is_empty()
         || squash(name) == squash(own)
-        || name_words(own).iter().all(|w| all.contains(w))
+        || without_publisher(name_words(own), publisher)
+            .iter()
+            .all(|w| all.contains(w))
     {
         return false;
     }
@@ -138,13 +178,20 @@ pub(super) fn names_another(name: &str, own: &str, others: &[String]) -> bool {
         w.dedup();
         w
     };
-    // The same words as another program's name, versions to any precision.
-    others.iter().any(|other| {
+    let written = bare(name);
+    // The same words as another publisher's program's name, versions to any precision.
+    let same = |other: &String| {
         let theirs = bare(other);
         squash(name) == squash(other)
-            || (plain(&words) == plain(&theirs)
-                && words.iter().all(|w| holds_word(&theirs, w, true)))
-    })
+            || (plain(&written) == plain(&theirs)
+                && written.iter().all(|w| holds_word(&theirs, w, true)))
+    };
+    // Every word in the name of a program of the publisher's, versions to any precision.
+    let within = |other: &String| {
+        let theirs = bare(other);
+        squash(name) == squash(other) || words.iter().all(|w| holds_word(&theirs, w, true))
+    };
+    others.iter().any(same) || kin.iter().any(within)
 }
 
 /// Is `name` made of the words of `other` alone?
@@ -180,25 +227,120 @@ fn other_arch(name: &str, own: &str) -> bool {
 
 /// Does another installed program have the program's name, versions and
 /// architectures aside: a second copy, one per user beside one per machine?
-pub(super) fn twin_installed(own: &str, others: &[String]) -> bool {
-    others.iter().any(|other| is_twin(own, other))
+/// `publisher` are the publisher's words.
+pub(super) fn twin_installed(own: &str, others: &[String], publisher: &[String]) -> bool {
+    others.iter().any(|other| is_twin(own, other, publisher))
 }
 
 /// Words a per-user or per-machine copy adds to its name: "(User)", "for jdoe".
-const COPY_WORDS: &[&str] = &["user", "users", "machine", "msi", "per", "all"];
+const COPY_WORDS: &[&str] = &[
+    "user",
+    "users",
+    "machine",
+    "msi",
+    "per",
+    "all",
+    "wide",
+    "current",
+    "everyone",
+    "peruser",
+    "permachine",
+    "allusers",
+    "machinewide",
+];
 
-/// Is `other` the program's name, versions, architectures and the words of a
-/// copy aside?
-fn is_twin(own: &str, other: &str) -> bool {
+/// Words that say how a copy is built, packaged or released, not which program
+/// it is: the packaging noise of `util::NOISE_WORDS`, and a preview's words.
+const PACKAGE_WORDS: &[&str] = &[
+    "version",
+    "edition",
+    "bit",
+    "win",
+    "windows",
+    "setup",
+    "installer",
+    "install",
+    "app",
+    "application",
+    "free",
+    "pro",
+    "professional",
+    "plus",
+    "premium",
+    "update",
+    "build",
+    "release",
+    "preview",
+    "beta",
+    "alpha",
+    "insider",
+    "insiders",
+    "nightly",
+    "canary",
+];
+
+/// Words of a language pack and languages written out: "Lumen - German Language Pack".
+const LANGUAGE_WORDS: &[&str] = &[
+    "language",
+    "languages",
+    "pack",
+    "languagepack",
+    "langpack",
+    "mui",
+    "english",
+    "german",
+    "deutsch",
+    "french",
+    "francais",
+    "spanish",
+    "espanol",
+    "italian",
+    "italiano",
+    "portuguese",
+    "dutch",
+    "polish",
+    "russian",
+    "japanese",
+    "chinese",
+    "korean",
+    "enu",
+    "deu",
+    "fra",
+    "esn",
+    "ita",
+    "jpn",
+    "kor",
+    "chs",
+    "cht",
+    "ptb",
+    "rus",
+];
+
+/// A language tag such as `en`, `de` or `us` in "en-US", or a language written out.
+fn is_language(word: &str) -> bool {
+    LANGUAGE_TAGS.contains(&word) || LANGUAGE_WORDS.contains(&word)
+}
+
+/// Is `other` the program's name, versions, architectures, languages, the
+/// words of a copy, the packaging noise and the publisher's words aside? A
+/// name made of the publisher's words alone keeps them: "Lumen" by Lumen Labs.
+fn is_twin(own: &str, other: &str, publisher: &[String]) -> bool {
     let core = |name: &str| {
         let all = name_words(name);
         // "for jdoe": the account a per-user copy is for.
         let cut = all.iter().position(|w| w == "for").unwrap_or(all.len());
-        let mut words: Vec<String> = all[..cut]
+        let words: Vec<String> = all[..cut]
             .iter()
-            .filter(|w| !is_version(w) && !is_arch(w) && !COPY_WORDS.contains(&w.as_str()))
+            .filter(|w| {
+                !is_version(w)
+                    && !is_arch(w)
+                    && !is_language(w)
+                    && !COPY_WORDS.contains(&w.as_str())
+                    && !PACKAGE_WORDS.contains(&w.as_str())
+            })
             .cloned()
             .collect();
+        let mut words = without_publisher(words, publisher);
         words.sort();
         words.dedup();
         words
@@ -207,16 +349,32 @@ fn is_twin(own: &str, other: &str) -> bool {
     !mine.is_empty() && core(other) == mine
 }
 
+/// Language tags as a program's name carries them, `en`, `de` or the `us` of
+/// "en-US"; two letters that are a word in names, such as `ai`, `go` or `lt`, are not among them.
+const LANGUAGE_TAGS: &[&str] = &[
+    "ar", "bg", "br", "ca", "ch", "cn", "cs", "da", "de", "el", "en", "es", "et", "eu", "fa", "fi",
+    "fr", "gb", "gl", "he", "hk", "hr", "hu", "it", "ja", "jp", "ko", "kr", "lv", "mx", "nb", "nl",
+    "nn", "no", "pl", "pt", "ro", "ru", "sk", "sl", "sr", "sv", "th", "tr", "tw", "uk", "us", "vi",
+    "zh",
+];
+
 /// Does `name` prove nothing of this program because another installed
 /// program carries it too: it is made of that one's words alone, or it is the
 /// program's own name while a twin is installed and a namesake carries it.
-pub(super) fn shared_name(name: &str, own: &str, twin: bool, others: &[String]) -> bool {
-    names_another(name, own, others)
+pub(super) fn shared_name(
+    name: &str,
+    own: &str,
+    twin: bool,
+    others: &[String],
+    kin: &[String],
+    publisher: &[String],
+) -> bool {
+    names_another(name, own, others, kin, publisher)
         || (twin
-            && squash(name) == squash(own)
+            && is_own_name(name, own, publisher)
             && others
                 .iter()
-                .any(|o| is_twin(own, o) && carried_by(name, o)))
+                .any(|o| is_twin(own, o, publisher) && carried_by(name, o)))
 }
 
 /// Is a folder's name the program's name cut down to one word by dropping the
@@ -244,6 +402,22 @@ pub(super) fn inside_other_install(path: &str, own: &[String], others: &[String]
                 .iter()
                 .any(|o| o != other && under(other, o) && under(o, path))
     })
+}
+
+/// A path with each run of backslashes written once, as Windows reads it:
+/// `c:\\program files\\lumen` is `c:\program files\lumen`. The two that open a
+/// share or a `\\?\` path stay two.
+pub(super) fn single_separators(p: &str) -> String {
+    let (mut out, rest) = match p.strip_prefix("\\\\") {
+        Some(rest) => (String::from("\\\\"), rest.trim_start_matches('\\')),
+        None => (String::new(), p),
+    };
+    for c in rest.chars() {
+        if !(c == '\\' && out.ends_with('\\')) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Words that say what a company does, not who it is. Many publishers share
@@ -350,6 +524,46 @@ pub(super) fn file_tells_folder(file: &str, own: &[String], in_windows: bool) ->
             .is_some_and(|(dir, _)| dir.contains('\\'))
 }
 
+/// Removed program, the program that stays installed.
+#[cfg(test)]
+pub(super) const OTHER_COPY_ROWS: &[(&str, &str)] = &[
+    ("Lumen (x64 en-US)", "Lumen (x64 de)"),
+    ("Lumen (x64 en-US)", "Lumen (x86 de)"),
+    ("Lumen (en)", "Lumen (de)"),
+    ("Lumen", "Lumen (User Setup)"),
+    ("Lumen", "Lumen 64-bit edition"),
+    ("Lumen", "Lumen version 2.1"),
+    ("Lumen", "Brightway Lumen"),
+    ("Lumen Pro", "Lumen Home"),
+    // A preview beside the release, a language pack, one per user beside one per machine.
+    ("Lumen", "Lumen Preview"),
+    ("Lumen Insiders", "Lumen"),
+    ("Lumen", "Lumen Language Pack (de)"),
+    ("Lumen", "Lumen - German Language Pack"),
+    ("Lumen (Machine - MSI)", "Lumen (User)"),
+    ("Lumen (per-user)", "Lumen (machine-wide)"),
+    ("Lumen", "Lumen (current user)"),
+    ("Brightway Lumen", "Lumen"),
+    // A 32-bit copy, its architecture written three ways.
+    ("Lumen", "Lumen x86"),
+    ("Lumen", "Lumen 32-bit"),
+    ("Lumen", "Lumen (32 bit)"),
+    ("Lumen (64-bit)", "Lumen (32 bit)"),
+    ("Lumen 2023 (x64)", "Lumen 2023 (32-bit)"),
+];
+
+/// Removed program, the program that stays: the removed one's full name is still its own.
+#[cfg(test)]
+pub(super) const OWN_NAME_ROWS: &[(&str, &str)] = &[
+    ("Lumen 2", "Lumen 2.5"),
+    ("Lumen Beta", "Lumen"),
+    ("Lumen Pro 3", "Lumen 3"),
+    ("Lumen 2023", "Lumen 2024"),
+    ("Lumen", "Lumen.NET"),
+    ("Lumen Preview", "Lumen"),
+    ("Lumen (de)", "Lumen (en)"),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,6 +575,8 @@ mod tests {
             "Lumen 2023",
             true,
             false,
+            &[],
+            &[],
             &[]
         ));
         assert!(!version_is_own(
@@ -368,27 +584,89 @@ mod tests {
             "Lumen 2023",
             false,
             false,
+            &[],
+            &[],
             &[]
         ));
-        assert!(!version_is_own("Lumen", "Lumen 2023", true, false, &[]));
-        assert!(version_is_own("Lumen 2023", "Lumen 2023", true, false, &[]));
+        assert!(!version_is_own(
+            "Lumen",
+            "Lumen 2023",
+            true,
+            false,
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(version_is_own(
+            "Lumen 2023",
+            "Lumen 2023",
+            true,
+            false,
+            &[],
+            &[],
+            &[]
+        ));
         assert!(version_is_own(
             "Lumen 2023 x64",
             "Lumen 2023",
             true,
             false,
+            &[],
+            &[],
             &[]
         ));
-        assert!(version_is_own("Lumen2023", "Lumen 2023", true, false, &[]));
-        assert!(version_is_own("Lumen", "Lumen 2023", false, false, &[]));
-        assert!(version_is_own("Glide 2.1", "Glide", false, false, &[]));
-        assert!(version_is_own("Glide v2.1", "Glide 2.1", true, false, &[]));
-        assert!(!version_is_own("Glide 2.1", "Glide", true, false, &[]));
+        assert!(version_is_own(
+            "Lumen2023",
+            "Lumen 2023",
+            true,
+            false,
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(version_is_own(
+            "Lumen",
+            "Lumen 2023",
+            false,
+            false,
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(version_is_own(
+            "Glide 2.1",
+            "Glide",
+            false,
+            false,
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(version_is_own(
+            "Glide v2.1",
+            "Glide 2.1",
+            true,
+            false,
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(!version_is_own(
+            "Glide 2.1",
+            "Glide",
+            true,
+            false,
+            &[],
+            &[],
+            &[]
+        ));
         assert!(version_is_own(
             "Lumen 2023",
             "Lumen 2023 (64-bit)",
             true,
             false,
+            &[],
+            &[],
             &[]
         ));
         assert!(version_is_own(
@@ -396,6 +674,8 @@ mod tests {
             "Glide (64-bit)",
             false,
             false,
+            &[],
+            &[],
             &[]
         ));
         assert!(version_is_own(
@@ -403,6 +683,8 @@ mod tests {
             "Glide 32 bit",
             false,
             false,
+            &[],
+            &[],
             &[]
         ));
         assert!(version_is_own(
@@ -410,22 +692,74 @@ mod tests {
             "Lumen 2.1.0",
             false,
             false,
+            &[],
+            &[],
             &[]
         ));
-        assert!(version_is_own("Lumen 2", "Lumen 2.1.3", false, false, &[]));
-        assert!(version_is_own("Lumen 2.1.3", "Lumen 2.1", true, false, &[]));
-        assert!(!version_is_own("Lumen 2", "Lumen 2.1.3", true, false, &[]));
+        assert!(version_is_own(
+            "Lumen 2",
+            "Lumen 2.1.3",
+            false,
+            false,
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(version_is_own(
+            "Lumen 2.1.3",
+            "Lumen 2.1",
+            true,
+            false,
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(!version_is_own(
+            "Lumen 2",
+            "Lumen 2.1.3",
+            true,
+            false,
+            &[],
+            &[],
+            &[]
+        ));
         assert!(!version_is_own(
             "Lumen 2.2",
             "Lumen 2.1.3",
             false,
             false,
+            &[],
+            &[],
             &[]
         ));
-        assert!(!version_is_own("Lumen 20", "Lumen 2", false, false, &[]));
-        assert!(version_is_own("Glide x64", "Glide", false, false, &[]));
-        assert!(version_is_own("Glide x64", "Glide", true, false, &[]));
-        assert!(version_is_own("Glide", "Glide", true, false, &[]));
+        assert!(!version_is_own(
+            "Lumen 20",
+            "Lumen 2",
+            false,
+            false,
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(version_is_own(
+            "Glide x64",
+            "Glide",
+            false,
+            false,
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(version_is_own(
+            "Glide x64",
+            "Glide",
+            true,
+            false,
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(version_is_own("Glide", "Glide", true, false, &[], &[], &[]));
     }
 
     #[test]
@@ -436,8 +770,10 @@ mod tests {
                 name,
                 own,
                 !others.is_empty(),
-                twin_installed(own, &others),
+                twin_installed(own, &others, &[]),
                 &others,
+                &others,
+                &[],
             )
         };
         // Lumen Pro removed, Lumen installed.
@@ -470,8 +806,8 @@ mod tests {
     fn a_name_beside_another_programs_is_read_with_its_architecture_and_version() {
         let own = |name: &str, own: &str, others: &[&str]| {
             let others: Vec<String> = others.iter().map(|o| o.to_string()).collect();
-            let twin = twin_installed(own, &others);
-            version_is_own(name, own, !others.is_empty(), twin, &others)
+            let twin = twin_installed(own, &others, &[]);
+            version_is_own(name, own, !others.is_empty(), twin, &others, &others, &[])
         };
         // An architecture the other program's name does not spell out, or one against the program's own.
         assert!(!own("Lumen x86", "Lumen (x64)", &["Lumen"]));
@@ -485,12 +821,23 @@ mod tests {
         // A name no other program has stays the program's.
         assert!(own("Lumen", "Lumen", &["Lumen Viewer"]));
         assert!(own(
+            "Lumen 2023 x64",
+            "Lumen 2023 (64-bit)",
+            &["Lumen 2023 SDK"]
+        ));
+        // Every word of "Lumen 2023" stands in the SDK's name, so it is the SDK's as much.
+        assert!(!own(
             "Lumen 2023",
             "Lumen 2023 (64-bit)",
             &["Lumen 2023 SDK"]
         ));
-        // Only the twin itself caps the program's own name.
+        // Only the twin itself caps the program's own name; an edition, `pro` being noise, is one.
         assert!(own(
+            "Lumen 2023",
+            "Lumen 2023",
+            &["Lumen 2024", "Lumen 2023 Studio"]
+        ));
+        assert!(!own(
             "Lumen 2023",
             "Lumen 2023",
             &["Lumen 2024", "Lumen 2023 Pro"]
@@ -503,11 +850,23 @@ mod tests {
     #[test]
     fn an_app_id_of_another_installed_program_is_named_another() {
         let others = vec!["Lumen".to_string()];
-        assert!(names_another("lumen", "Lumen Pro", &others));
-        assert!(!names_another("lumen pro", "Lumen Pro", &others));
-        assert!(!names_another("lumenpro", "Lumen Pro", &others));
-        assert!(!names_another("lumen", "Lumen Pro", &[]));
-        assert!(!names_another("", "Lumen Pro", &others));
+        assert!(names_another("lumen", "Lumen Pro", &others, &others, &[]));
+        assert!(!names_another(
+            "lumen pro",
+            "Lumen Pro",
+            &others,
+            &others,
+            &[]
+        ));
+        assert!(!names_another(
+            "lumenpro",
+            "Lumen Pro",
+            &others,
+            &others,
+            &[]
+        ));
+        assert!(!names_another("lumen", "Lumen Pro", &[], &[], &[]));
+        assert!(!names_another("", "Lumen Pro", &others, &others, &[]));
     }
 
     #[test]
@@ -648,11 +1007,11 @@ mod tests {
     fn a_twin_installed_caps_the_programs_own_name() {
         let own = |name: &str, own: &str, others: &[&str]| {
             let others: Vec<String> = others.iter().map(|o| o.to_string()).collect();
-            let twin = twin_installed(own, &others);
-            version_is_own(name, own, !others.is_empty(), twin, &others)
+            let twin = twin_installed(own, &others, &[]);
+            version_is_own(name, own, !others.is_empty(), twin, &others, &others, &[])
         };
         // One copy per user and one per machine.
-        assert!(twin_installed("Lumen", &["Lumen".to_string()]));
+        assert!(twin_installed("Lumen", &["Lumen".to_string()], &[]));
         assert!(!own("Lumen", "Lumen", &["Lumen"]));
         assert!(!own("lumen", "Lumen", &["Lumen"]));
         assert!(!own("Lumen", "Lumen", &["Lumen 5.2"]));
@@ -660,10 +1019,158 @@ mod tests {
         // A version or architecture the other copy lacks still sets the program apart.
         assert!(own("Lumen 2023", "Lumen 2023", &["Lumen 2024"]));
         assert!(own("Lumen x64", "Lumen (x64)", &["Lumen (x86)"]));
-        // Another product that carries the name is no twin.
-        assert!(!twin_installed("Lumen", &["Lumen Pro".to_string()]));
-        assert!(own("Lumen", "Lumen", &["Lumen Pro"]));
+        // Another product that carries the name is no twin; an edition is one, `pro` being noise.
+        assert!(!twin_installed("Lumen", &["Lumen Studio".to_string()], &[]));
+        assert!(own("Lumen", "Lumen", &["Lumen Studio"]));
+        assert!(twin_installed("Lumen", &["Lumen Pro".to_string()], &[]));
+        assert!(!own("Lumen", "Lumen", &["Lumen Pro"]));
         assert!(own("Lumen", "Lumen", &[]));
+    }
+
+    /// Is `name` the removed program `own`'s, beside the installed `others`, all by Brightway?
+    fn own_beside(name: &str, own: &str, others: &[&str]) -> bool {
+        let others: Vec<String> = others.iter().map(|o| o.to_string()).collect();
+        let publisher = vec!["brightway".to_string()];
+        let twin = twin_installed(own, &others, &publisher);
+        version_is_own(
+            name,
+            own,
+            !others.is_empty(),
+            twin,
+            &others,
+            &others,
+            &publisher,
+        )
+    }
+
+    #[test]
+    fn another_copy_whose_name_is_not_nearly_equal_takes_the_proof() {
+        for (removed, stays) in OTHER_COPY_ROWS {
+            assert!(
+                !own_beside("Lumen", removed, &[stays]),
+                "Brightway\\Lumen for {removed} beside {stays}"
+            );
+        }
+        for (removed, stays) in OWN_NAME_ROWS {
+            assert!(
+                own_beside(removed, removed, &[stays]),
+                "{removed} beside {stays}"
+            );
+        }
+        // `Lumen` beside Lumen.NET stays the program's own.
+        assert!(own_beside("Lumen", "Lumen", &["Lumen.NET"]));
+        assert!(!twin_installed(
+            "Lumen",
+            &["Lumen.NET".to_string()],
+            &["brightway".to_string()]
+        ));
+        // Every word of the name stands in the other program's name.
+        let others = vec!["Lumen (de)".to_string()];
+        assert!(names_another("Lumen", "Lumen (en)", &others, &others, &[]));
+        assert!(names_another(
+            "Lumen",
+            "Lumen Pro",
+            &["Lumen Home".to_string()],
+            &["Lumen Home".to_string()],
+            &[]
+        ));
+        assert!(!names_another(
+            "Lumen Pro",
+            "Lumen Pro",
+            &["Lumen Home".to_string()],
+            &["Lumen Home".to_string()],
+            &[]
+        ));
+        assert!(!names_another(
+            "Lumen Studio",
+            "Lumen",
+            &["Lumen Viewer".to_string()],
+            &["Lumen Viewer".to_string()],
+            &[]
+        ));
+    }
+
+    #[test]
+    fn a_copy_named_by_its_publisher_alone_or_a_namesake_of_another_publisher() {
+        let lumen_labs = vec!["lumen".to_string(), "labs".to_string()];
+        let brightway = vec!["brightway".to_string()];
+        let own = |name: &str, own: &str, others: &[&str], kin: &[&str], publisher: &[String]| {
+            let others: Vec<String> = others.iter().map(|o| o.to_string()).collect();
+            let kin: Vec<String> = kin.iter().map(|o| o.to_string()).collect();
+            let twin = twin_installed(own, &others, publisher);
+            version_is_own(name, own, true, twin, &others, &kin, publisher)
+        };
+        // "Lumen" by Lumen Labs, once per user and once per machine: still a twin.
+        assert!(twin_installed("Lumen", &["Lumen".to_string()], &lumen_labs));
+        assert!(!own("Lumen", "Lumen", &["Lumen"], &["Lumen"], &lumen_labs));
+        assert!(!own(
+            "Lumen",
+            "Lumen",
+            &["Lumen (64-bit)"],
+            &["Lumen (64-bit)"],
+            &lumen_labs
+        ));
+        // A namesake of another publisher takes only a name of its very words.
+        assert!(own(
+            "Lumen",
+            "Lumen (x64)",
+            &["Lumen Viewer"],
+            &[],
+            &brightway
+        ));
+        assert!(own(
+            "Lumen",
+            "Brightway Lumen",
+            &["Lumen Viewer"],
+            &[],
+            &brightway
+        ));
+        assert!(!own(
+            "Lumen",
+            "Lumen (x64)",
+            &["Lumen Viewer"],
+            &["Lumen Viewer"],
+            &brightway
+        ));
+        // The own full name, the publisher's words aside, stays the program's.
+        assert!(own(
+            "Lumen 2",
+            "Brightway Lumen 2",
+            &["Brightway Lumen 2.5"],
+            &["Brightway Lumen 2.5"],
+            &brightway
+        ));
+        assert!(own(
+            "Brightway Lumen 2",
+            "Brightway Lumen 2",
+            &["Brightway Lumen 2.5"],
+            &["Brightway Lumen 2.5"],
+            &brightway
+        ));
+        // ... unless a copy carries it: Brightway Lumen beside Lumen.
+        assert!(!own(
+            "Lumen",
+            "Brightway Lumen",
+            &["Lumen"],
+            &["Lumen"],
+            &brightway
+        ));
+        // Two letters that are a word of a name are no language.
+        for other in ["Lumen AI", "Lumen Go", "Lumen VR"] {
+            assert!(
+                !twin_installed("Lumen", &[other.to_string()], &brightway),
+                "{other}"
+            );
+            assert!(
+                own("Lumen", "Lumen", &[other], &[other], &brightway),
+                "{other}"
+            );
+        }
+        assert!(!twin_installed(
+            "AutoCAD 2024 - English",
+            &["AutoCAD LT 2024 - English".to_string()],
+            &[]
+        ));
     }
 
     #[test]
@@ -702,6 +1209,30 @@ mod tests {
             r"c:\host\x",
             &[r"c:\host".to_string()],
             &host
+        ));
+    }
+
+    #[test]
+    fn a_path_with_doubled_separators_is_read_as_windows_reads_it() {
+        assert_eq!(
+            single_separators(r"c:\\program files\\lumen studio\\x.exe"),
+            r"c:\program files\lumen studio\x.exe"
+        );
+        assert_eq!(
+            single_separators(r"c:\program files\\\lumen"),
+            r"c:\program files\lumen"
+        );
+        assert_eq!(single_separators(r"\\host\share\\a"), r"\\host\share\a");
+        assert_eq!(single_separators(r"\\\\host\\share"), r"\\host\share");
+        assert_eq!(single_separators(r"\\?\c:\a\\b"), r"\\?\c:\a\b");
+        assert_eq!(single_separators(r"c:\a\b"), r"c:\a\b");
+        // Such a path inside another program's folder is inside it.
+        let others = vec![r"c:\program files\brightway\lumen studio".to_string()];
+        let doubled = r"c:\\program files\\brightway\\lumen studio\\studio.exe";
+        assert!(inside_other_install(
+            &single_separators(doubled),
+            &[],
+            &others
         ));
     }
 

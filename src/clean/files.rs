@@ -400,12 +400,20 @@ pub fn delete(
     now: SystemTime,
 ) -> Deleted {
     let mut out = Deleted::default();
+    // The list is read again now, right before the files go; one that cannot
+    // be used keeps every file.
+    let now_listed = super::protect::load_for_clean().ok();
+    let kept = |p: &Path, whole: bool| {
+        now_listed
+            .as_ref()
+            .is_none_or(|l| if whole { l.touches(p) } else { l.covers(p) })
+    };
     // A folder can become a repository after the walk, by a clone or an
     // init into it, so each file is checked against the folders above it.
     let mut seen = HashMap::new();
     let mut repositories = HashSet::new();
     for c in candidates.iter().filter(|c| !c.dir) {
-        if protected.covers(&c.path) {
+        if protected.covers(&c.path) || kept(&c.path, false) {
             add(&mut out.kept, KeptReason::Protected, 1, c.bytes);
             continue;
         }
@@ -442,7 +450,7 @@ pub fn delete(
         }
     }
     for c in candidates.iter().filter(|c| c.dir).rev() {
-        if protected.touches(&c.path) {
+        if protected.touches(&c.path) || kept(&c.path, true) {
             continue;
         }
         // Only an empty folder goes, and never through a link.

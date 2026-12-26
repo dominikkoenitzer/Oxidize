@@ -194,10 +194,10 @@ pub fn unclaimed_folders(programs: &[Program]) -> Vec<OrphanFolder> {
 
 /// A missing folder counts, unless its parent is there and is neither a drive root nor in `roots`.
 fn path_folder_gone(dir: &Path, roots: &[PathBuf]) -> bool {
-    if !dir.is_absolute() || dir.exists() || !system::volume_available(dir) {
+    if !dir.is_absolute() || !system::is_missing(dir) || !system::volume_available(dir) {
         return false;
     }
-    let Some(parent) = dir.parent().filter(|p| p.exists()) else {
+    let Some(parent) = dir.parent().filter(|p| !system::is_missing(p)) else {
         return true;
     };
     // The same folder may be spelled with slashes, dots or a short name.
@@ -252,7 +252,7 @@ pub fn dangling_references() -> Vec<Leftover> {
             let Some(exe) = system::command_exe(&data) else {
                 continue;
             };
-            if exe.is_absolute() && !exe.exists() && system::volume_available(&exe) {
+            if exe.is_absolute() && system::is_missing(&exe) && system::volume_available(&exe) {
                 out.push(Leftover::reg_value(
                     *hive,
                     *base,
@@ -267,7 +267,7 @@ pub fn dangling_references() -> Vec<Leftover> {
     for svc in system::services() {
         let Some(exe) = &svc.exe else { continue };
         if exe.is_absolute()
-            && !exe.exists()
+            && system::is_missing(exe)
             && system::volume_available(exe)
             && !system::in_windows_dir(exe)
         {
@@ -316,7 +316,7 @@ fn task_gone(task: &system::TaskInfo) -> bool {
     });
     !per_user
         && exe.is_absolute()
-        && !exe.exists()
+        && system::is_missing(exe)
         && system::volume_available(exe)
         && !system::in_windows_dir(exe)
 }
@@ -450,5 +450,48 @@ mod tests {
         std::fs::create_dir_all(&tools).unwrap();
         assert!(!path_folder_gone(&root.0.join("sdk"), &[]));
         assert!(!path_folder_gone(&tools, std::slice::from_ref(&root.0)));
+    }
+
+    /// A folder the current user may not look into, opened again when the test ends.
+    struct Locked(PathBuf);
+
+    impl Locked {
+        fn new(dir: &Path) -> Locked {
+            let user = std::env::var("USERNAME").unwrap();
+            let out = std::process::Command::new("icacls")
+                .arg(dir)
+                .args(["/deny", &format!("{user}:(OI)(CI)(RX)")])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            Locked(dir.to_path_buf())
+        }
+    }
+
+    impl Drop for Locked {
+        fn drop(&mut self) {
+            let user = std::env::var("USERNAME").unwrap_or_default();
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.0)
+                .args(["/remove:d", &user])
+                .output();
+        }
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_looked_at_is_not_missing() {
+        let root = crate::backup::TestDir::new("oxidize_orphans_denied_test");
+        let locked = root.join("Locked");
+        std::fs::create_dir_all(locked.join("Tools")).unwrap();
+        std::fs::write(locked.join(r"Tools\app.exe"), b"MZ").unwrap();
+        let _lock = Locked::new(&locked);
+        let exe = locked.join(r"Tools\app.exe");
+        // `exists` says false for both; only `try_exists` tells them apart.
+        assert!(!exe.exists());
+        assert!(!system::is_missing(&exe));
+        assert!(!path_folder_gone(&locked.join("Tools"), &[]));
+        // A folder that is gone inside one that cannot be read keeps its entry too.
+        assert!(!path_folder_gone(&locked.join(r"Tools\bin"), &[]));
+        assert!(system::is_missing(&root.join(r"Gone\app.exe")));
     }
 }

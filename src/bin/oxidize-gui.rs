@@ -233,10 +233,10 @@ enum Action {
 struct OxidizeApp {
     // Data.
     programs: Vec<Program>,
-    /// Per-program icon textures, keyed by program id (loaded progressively).
+    /// Per-program icon textures, keyed by `pick` (loaded progressively).
     icons: HashMap<String, egui::TextureHandle>,
     scan: Option<ScanReport>,
-    /// Id of the program the scan belongs to.
+    /// Hive, view and id of the program the scan belongs to (`pick`).
     scan_for: Option<String>,
     checked: Vec<bool>,
     /// The program whose uninstaller ran last. Once it leaves the installed
@@ -249,7 +249,7 @@ struct OxidizeApp {
     tab: Tab,
     filter: String,
     quick: QuickFilter,
-    selected: Option<String>, // selected program's registry-key id
+    selected: Option<String>, // selected program's hive, view and registry id (`pick`)
     sort: Sort,
     /// The search field takes the keyboard once, when the window opens.
     focus_search: bool,
@@ -280,6 +280,9 @@ struct OxidizeApp {
     /// The program whose next scan leaves the status as it is: the re-scan
     /// after a removal that partly failed, so the failed count stays shown.
     keep_status_for: Option<String>,
+    /// The program (`pick`) whose leftovers the running removal takes, so its
+    /// re-scan goes to it and never to another row selected meanwhile.
+    removal_for: Option<String>,
     log: Vec<String>,
     confirm: Option<Confirm>,
 
@@ -300,6 +303,12 @@ fn restore_backup(name: &str, dry_run: bool) -> Result<Vec<RestoreItem>, String>
     backup::find_backup(name)
         .and_then(|info| restore::restore(&info, dry_run))
         .map_err(|e| util::plain_error(e.as_ref()))
+}
+
+/// The id that tells a program apart from another entry with the same
+/// registry id: its hive, view and id, as `HKCU\ID` or `HKLM\WOW6432Node\ID`.
+fn pick(p: &Program) -> String {
+    oxidize::commands::qualified_id(p)
 }
 
 /// Scans the machine for `program`, with one reading of it for both steps.
@@ -345,6 +354,7 @@ impl OxidizeApp {
             close_when_done: false,
             status: String::new(),
             keep_status_for: None,
+            removal_for: None,
             log: Vec::new(),
             confirm: None,
             tx,
@@ -444,7 +454,7 @@ impl OxidizeApp {
         let items: Vec<Program> = self
             .programs
             .iter()
-            .filter(|p| !self.icons.contains_key(p.id()))
+            .filter(|p| !self.icons.contains_key(&pick(p)))
             .cloned()
             .collect();
         if items.is_empty() {
@@ -455,7 +465,7 @@ impl OxidizeApp {
         std::thread::spawn(move || {
             for program in items {
                 if let Some((_, (rgba, w, h))) = program_icon(&program) {
-                    let id = program.id().to_string();
+                    let id = pick(&program);
                     if tx.send(Msg::Icon { id, rgba, w, h }).is_err() {
                         break;
                     }
@@ -471,7 +481,7 @@ impl OxidizeApp {
         self.status = scanning_status(&program.display_name);
         let scan_program = self.scan_program;
         self.spawn(ctx, move || Msg::Scan {
-            id: program.id().to_string(),
+            id: pick(&program),
             report: scan_program(&program),
         });
     }
@@ -511,6 +521,7 @@ impl OxidizeApp {
         label: String,
         safety_ctx: SafetyContext,
     ) {
+        self.removal_for = self.selected.clone();
         self.status = format!("Removing {}...", count(items.len(), "item", "items"));
         self.spawn(ctx, move || {
             match safety::remove_leftovers(&items, &label, &safety_ctx) {
@@ -798,7 +809,7 @@ impl OxidizeApp {
     /// which "Undo" restores. None after a dry run or without backups.
     fn undo_backup(&self) -> Option<&str> {
         let done = self.complete.as_ref()?;
-        if done.dry_run || self.selected.as_deref() != Some(done.program.id()) {
+        if done.dry_run || self.selected.as_deref() != Some(pick(&done.program).as_str()) {
             return None;
         }
         done.outcome.removal.as_ref()?.backup_name.as_deref()
@@ -808,7 +819,7 @@ impl OxidizeApp {
     fn shown_complete(&self) -> Option<&Completed> {
         self.complete
             .as_ref()
-            .filter(|c| self.selected.as_deref() == Some(c.program.id()))
+            .filter(|c| self.selected.as_deref() == Some(pick(&c.program).as_str()))
     }
 
     /// Drain any pending messages from worker threads.
@@ -819,7 +830,7 @@ impl OxidizeApp {
                     let was_listed = self
                         .selected
                         .as_ref()
-                        .is_some_and(|id| self.programs.iter().any(|p| p.id() == id));
+                        .is_some_and(|id| self.programs.iter().any(|p| pick(p) == *id));
                     self.programs = programs;
                     self.job_done();
                     // The count stands beside the search field; the line
@@ -830,8 +841,8 @@ impl OxidizeApp {
                     // Drop a stale selection, unless it is the program just
                     // uninstalled: what it left behind is scanned now.
                     if let Some(id) = self.selected.clone() {
-                        if !self.programs.iter().any(|p| p.id() == id) {
-                            match self.uninstalled.clone().filter(|p| p.id() == id) {
+                        if !self.programs.iter().any(|p| pick(p) == id) {
+                            match self.uninstalled.clone().filter(|p| pick(p) == id) {
                                 Some(program) => {
                                     // After a complete removal its own
                                     // second scan is already on screen.
@@ -850,9 +861,9 @@ impl OxidizeApp {
                     // Forget icons for programs that no longer exist, then load
                     // icons for any new ones.
                     {
-                        let ids: std::collections::HashSet<&str> =
-                            self.programs.iter().map(|p| p.id()).collect();
-                        self.icons.retain(|k, _| ids.contains(k.as_str()));
+                        let ids: std::collections::HashSet<String> =
+                            self.programs.iter().map(pick).collect();
+                        self.icons.retain(|k, _| ids.contains(k));
                     }
                     self.spawn_icon_load(ctx);
                 }
@@ -862,7 +873,11 @@ impl OxidizeApp {
                     // nothing checked.
                     self.checked = report
                         .all()
-                        .map(|l| !report.installed && l.confidence == Confidence::High)
+                        .map(|l| {
+                            !report.installed
+                                && l.confidence == Confidence::High
+                                && l.protected.is_none()
+                        })
                         .collect();
                     if self.keep_status_for.take().as_deref() != Some(id.as_str()) {
                         self.status = if report.installed {
@@ -926,9 +941,13 @@ impl OxidizeApp {
                     self.status = line.clone();
                     self.job_done();
                     if !dry_run {
-                        // Re-scan to show what remains, and refresh the list.
+                        // Re-scan what the removal was for, if it is still the one selected.
                         self.scan = None;
-                        if let Some(program) = self.selected_program() {
+                        let removal_for = self.removal_for.take();
+                        let program = self
+                            .selected_program()
+                            .filter(|p| removal_for.as_deref() == Some(pick(p).as_str()));
+                        if let Some(program) = program {
                             let program = program.clone();
                             self.start_scan(ctx, program);
                             if outcome.failed > 0 {
@@ -1002,12 +1021,19 @@ impl OxidizeApp {
         }
     }
 
+    /// The selected entry, told apart from another with the same id by its hive and view.
     fn selected_program(&self) -> Option<&Program> {
         let id = self.selected.as_ref()?;
         self.programs
             .iter()
-            .find(|p| p.id() == id)
-            .or_else(|| self.uninstalled.as_ref().filter(|p| p.id() == id))
+            .find(|p| pick(p) == *id)
+            .or_else(|| self.uninstalled.as_ref().filter(|p| pick(p) == *id))
+    }
+
+    /// Select the program in this row of `self.programs`.
+    fn select_row(&mut self, i: usize) {
+        let id = pick(&self.programs[i]);
+        self.select(&id);
     }
 
     /// The programs the table shows, as indices into `self.programs`: the ones
@@ -1025,8 +1051,8 @@ impl OxidizeApp {
         idx
     }
 
-    /// Select the program with this id. A different program drops the scan
-    /// of the one before.
+    /// Select the program with this `pick` id. A different program drops the
+    /// scan of the one before.
     fn select(&mut self, id: &str) {
         if self.selected.as_deref() != Some(id) {
             self.selected = Some(id.to_string());
@@ -1064,10 +1090,9 @@ impl OxidizeApp {
         let at = self
             .selected
             .as_deref()
-            .and_then(|id| display.iter().position(|&i| self.programs[i].id() == id));
+            .and_then(|id| display.iter().position(|&i| pick(&self.programs[i]) == id));
         if let Some(row) = moved(at, display.len(), by) {
-            let id = self.programs[display[row]].id().to_string();
-            self.select(&id);
+            self.select_row(display[row]);
             self.reveal = true;
         }
     }
@@ -1945,7 +1970,7 @@ impl OxidizeApp {
             let row = self
                 .selected
                 .as_deref()
-                .and_then(|id| display.iter().position(|&i| self.programs[i].id() == id));
+                .and_then(|id| display.iter().position(|&i| pick(&self.programs[i]) == id));
             if let Some(row) = row {
                 offset = scroll_to_show(row, self.table_view.0, self.table_view.1);
             }
@@ -1974,8 +1999,7 @@ impl OxidizeApp {
             });
             self.table_view = (out.state.clamped_offset().y, out.inner_rect.height());
             if let Some(i) = out.inner {
-                let id = self.programs[i].id().to_string();
-                self.select(&id);
+                self.select_row(i);
             }
         });
     }
@@ -2041,7 +2065,7 @@ impl OxidizeApp {
         font: &egui::FontId,
     ) -> egui::Response {
         let program = &self.programs[i];
-        let selected = self.selected.as_deref() == Some(program.id());
+        let selected = self.selected.as_deref() == Some(pick(program).as_str());
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), ROW_HEIGHT),
             egui::Sense::click(),
@@ -2061,7 +2085,7 @@ impl OxidizeApp {
         } else if response.hovered() {
             painter.rect_filled(rect, 4.0, t.hover);
         }
-        if let Some(tex) = self.icons.get(program.id()) {
+        if let Some(tex) = self.icons.get(&pick(program)) {
             let icon = egui::Rect::from_center_size(
                 egui::pos2(rect.left() + ROW_PAD + ICON / 2.0, rect.center().y),
                 egui::vec2(ICON, ICON),
@@ -2145,7 +2169,7 @@ impl OxidizeApp {
                 }
 
                 // Scan results, only when they belong to the selected program.
-                let belongs = self.scan_for.as_deref() == Some(program.id());
+                let belongs = self.scan_for.as_deref() == Some(pick(&program).as_str());
                 match (&scan, belongs) {
                     (Some(report), true) => {
                         scan_results(ui, t, &program, report, &mut checked, self.dry_run, action)
@@ -2173,7 +2197,7 @@ impl OxidizeApp {
         action: &mut Option<Action>,
     ) {
         ui.horizontal_top(|ui| {
-            if let Some(tex) = self.icons.get(program.id()) {
+            if let Some(tex) = self.icons.get(&pick(program)) {
                 ui.image(egui::load::SizedTexture::new(
                     tex.id(),
                     egui::vec2(32.0, 32.0),
@@ -2309,7 +2333,7 @@ fn scan_results(
     ui.horizontal(|ui| {
         if ui.small_button("Check High").clicked() {
             for (i, l) in report.all().enumerate() {
-                checked[i] = l.confidence == Confidence::High;
+                checked[i] = l.confidence == Confidence::High && l.protected.is_none();
             }
         }
         if ui.small_button("Check all").clicked() {
@@ -4153,7 +4177,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = app();
         app.programs = vec![program.clone()];
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
 
         // The uninstaller ran and the program left the installed list.
         app.tx
@@ -4166,8 +4190,8 @@ mod tests {
         app.tx.send(Msg::Programs(Vec::new())).unwrap();
         app.drain_messages(&ctx);
 
-        assert_eq!(app.selected.as_deref(), Some(program.id()));
-        assert_eq!(app.selected_program().map(Program::id), Some(program.id()));
+        assert_eq!(app.selected.as_deref(), Some(pick(&program).as_str()));
+        assert_eq!(app.selected_program().map(pick), Some(pick(&program)));
 
         // And it is scanned again, now as a program that is gone, so its
         // leftovers can be ticked and removed.
@@ -4177,9 +4201,9 @@ mod tests {
             app.drain_messages(&ctx);
         }
         let report = app.scan.as_ref().expect("the program is scanned again");
-        assert_eq!(app.scan_for.as_deref(), Some(program.id()));
+        assert_eq!(app.scan_for.as_deref(), Some(pick(&program).as_str()));
         assert!(!report.installed);
-        assert_eq!(app.selected.as_deref(), Some(program.id()));
+        assert_eq!(app.selected.as_deref(), Some(pick(&program).as_str()));
 
         // A later reload, such as Refresh, keeps the leftovers on screen.
         assert_eq!(app.jobs, 0);
@@ -4189,13 +4213,96 @@ mod tests {
         assert_eq!(app.jobs, 0, "a second scan started");
     }
 
+    /// `Lumen_is1` once per machine and once per user.
+    fn two_copies() -> (Program, Program) {
+        let mut machine = example_program();
+        machine.registry_key = "Lumen_is1".to_string();
+        machine.display_name = "Lumen".to_string();
+        machine.source = RegistrySource::new(Hive::LocalMachine, RegistryView::Native64);
+        let mut user = machine.clone();
+        user.source = RegistrySource::new(Hive::CurrentUser, RegistryView::Native64);
+        (machine, user)
+    }
+
+    #[test]
+    fn the_second_of_two_entries_with_one_id_is_the_one_chosen() {
+        let (machine, user) = two_copies();
+        let mut app = app();
+        app.programs = vec![machine.clone(), user.clone()];
+        app.select_row(1);
+        let chosen = app.selected_program().expect("a program is selected");
+        assert_eq!(chosen.source, user.source);
+        assert_eq!(app.selected.as_deref(), Some(r"HKCU\Lumen_is1"));
+        // The table marks only the row clicked.
+        let marked: Vec<bool> = app
+            .programs
+            .iter()
+            .map(|p| app.selected.as_deref() == Some(pick(p).as_str()))
+            .collect();
+        assert_eq!(marked, [false, true]);
+    }
+
+    #[test]
+    fn a_removal_rescans_its_own_copy_and_never_the_one_selected_since() {
+        let (machine, user) = two_copies();
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.programs = vec![machine.clone(), user.clone()];
+        app.select_row(0);
+        let ctx_safety = SafetyContext {
+            dry_run: false,
+            make_backups: false,
+            keep_emptied_parents: false,
+        };
+        app.start_remove(&ctx, Vec::new(), "Lumen".to_string(), ctx_safety);
+        // The user clicks the other copy while the removal runs.
+        app.select_row(1);
+        let start = std::time::Instant::now();
+        while app.jobs > 0 && start.elapsed() < ANSWER_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            app.drain_messages(&ctx);
+        }
+        assert_ne!(app.scan_for.as_deref(), Some(r"HKCU\Lumen_is1"));
+        assert_eq!(app.keep_status_for, None);
+    }
+
+    #[test]
+    fn the_copy_that_stays_is_not_taken_for_the_one_uninstalled() {
+        let (machine, user) = two_copies();
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.programs = vec![machine.clone(), user.clone()];
+        app.select_row(0);
+        app.tx
+            .send(Msg::Uninstalled {
+                program: machine.clone(),
+                message: "done".to_string(),
+                still_installed: false,
+            })
+            .unwrap();
+        // The per-user copy still stands.
+        app.tx.send(Msg::Programs(vec![user.clone()])).unwrap();
+        app.drain_messages(&ctx);
+        let chosen = app
+            .selected_program()
+            .expect("the uninstalled one stays selected");
+        assert_eq!(chosen.source, machine.source);
+        // What is scanned next is what the machine-wide copy left, not the per-user copy.
+        let start = std::time::Instant::now();
+        while app.scan.is_none() && start.elapsed() < ANSWER_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            app.drain_messages(&ctx);
+        }
+        assert_eq!(app.scan_for.as_deref(), Some(r"HKLM\Lumen_is1"));
+    }
+
     #[test]
     fn an_uninstall_after_a_dry_run_drops_the_preview_and_scans_the_leftovers() {
         let program = example_program();
         let ctx = egui::Context::default();
         let mut app = app();
         app.programs = vec![program.clone()];
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.on_completed(program.clone(), finished(None), true);
         assert!(app.shown_complete().is_some());
 
@@ -4255,12 +4362,12 @@ mod tests {
 
     /// A scan of this program that is answered while another is selected.
     fn stale_scan(app: &mut OxidizeApp, program: &Program) -> Msg {
-        app.select(program.id());
+        app.select(&pick(program));
         app.status = scanning_status(&program.display_name);
         app.jobs = 1;
         app.select("another-program");
         Msg::Scan {
-            id: program.id().to_string(),
+            id: pick(program),
             report: ScanReport {
                 program_name: program.display_name.clone(),
                 ..ScanReport::default()
@@ -4367,7 +4474,7 @@ mod tests {
         let program = example_program();
         let mut app = app();
         app.programs = vec![program.clone()];
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.jobs = 1;
         let outcome = DeletionOutcome {
             attempted: 2,
@@ -4412,7 +4519,7 @@ mod tests {
         };
         app.tx
             .send(Msg::Scan {
-                id: program.id().to_string(),
+                id: pick(&program),
                 report,
             })
             .unwrap();
@@ -4431,7 +4538,7 @@ mod tests {
         };
         let mut app = app();
         app.programs = vec![program.clone(), other.clone()];
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.jobs = 1;
         let outcome = DeletionOutcome {
             attempted: 2,
@@ -4445,7 +4552,7 @@ mod tests {
 
         // Another program is picked while the re-scan runs, so its answer is
         // dropped. The list reload is left out to keep that selection.
-        app.select(other.id());
+        app.select(&pick(&other));
         let answers = wait_for_answers(&mut app, 2);
         app.job_done();
         for msg in answers {
@@ -4457,7 +4564,7 @@ mod tests {
         assert!(!app.busy());
 
         // Back to the first program and a scan of it.
-        app.select(program.id());
+        app.select(&pick(&program));
         app.act(&ctx, Action::Scan(program.clone()));
         assert_eq!(app.status, "Scanning for leftovers of Example Player...");
         for msg in wait_for_answers(&mut app, 1) {
@@ -4492,7 +4599,7 @@ mod tests {
     fn undoing_one_backup_leaves_the_undo_of_another() {
         let program = example_program();
         let mut app = app();
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.on_completed(program.clone(), finished(Some("example-player-1")), false);
         assert_eq!(app.undo_backup(), Some("example-player-1"));
 
@@ -4603,7 +4710,7 @@ mod tests {
     fn a_complete_removal_is_stored_with_its_undo_backup() {
         let program = example_program();
         let mut app = app();
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.jobs = 1;
 
         let reload = app.on_completed(program.clone(), finished(Some("example-player-1")), false);
@@ -4614,7 +4721,7 @@ mod tests {
         assert!(done.outcome.complete());
         assert_eq!(app.undo_backup(), Some("example-player-1"));
         // It stays reachable once it leaves the installed list.
-        assert_eq!(app.selected_program().map(Program::id), Some(program.id()));
+        assert_eq!(app.selected_program().map(pick), Some(pick(&program)));
         assert_eq!(app.status, "Example Player: nothing left.");
         for line in [
             "Closed 1 running process",
@@ -4632,7 +4739,7 @@ mod tests {
         let program = example_program();
         let ctx = egui::Context::default();
         let mut app = app();
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         let mut outcome = finished(Some("example-player-1"));
         outcome.closed.clear();
         outcome.removal = None;
@@ -4664,7 +4771,7 @@ mod tests {
     fn undo_shows_only_with_a_backup() {
         let program = example_program();
         let mut app = app();
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
 
         app.on_completed(program.clone(), finished(None), false);
         assert_eq!(app.undo_backup(), None, "no backup was made");
@@ -4707,7 +4814,7 @@ mod tests {
     fn undo_logs_each_item_and_clears_the_result_once_all_is_back() {
         let program = example_program();
         let mut app = app();
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.on_completed(program, finished(Some("example-player-1")), false);
 
         let items = vec![
@@ -4764,7 +4871,7 @@ mod tests {
         let mut app = app();
         app.restore_backup = stand_in;
         app.dry_run = true;
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.on_completed(program, finished(Some("example-player-1")), false);
 
         app.act(&ctx, Action::Undo("example-player-1".to_string()));
@@ -5598,7 +5705,7 @@ mod tests {
         other.display_name = "Example Editor".to_string();
         app.programs = vec![example_program(), other];
         let display = app.display_indices(chrono::Local::now().date_naive());
-        let ids = [0, 1].map(|row| app.programs[display[row]].id().to_string());
+        let ids = [0, 1].map(|row| pick(&app.programs[display[row]]));
         app.selected = Some(ids[0].clone());
         app.jobs = 1;
         let item = Leftover::fs(
@@ -5775,7 +5882,7 @@ mod tests {
             false,
         );
         let mut app = app();
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.jobs = 1;
         let report = ScanReport {
             program_name: "Example Player".to_string(),
@@ -5784,7 +5891,7 @@ mod tests {
         };
         app.tx
             .send(Msg::Scan {
-                id: program.id().to_string(),
+                id: pick(&program),
                 report,
             })
             .unwrap();
@@ -5853,6 +5960,8 @@ mod tests {
             is_msi: false,
             source: "UninstallString".to_string(),
             unattended: false,
+            folders: Vec::new(),
+            program: None,
         };
         let e = uninstall::run_with(
             &plan,
@@ -6382,11 +6491,11 @@ mod tests {
         );
         let mut app = app();
         app.programs = vec![program.clone()];
-        app.selected = Some(program.id().to_string());
+        app.selected = Some(pick(&program));
         app.jobs = 1;
         app.tx
             .send(Msg::Scan {
-                id: program.id().to_string(),
+                id: pick(&program),
                 report: ScanReport {
                     program_name: "Example Player".to_string(),
                     installed: false,

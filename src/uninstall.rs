@@ -38,6 +38,12 @@ pub struct UninstallPlan {
     pub source: String,
     /// The command runs without asking anything.
     pub unattended: bool,
+    /// Folders the uninstaller may delete, besides those of `program`. One
+    /// that holds an entry of the protected list keeps it from starting.
+    pub folders: Vec<std::path::PathBuf>,
+    /// The program whose install folder and data folders, at any confidence,
+    /// are looked for right before the uninstaller starts.
+    pub program: Option<Box<Program>>,
 }
 
 impl UninstallPlan {
@@ -84,6 +90,8 @@ pub fn plan(program: &Program, silent: bool) -> Result<UninstallPlan> {
             is_msi: true,
             source: "MSI product code".to_string(),
             unattended: silent,
+            folders: Vec::new(),
+            program: Some(Box::new(program.clone())),
         });
     }
 
@@ -135,7 +143,108 @@ pub fn plan(program: &Program, silent: bool) -> Result<UninstallPlan> {
         is_msi: false,
         source,
         unattended,
+        folders: Vec::new(),
+        program: Some(Box::new(program.clone())),
     })
+}
+
+/// The install folder and the program's data folders at any confidence, for
+/// an uninstaller that no scan went before: it looks for them itself.
+fn uninstaller_folders(program: &Program) -> Vec<std::path::PathBuf> {
+    let snap = crate::scanner::Snapshot::new();
+    let target = crate::scanner::build_target_with(program, &snap);
+    let report = crate::scanner::scan_with(&target, true, &snap);
+    use crate::model::LeftoverKind;
+    // The folder as recorded, quotes and variables read, never a bad name.
+    crate::scanner::recorded_install_folder(program)
+        .into_iter()
+        .chain(target.install_location.clone())
+        .chain(
+            report
+                .all()
+                .filter(|l| matches!(l.kind, LeftoverKind::Directory | LeftoverKind::File))
+                .map(|l| std::path::PathBuf::from(&l.path)),
+        )
+        .collect()
+}
+
+/// The uninstaller did not start: a folder it may delete holds an entry of
+/// the protected list, or the list cannot be used. An error of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedStop(pub String);
+
+impl std::fmt::Display for ProtectedStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProtectedStop {}
+
+/// The uninstaller took an entry of the protected list. An error of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedGone(pub Vec<String>);
+
+impl std::fmt::Display for ProtectedGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The uninstaller deleted what the protected list names: {}.",
+            self.0.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for ProtectedGone {}
+
+/// Why the uninstaller must not start: one of `folders` is, holds or lies in
+/// an entry of the protected list, read now. The words leave the entry to the user.
+pub fn protected_stop(folders: &[std::path::PathBuf]) -> Option<ProtectedStop> {
+    use crate::clean::protect::{self, Verdict};
+    for folder in folders {
+        match protect::verdict(folder, false) {
+            Verdict::Free => {}
+            Verdict::Listed(entry) => {
+                return Some(ProtectedStop(format!(
+                    "The uninstaller was not started: {} holds or lies in {entry}, which is on the \
+                     protected list, and the uninstaller could delete it. What happens to {entry} \
+                     is the user's decision.",
+                    folder.display()
+                )))
+            }
+            Verdict::Unsure(why) => {
+                return Some(ProtectedStop(format!(
+                    "The uninstaller was not started: {}",
+                    why
+                )))
+            }
+        }
+    }
+    None
+}
+
+/// The entries of the protected list that exist before an uninstaller runs.
+/// The folders it may delete are looked for now, also where no scan went before.
+fn listed_before(plan: &UninstallPlan) -> Result<Vec<(String, crate::clean::protect::FileId)>> {
+    let mut folders = plan.folders.clone();
+    if let Some(program) = &plan.program {
+        folders.extend(uninstaller_folders(program));
+    }
+    if let Some(stop) = protected_stop(&folders) {
+        return Err(stop.into());
+    }
+    crate::clean::protect::existing_entries()
+        .map_err(|e| ProtectedStop(format!("The uninstaller was not started: {e:#}")).into())
+}
+
+/// After the uninstaller: every listed entry that was there before and is gone now.
+fn check_after(before: &[(String, crate::clean::protect::FileId)]) -> Result<()> {
+    let gone = crate::clean::protect::gone_since(before);
+    if gone.is_empty() {
+        Ok(())
+    } else {
+        Err(ProtectedGone(gone).into())
+    }
 }
 
 /// What an `unins000.exe` uninstaller takes to run without a window or a
@@ -192,13 +301,15 @@ pub fn run_with(plan: &UninstallPlan, stdin: Stdio, stdout: Stdio) -> Result<Exi
     if let Some(missing) = missing_program(plan) {
         bail!(missing);
     }
-
-    Command::new(exe)
+    let before = listed_before(plan)?;
+    let status = Command::new(exe)
         .args(args)
         .stdin(stdin)
         .stdout(stdout)
         .status()
-        .map_err(|e| launch_error(e, exe))
+        .map_err(|e| launch_error(e, exe))?;
+    check_after(&before)?;
+    Ok(status)
 }
 
 /// Why the uninstaller is not started, known before anything runs: its file
@@ -247,6 +358,7 @@ pub fn run_for(
     if let Some(missing) = missing_program(plan) {
         bail!(missing);
     }
+    let before = listed_before(plan)?;
     let mut child = Command::new(exe)
         .args(args)
         .stdin(stdin)
@@ -256,6 +368,7 @@ pub fn run_for(
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
+            check_after(&before)?;
             return Ok(Some(status));
         }
         if start.elapsed() >= max {
@@ -485,6 +598,8 @@ mod tests {
             is_msi: false,
             source: "UninstallString".to_string(),
             unattended: false,
+            folders: Vec::new(),
+            program: None,
         };
         let here = std::env::current_exe().unwrap();
         assert_eq!(
@@ -666,5 +781,85 @@ mod tests {
         assert!(looks_like_guid("{2D7E0D49-1A2B-3C4D-5E6F-708192A3B4C5}"));
         assert!(!looks_like_guid("Corvane Glide"));
         assert!(!looks_like_guid("{too-short}"));
+    }
+
+    /// `cmd.exe /c <line>`, with the folders it may delete.
+    fn cmd_plan(line: &str, folders: Vec<std::path::PathBuf>) -> UninstallPlan {
+        UninstallPlan {
+            argv: vec![system::system32("cmd.exe"), "/c".into(), line.into()],
+            quoted: true,
+            is_msi: false,
+            source: "test".into(),
+            unattended: true,
+            folders,
+            program: None,
+        }
+    }
+
+    /// Make `entry` this test thread's protected list, kept in `root`.
+    fn list_with(root: &Path, entry: &Path) {
+        let file = root.join(r"list\Oxidize\protected.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, entry.display().to_string()).unwrap();
+        crate::clean::protect::use_test_list(&file);
+    }
+
+    #[test]
+    fn the_uninstaller_does_not_start_while_its_folder_holds_a_listed_entry() {
+        let root = crate::backup::TestDir::new("oxidize_protect_uninstaller_stop_test");
+        let install = root.join("Lumen");
+        let keep = install.join("Projects");
+        std::fs::create_dir_all(&keep).unwrap();
+        list_with(&root, &keep);
+        let marker = root.join("ran.txt");
+        let line = format!("echo ran> \"{}\"", marker.display());
+        for unattended in [true, false] {
+            let mut plan = cmd_plan(&line, vec![install.clone()]);
+            plan.unattended = unattended;
+            let err = run(&plan).unwrap_err();
+            let stop = err
+                .downcast_ref::<ProtectedStop>()
+                .expect("a stop of its own");
+            assert!(stop.0.contains(&keep.display().to_string()), "{}", stop.0);
+            assert!(stop.0.contains("decision"), "{}", stop.0);
+            assert!(!marker.exists(), "the uninstaller started");
+        }
+        // A data folder found at any confidence stops it the same way.
+        let plan = cmd_plan(&line, vec![root.join("Other"), keep.clone()]);
+        assert!(run(&plan).unwrap_err().is::<ProtectedStop>());
+        assert!(!marker.exists());
+        // With nothing listed in its folders it runs.
+        let plan = cmd_plan(&line, vec![root.join("Other")]);
+        assert!(run(&plan).unwrap().success());
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn a_quoted_install_folder_is_read_as_the_folder() {
+        let root = crate::backup::TestDir::new("oxidize_protect_quoted_folder_test");
+        let install = root.join("Lumen");
+        std::fs::create_dir_all(&install).unwrap();
+        list_with(&root, &root.join("Elsewhere"));
+        let mut p = program("uninst.exe", None);
+        p.install_location = Some(format!("\"{}\"", install.display()));
+        let folder = crate::scanner::recorded_install_folder(&p).expect("the folder");
+        assert_eq!(folder, install);
+        assert!(protected_stop(&[folder]).is_none());
+    }
+
+    #[test]
+    fn a_listed_folder_the_uninstaller_deleted_is_named() {
+        let root = crate::backup::TestDir::new("oxidize_protect_uninstaller_gone_test");
+        let keep = root.join("Elsewhere");
+        std::fs::create_dir_all(&keep).unwrap();
+        list_with(&root, &keep);
+        // No scan ties the folder to the program, and the uninstaller deletes it.
+        let plan = cmd_plan(&format!("rmdir /s /q \"{}\"", keep.display()), Vec::new());
+        let err = run(&plan).unwrap_err();
+        let gone = err
+            .downcast_ref::<ProtectedGone>()
+            .expect("an error of its own");
+        assert_eq!(gone.0, [keep.display().to_string()]);
+        assert!(err.to_string().contains(&keep.display().to_string()));
     }
 }

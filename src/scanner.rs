@@ -405,7 +405,13 @@ fn build_target_from(
         }
     }
     target.name_in_use = !target.namesakes.is_empty();
-    target.twin_installed = rules::twin_installed(&target.display_name, &target.namesakes);
+    target.kin_namesakes = kin_namesakes(&target, snap.programs());
+    target.foldless_kin = foldless_kin(&target, snap.programs());
+    target.twin_installed = rules::twin_installed(
+        &target.display_name,
+        &target.namesakes,
+        &target.publisher_tokens,
+    );
 
     let roots = install_roots();
     target.brand = derive_brand(program, target.install_location.as_deref(), &roots);
@@ -418,7 +424,11 @@ fn build_target_from(
             let mut others = other_program_paths(Some(&own), snap.programs());
             others.extend(other_installs.iter().cloned());
             target.install_vouched = install_vouched(&loc, &target, &others, &roots);
-            target.vendor_dir = vendor_dir_of(&loc, &target, &others, runs, &roots, snap.roots());
+            // An installer entry of theirs with no folder may keep its files in the vendor's folder.
+            if !target.foldless_kin {
+                target.vendor_dir =
+                    vendor_dir_of(&loc, &target, &others, runs, &roots, snap.roots());
+            }
         }
     }
     target
@@ -872,6 +882,59 @@ fn namesakes(target: &ScanTarget, programs: &[Program]) -> Vec<String> {
         .collect()
 }
 
+/// Is another Windows Installer entry installed that records no folder at
+/// all, and shares the program's name or publisher? It is not known as
+/// another install by any folder, so the vendor's key may hold what is its.
+fn foldless_kin(target: &ScanTarget, programs: &[Program]) -> bool {
+    // No folder in the sense the other installs are read: none of its recorded paths tells one.
+    let no_folder =
+        |p: &Program| other_program_install_dirs(None, std::slice::from_ref(p)).is_empty();
+    // Hidden entries count too: an installer's own parts are often hidden.
+    let carries_name = |p: &Program| {
+        let theirs = significant_tokens(&p.display_name);
+        !target.name_tokens.is_empty() && target.name_tokens.iter().all(|t| theirs.contains(t))
+    };
+    programs
+        .iter()
+        .filter(|p| {
+            target
+                .registry
+                .as_ref()
+                .is_none_or(|(key, source)| !(p.registry_key == *key && p.source == *source))
+        })
+        .filter(|p| p.is_windows_installer && no_folder(p))
+        .any(|p| {
+            carries_name(p)
+                || p.publisher.as_deref().is_some_and(|theirs| {
+                    target
+                        .publisher
+                        .as_deref()
+                        .is_some_and(|mine| may_be_same_vendor(theirs, mine))
+                })
+        })
+}
+
+/// Of the target's namesakes, those whose program records the target's
+/// publisher, written in any way, or none.
+fn kin_namesakes(target: &ScanTarget, programs: &[Program]) -> Vec<String> {
+    let mine = target.publisher_tokens.concat();
+    let mut kin: Vec<String> = programs
+        .iter()
+        .filter(|p| target.namesakes.contains(&p.display_name))
+        .filter(|p| {
+            let theirs = p
+                .publisher
+                .as_deref()
+                .map(significant_tokens)
+                .unwrap_or_default();
+            mine.is_empty() || theirs.is_empty() || theirs.concat() == mine
+        })
+        .map(|p| p.display_name.clone())
+        .collect();
+    kin.dedup();
+    kin
+}
+
 /// The names of the other registered programs whose words, their vendor's
 /// and the program's vendor's left out as `key_names_product` leaves them
 /// out, are some but not all of the program's: "Lumen" or "Brightway Lumen"
@@ -1130,7 +1193,13 @@ fn name_only_target_from(name: &str, publisher: Option<&str>, snap: &Snapshot) -
         target.shorter_namesakes = shorter_namesakes(&target, snap.programs());
         target.namesakes = namesakes(&target, snap.programs());
         target.name_in_use = !target.namesakes.is_empty();
-        target.twin_installed = rules::twin_installed(&target.display_name, &target.namesakes);
+        target.kin_namesakes = kin_namesakes(&target, snap.programs());
+        target.foldless_kin = foldless_kin(&target, snap.programs());
+        target.twin_installed = rules::twin_installed(
+            &target.display_name,
+            &target.namesakes,
+            &target.publisher_tokens,
+        );
         return target;
     }
     let tokens = significant_tokens(name);
@@ -1148,7 +1217,13 @@ fn name_only_target_from(name: &str, publisher: Option<&str>, snap: &Snapshot) -
     target.shorter_namesakes = shorter_namesakes(&target, snap.programs());
     target.namesakes = namesakes(&target, snap.programs());
     target.name_in_use = !target.namesakes.is_empty();
-    target.twin_installed = rules::twin_installed(&target.display_name, &target.namesakes);
+    target.kin_namesakes = kin_namesakes(&target, snap.programs());
+    target.foldless_kin = foldless_kin(&target, snap.programs());
+    target.twin_installed = rules::twin_installed(
+        &target.display_name,
+        &target.namesakes,
+        &target.publisher_tokens,
+    );
     target
 }
 
@@ -1190,7 +1265,9 @@ pub fn name_target(name: &str, publisher: Option<&str>) -> ScanTarget {
         shorter_namesakes: Vec::new(),
         name_in_use: false,
         namesakes: Vec::new(),
+        kin_namesakes: Vec::new(),
         twin_installed: false,
+        foldless_kin: false,
         other_installs: Vec::new(),
         publisher_guessed: false,
     };
@@ -1359,6 +1436,8 @@ fn is_exact_with_version(name: &str, target: &ScanTarget) -> bool {
         target.name_in_use,
         target.twin_installed,
         &target.namesakes,
+        &target.kin_namesakes,
+        &target.publisher_tokens,
     ) {
         return false;
     }
@@ -1650,7 +1729,7 @@ fn locate_exe(exe: &Path) -> PathBuf {
 /// call nearly every one of them missing. A file on a drive that is not
 /// plugged in is not gone either; it comes back with the drive.
 fn exe_missing(exe: &Path) -> bool {
-    exe.is_absolute() && !exe.exists() && system::volume_available(exe)
+    exe.is_absolute() && system::is_missing(exe) && system::volume_available(exe)
 }
 
 /// A path whose components name the product, for dangling references. Below
@@ -1826,9 +1905,13 @@ pub fn fs_roots() -> Vec<PathBuf> {
     roots
 }
 
+/// `p` with each run of backslashes read once (see `rules::single_separators`).
+pub(crate) fn single_separators(p: &str) -> String {
+    rules::single_separators(p)
+}
+
 fn norm_path_str(p: &str) -> String {
-    p.to_lowercase()
-        .replace('/', "\\")
+    rules::single_separators(&p.to_lowercase().replace('/', "\\"))
         .trim_end_matches('\\')
         .to_string()
 }
@@ -3009,6 +3092,17 @@ fn take_vendor_key(
                 && !holds_others(hive, &sub, target)
                 && subkey_goes_with_program(hive, &sub, name, target).is_some()
         });
+    if whole && target.foldless_kin {
+        // Each subkey still goes on its own proof, as when another program has the name.
+        out.push(Leftover::reg_key(
+            hive,
+            path,
+            Confidence::Medium,
+            "the vendor's key; an installer entry of theirs that records no folder is installed",
+        ));
+        take_own_subkeys(hive, path, vendor, target, 1, out);
+        return;
+    }
     if whole {
         out.push(Leftover::reg_key(
             hive,
@@ -3109,17 +3203,25 @@ fn in_other_install(p: &Path, target: &ScanTarget) -> bool {
 
 /// Does a value of the key itself name a file that is there and is not the
 /// program's, or any path, a folder too, inside another installed program's?
+/// Each entry of a list value counts when it lies inside another installed
+/// program's folder; a list of the user's files does not keep the key.
 fn names_others_file(hive: Hive, path: &str, target: &ScanTarget) -> bool {
+    let in_others = |data: &str| {
+        let folder = PathBuf::from(util::expand_env_vars(data).trim().trim_matches('"'));
+        (folder.is_absolute() && in_other_install(&folder, target))
+            || value_path(data).is_some_and(|p| in_other_install(&p, target))
+    };
     registry::enum_string_values(hive, path)
         .iter()
         .any(|(_, data)| {
-            let folder = PathBuf::from(util::expand_env_vars(data).trim().trim_matches('"'));
-            (folder.is_absolute() && in_other_install(&folder, target))
-                || value_path(data).is_some_and(|p| {
-                    in_other_install(&p, target)
-                        || (p.exists() && !path_goes_with_program(&p, target))
-                })
+            in_others(data)
+                || value_path(data)
+                    .is_some_and(|p| !system::is_missing(&p) && !path_goes_with_program(&p, target))
         })
+        || registry::enum_multi_values(hive, path)
+            .iter()
+            .flat_map(|(_, entries)| entries)
+            .any(|entry| in_others(entry))
 }
 
 /// Does the key or anything below it belong to another program? It does when
@@ -3479,7 +3581,7 @@ fn windows_hosted_service(exe: &Path) -> bool {
 /// program's too, unless its drive is just not plugged in.
 fn match_path_entry(dir: &Path, target: &ScanTarget) -> Option<(Confidence, &'static str)> {
     let inside = |loc: Option<&Path>| loc.is_some_and(|loc| system::path_under(dir, loc));
-    let gone = !dir.exists() && system::volume_available(dir);
+    let gone = system::is_missing(dir) && system::volume_available(dir);
     if inside(own_install_folder(target)) {
         Some((Confidence::High, "inside the install folder"))
     } else if inside(target.install_location.as_deref()) {
@@ -3608,6 +3710,8 @@ fn dedupe_by_path(items: &mut Vec<Leftover>) {
             (LeftoverKind::FirewallRule, Some(id)) => {
                 format!("firewall rule {}", id.to_lowercase())
             }
+            // A value's name can be a path; two that differ in a doubled separator are two values.
+            (LeftoverKind::RegistryValue, Some(_)) => items[i].path.to_lowercase(),
             _ => norm_path_str(&items[i].path),
         };
         match best.get(&key) {
@@ -3755,10 +3859,19 @@ pub fn scan_with(target: &ScanTarget, installed: bool, snap: &Snapshot) -> ScanR
     // it, and one that is already gone leaves only that permission behind.
     let allowed = links::scan_allowed_link_types(&items, target);
     items.extend(allowed);
+    mark_protected(&mut items);
     ScanReport {
         program_name: target.display_name.clone(),
         installed,
         items,
+    }
+}
+
+/// Mark each file and folder the user's protected list keeps, read now, so
+/// every way of showing the scan shows it as kept. Its confidence stays.
+fn mark_protected(items: &mut [Leftover]) {
+    for item in items {
+        item.protected = crate::safety::protected_reason(item);
     }
 }
 
@@ -6863,6 +6976,91 @@ mod tests {
         }
     }
 
+    fn set_test_list(key: &str, name: &str, entries: &[String]) {
+        let (k, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .create_subkey(key)
+            .unwrap();
+        k.set_value(name, &entries.to_vec()).unwrap();
+    }
+
+    #[test]
+    fn a_list_value_or_a_doubled_separator_into_another_programs_folder_keeps_the_key() {
+        let root = crate::backup::TestDir::new("oxidize_others_list_test");
+        let studio_dir = root.join("Lumen Studio");
+        fs::create_dir_all(&studio_dir).unwrap();
+        let studio_exe = studio_dir.join("studio.exe");
+        fs::write(&studio_exe, b"").unwrap();
+        let keys = TestKey(format!(r"Software\OxidizeOthersList{}", std::process::id()));
+        let lumen_key = format!(r"{}\Brightway\Lumen", keys.0);
+        let mut studio = listed("Lumen Studio", "lumen-studio", Some("Brightway"));
+        studio.install_location = Some(studio_dir.display().to_string());
+        let mut t = name_only_target_with("Lumen", Some("Brightway"), &installed(vec![studio]));
+        let in_program_files = program_files().join(r"Brightway\Lumen Studio");
+        t.other_installs = vec![studio_dir.clone(), in_program_files];
+        let exe = studio_exe.display().to_string();
+        let plain = |s: &str| s.to_string();
+        // A list value, the other program's file first, in the middle and last.
+        for (i, entries) in [
+            vec![exe.clone(), plain("theme=dark"), plain("1")],
+            vec![plain("theme=dark"), exe.clone(), plain("1")],
+            vec![plain("theme=dark"), plain("1"), exe.clone()],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let key = format!(r"{lumen_key}\Studio{i}");
+            set_test_list(&key, "Paths", entries);
+            assert!(
+                names_others_file(Hive::CurrentUser, &key, &t),
+                "{entries:?}"
+            );
+            assert!(holds_others(Hive::CurrentUser, &key, &t), "{entries:?}");
+        }
+        // Doubled separators, also with forward slashes, in quotes and with a variable.
+        let doubled = exe.replace('\\', r"\\");
+        let dir = studio_dir.display().to_string();
+        for (i, data) in [
+            doubled.clone(),
+            format!("\"{doubled}\""),
+            exe.replace('\\', "/"),
+            exe.replace('\\', "//"),
+            format!("\"{}\"", dir.replace('\\', "//")),
+            format!(r"{}\\", dir.replace('\\', r"\\")),
+            r"%ProgramFiles%\\Brightway\\Lumen Studio\\studio.exe".to_string(),
+            r"%ProgramFiles%/Brightway//Lumen Studio".to_string(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let key = format!(r"{lumen_key}\Doubled{i}");
+            set_test_value(&key, "Path", data);
+            assert!(names_others_file(Hive::CurrentUser, &key, &t), "{data}");
+            let list = format!(r"{lumen_key}\DoubledList{i}");
+            set_test_list(&list, "Paths", &[plain("x"), data.clone()]);
+            assert!(names_others_file(Hive::CurrentUser, &list, &t), "{data}");
+        }
+        assert!(holds_others(Hive::CurrentUser, &lumen_key, &t));
+        // A list of the user's own files, there and no program's, does not keep the program's key.
+        let docs = root.join("Docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("a.lum"), b"").unwrap();
+        let recent = format!(r"{lumen_key}\Recent");
+        set_test_list(
+            &recent,
+            "Files",
+            &[docs.join("a.lum").display().to_string()],
+        );
+        assert!(!names_others_file(Hive::CurrentUser, &recent, &t));
+        // A doubled path into the program's own folder stays its own.
+        let own = root.join("BWX").join("L5");
+        let doubled_own = own
+            .join("lumen.exe")
+            .display()
+            .to_string()
+            .replace('\\', r"\\");
+        assert!(system::path_under(Path::new(&doubled_own), &own));
+    }
+
     #[test]
     fn a_value_inside_another_programs_folder_keeps_the_key() {
         let root = crate::backup::TestDir::new("oxidize_others_file_test");
@@ -6928,6 +7126,94 @@ mod tests {
         let mut out = Vec::new();
         scan_software_root(Hive::CurrentUser, &keys.0, &t, false, &mut out);
         assert_eq!(conf(&out, "Lumen 2023"), Some(Confidence::High), "{out:?}");
+    }
+
+    #[test]
+    fn another_copy_whose_name_is_not_nearly_equal_takes_the_exact_name() {
+        // Each removed program beside the one that stays, both by Brightway.
+        let target = |removed: &str, stays: &str| {
+            let other = listed(stays, "stays", Some("Brightway"));
+            name_only_target_with(removed, Some("Brightway"), &installed(vec![other]))
+        };
+        let by_rules = |name: &str, t: &ScanTarget| {
+            rules::version_is_own(
+                name,
+                &t.display_name,
+                t.name_in_use,
+                t.twin_installed,
+                &t.namesakes,
+                &t.kin_namesakes,
+                &t.publisher_tokens,
+            )
+        };
+        for (removed, stays) in rules::OTHER_COPY_ROWS {
+            let t = target(removed, stays);
+            assert!(
+                !is_exact_with_version("Lumen", &t),
+                "{removed} beside {stays}"
+            );
+            assert_eq!(
+                under_publisher("Lumen", &t, Confidence::Medium),
+                Confidence::Medium,
+                "{removed} beside {stays}"
+            );
+            if is_exact_product("Lumen", &t) {
+                assert!(!by_rules("Lumen", &t), "{removed} beside {stays}");
+            }
+        }
+        for (removed, stays) in rules::OWN_NAME_ROWS {
+            let t = target(removed, stays);
+            assert!(
+                is_exact_with_version(removed, &t),
+                "{removed} beside {stays}"
+            );
+            assert!(by_rules(removed, &t), "{removed} beside {stays}");
+            assert_eq!(
+                under_publisher(removed, &t, Confidence::Medium),
+                Confidence::High,
+                "{removed} beside {stays}"
+            );
+        }
+        // `Lumen` beside Lumen.NET stays the program's own.
+        let t = target("Lumen", "Lumen.NET");
+        assert!(!t.twin_installed);
+        assert!(is_exact_with_version("Lumen", &t));
+    }
+
+    #[test]
+    fn an_installer_entry_with_no_folder_keeps_the_vendors_key_at_medium() {
+        let keys = TestKey(format!(r"Software\OxidizeFoldless{}", std::process::id()));
+        let vendor = format!(r"{}\Brightway", keys.0);
+        set_test_value(&format!(r"{vendor}\Lumen"), "theme", "dark");
+        let lumen = listed("Lumen", "lumen", Some("Brightway"));
+        // Alone, the vendor's key goes whole.
+        let t = build_target_with(&lumen, &installed(vec![lumen.clone()]));
+        assert!(!t.foldless_kin);
+        let mut out = Vec::new();
+        take_vendor_key(Hive::CurrentUser, &vendor, "Brightway", &t, &mut out);
+        assert_eq!(out[0].confidence, Confidence::High, "{out:?}");
+        // An installer entry of Brightway's that records no folder, by publisher or by name.
+        for (name, publisher, hidden) in [
+            ("Brightway Helper", Some("Brightway"), false),
+            ("Lumen Codecs", None, false),
+            ("Lumen Codecs", None, true),
+        ] {
+            let mut msi = listed(name, "{5F0E6C3A-0000-4000-8000-000000000001}", publisher);
+            msi.is_windows_installer = true;
+            msi.is_system_component = hidden;
+            // An icon in Windows' own folder tells no folder either.
+            msi.display_icon = Some(r"C:\Windows\Installer\{5F0E6C3A}\icon.ico".to_string());
+            let t = build_target_with(&lumen, &installed(vec![lumen.clone(), msi]));
+            assert!(t.foldless_kin, "{name}");
+            let mut out = Vec::new();
+            take_vendor_key(Hive::CurrentUser, &vendor, "Brightway", &t, &mut out);
+            // The vendor's key is Medium; the program's own subkey still goes on its own proof.
+            let whole = out
+                .iter()
+                .find(|l| l.subpath.as_deref() == Some(vendor.as_str()))
+                .expect("the vendor's key is listed");
+            assert_eq!(whole.confidence, Confidence::Medium, "{name}: {out:?}");
+        }
     }
 
     #[test]

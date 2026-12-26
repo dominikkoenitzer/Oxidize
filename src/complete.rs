@@ -575,11 +575,15 @@ pub fn remove_completely(
     }
     let mut rescan = pc.scan(target, installed);
     // Windows' records of a file the removal took, such as the history of a
-    // shortcut that went, can only be told apart once the file is gone. They
-    // go in one more pass, into the same backup; there is never a third.
+    // shortcut that went, can only be told apart once the file is gone. Those
+    // under a key the user was shown and chose go in one more pass, into the
+    // same backup; there is never a third. The rest stay, named by the scan after.
     let removed_some = out.removal.as_ref().is_some_and(|o| o.deleted > 0);
     if !installed && removed_some && out.error.is_none() {
-        let late = appeared(&out.report, &rescan);
+        let late: Vec<Leftover> = appeared(&out.report, &rescan)
+            .into_iter()
+            .filter(|l| under_shown_key(l, &out.selected))
+            .collect();
         if let Some(first) = out.removal.as_mut().filter(|_| !late.is_empty()) {
             match pc.remove_more(&late, &program.display_name, first) {
                 Ok(o) => first.absorb(o),
@@ -645,6 +649,34 @@ fn appeared(report: &ScanReport, rescan: &ScanReport) -> Vec<Leftover> {
         .collect()
 }
 
+/// Is `item` a registry key or value under a key the removal was shown and
+/// chose (`shown`)? Nothing else that appears after it goes unseen.
+fn under_shown_key(item: &Leftover, shown: &[Leftover]) -> bool {
+    if !matches!(
+        item.kind,
+        LeftoverKind::RegistryKey | LeftoverKind::RegistryValue
+    ) {
+        return false;
+    }
+    let (Some(hive), Some(sub)) = (item.hive, item.subpath.as_deref()) else {
+        return false;
+    };
+    shown
+        .iter()
+        .filter(|s| s.kind == LeftoverKind::RegistryKey && s.hive == Some(hive))
+        .filter_map(|s| s.subpath.as_deref())
+        .any(|key| key_within(sub, key))
+}
+
+/// Is the key path `sub` the key `key` or below it, in any case?
+fn key_within(sub: &str, key: &str) -> bool {
+    let (sub, key) = (sub.to_lowercase(), key.to_lowercase());
+    sub == key
+        || sub
+            .strip_prefix(&key)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
 /// The footprint plus the program's own uninstall entry, which a scan of an
 /// installed program leaves out.
 fn with_own_entry(mut footprint: ScanReport, target: &ScanTarget) -> ScanReport {
@@ -674,7 +706,7 @@ fn at_level(report: &ScanReport, level: Confidence) -> Vec<Leftover> {
     report
         .items
         .iter()
-        .filter(|l| l.confidence <= level)
+        .filter(|l| l.confidence <= level && l.protected.is_none())
         .cloned()
         .collect()
 }
@@ -1387,12 +1419,82 @@ mod tests {
         items
     }
 
+    /// The program's own key, shown and chosen, and a value below it found at High once the shortcut is gone.
+    fn shown_key() -> Leftover {
+        Leftover::reg_key(
+            Hive::CurrentUser,
+            r"Software\ExamplePlayer",
+            Confidence::High,
+            "named like the program",
+        )
+    }
+
     #[test]
-    fn what_shows_only_once_its_file_is_gone_goes_in_one_more_pass() {
+    fn what_appears_under_a_key_shown_but_not_chosen_is_named_and_left() {
+        let mut items = with_shortcut();
+        let mut shared = shown_key();
+        shared.confidence = Confidence::Medium;
+        items.push(shared);
+        let pc = FakePc::new(items);
+        pc.shows_once_gone
+            .borrow_mut()
+            .push((SHORTCUT.to_string(), history("35")));
+        let p = program(Hive::CurrentUser);
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &opts(Confidence::High));
+        assert!(
+            pc.calls().iter().all(|c| !c.contains("more")),
+            "{:?}",
+            pc.calls()
+        );
+        assert!(!out.complete());
+    }
+
+    fn history(name: &str) -> Leftover {
+        Leftover::reg_value(
+            Hive::CurrentUser,
+            r"Software\ExamplePlayer\History",
+            name,
+            Confidence::High,
+            "names a file of the program",
+        )
+    }
+
+    fn with_shortcut_and_key() -> Vec<Leftover> {
+        let mut items = with_shortcut();
+        items.push(shown_key());
+        items
+    }
+
+    #[test]
+    fn what_appears_outside_a_key_shown_before_is_named_and_left() {
         let pc = FakePc::new(with_shortcut());
         pc.shows_once_gone
             .borrow_mut()
             .push((SHORTCUT.to_string(), record("35")));
+        let p = program(Hive::CurrentUser);
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &opts(Confidence::High));
+        assert!(
+            pc.calls().iter().all(|c| !c.contains("more")),
+            "{:?}",
+            pc.calls()
+        );
+        assert!(!out.complete());
+        let left: Vec<&str> = out
+            .verdict
+            .remaining
+            .iter()
+            .map(|l| l.path.as_str())
+            .collect();
+        assert_eq!(left, [record("35").path.as_str()]);
+        assert_eq!(out.selected.len(), 3);
+    }
+
+    #[test]
+    fn what_shows_only_once_its_file_is_gone_goes_in_one_more_pass() {
+        let pc = FakePc::new(with_shortcut_and_key());
+        pc.shows_once_gone
+            .borrow_mut()
+            .push((SHORTCUT.to_string(), history("35")));
         let p = program(Hive::CurrentUser);
         let out = remove_completely(&pc, &p, &target(), &plan(false), &opts(Confidence::High));
         assert_eq!(
@@ -1400,7 +1502,7 @@ mod tests {
             [
                 "scan true",
                 "close 100",
-                "remove 3",
+                "remove 4",
                 "scan false",
                 "remove 1 more into backup 1",
                 "scan false"
@@ -1409,16 +1511,20 @@ mod tests {
         assert!(out.complete(), "{out:?}");
         // One removal, one backup, counted together.
         let removal = out.removal.as_ref().unwrap();
-        assert_eq!((removal.attempted, removal.deleted), (4, 4));
+        assert_eq!((removal.attempted, removal.deleted), (5, 5));
         assert_eq!(removal.backup_name.as_deref(), Some("backup 1"));
-        assert_eq!(out.selected.len(), 4);
-        assert!(out.report.items.iter().any(|l| l.path == record("35").path));
+        assert_eq!(out.selected.len(), 5);
+        assert!(out
+            .report
+            .items
+            .iter()
+            .any(|l| l.path == history("35").path));
     }
 
     #[test]
     fn there_is_never_a_third_pass() {
-        let pc = FakePc::new(with_shortcut());
-        let (first, second) = (record("35"), record("36"));
+        let pc = FakePc::new(with_shortcut_and_key());
+        let (first, second) = (history("35"), history("36"));
         pc.shows_once_gone.borrow_mut().extend([
             (SHORTCUT.to_string(), first.clone()),
             (first.path.clone(), second.clone()),
@@ -1641,6 +1747,8 @@ mod tests {
             is_msi,
             source: "UninstallString".to_string(),
             unattended: is_msi,
+            folders: Vec::new(),
+            program: None,
         }
     }
 

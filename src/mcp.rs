@@ -2095,4 +2095,48 @@ mod tests {
         assert!(!machine.contains("make_backups: true"));
         assert!(!machine.contains("make_backups: false"));
     }
+
+    #[test]
+    fn the_assistant_has_no_way_to_change_the_protected_list() {
+        for (file, source) in [
+            ("mcp.rs", include_str!("mcp.rs")),
+            ("mcp/machine.rs", include_str!("mcp/machine.rs")),
+        ] {
+            let body = source.split("#[cfg(test)]").next().unwrap();
+            for call in [
+                concat!("protect::", "save"),
+                concat!("save", "_to("),
+                concat!("try", "_add("),
+                concat!("protected", ".remove("),
+                concat!("protected", ".add("),
+                concat!("protect", "::file_path"),
+            ] {
+                assert!(!body.contains(call), "{file} can change the list: {call}");
+            }
+        }
+        // The stop names the entry and leaves it to the user; it asks no one to change the list.
+        let root = crate::backup::TestDir::new("oxidize_mcp_protect_stop_test");
+        let keep = root.join(r"Lumen\Projects");
+        std::fs::create_dir_all(&keep).unwrap();
+        let list = root.join(r"list\Oxidize\protected.txt");
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::fs::write(&list, keep.display().to_string()).unwrap();
+        crate::clean::protect::use_test_list(&list);
+        let stop = crate::uninstall::protected_stop(&[root.join("Lumen")]).expect("a stop");
+        let text = stop.0.to_lowercase();
+        assert!(
+            text.contains(&keep.display().to_string().to_lowercase()),
+            "{text}"
+        );
+        for words in [
+            "protected.txt",
+            "remove it",
+            "take it off",
+            "edit",
+            "delete the entry",
+            "unprotect",
+        ] {
+            assert!(!text.contains(words), "{words} in {text}");
+        }
+    }
 }

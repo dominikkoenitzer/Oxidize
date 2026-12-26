@@ -20,7 +20,7 @@ use anyhow::{bail, Context, Result};
 use crate::backup::BackupSession;
 use crate::model::{Leftover, LeftoverKind};
 use crate::scanner;
-use crate::{registry, system};
+use crate::{clean, registry, system};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SafetyContext {
@@ -430,12 +430,16 @@ pub fn remove_leftovers_into(
     if ctx.dry_run {
         outcome.dry_run = true;
         outcome.attempted = items.len();
+        // What the protected list keeps is shown as kept, never as going.
         outcome.items = items
             .iter()
             .map(|l| ItemOutcome {
                 path: l.path.clone(),
                 kind: l.kind,
-                status: ItemStatus::WouldRemove,
+                status: match protected_reason(l) {
+                    Some(why) => ItemStatus::Failed(why),
+                    None => ItemStatus::WouldRemove,
+                },
             })
             .collect();
         (outcome.emptied_parents, outcome.emptied_keys) =
@@ -467,6 +471,9 @@ pub fn remove_leftovers_into(
         Vec::new()
     };
 
+    // Only what a look right before the removal foresees as emptied goes after
+    // it: that is what the dry run and the question showed.
+    let (foreseen_folders, foreseen_keys) = would_empty(items, ctx.keep_emptied_parents);
     let mut removed_fs: Vec<PathBuf> = Vec::new();
     let mut removed_keys: Vec<(crate::model::Hive, String)> = Vec::new();
     for item in items {
@@ -506,7 +513,11 @@ pub fn remove_leftovers_into(
     // empty folder needs no backup; it is recorded so restore recreates it.
     for p in removed_fs {
         if let Some(parent) = p.parent() {
-            if may_remove_emptied(parent) && std::fs::remove_dir(parent).is_ok() {
+            if foreseen_folders.iter().any(|f| f == parent)
+                && may_remove_emptied(parent)
+                && clean::protect::refusal(parent, false).is_none()
+                && std::fs::remove_dir(parent).is_ok()
+            {
                 outcome.emptied_parents.push(parent.to_path_buf());
             }
         }
@@ -515,7 +526,11 @@ pub fn remove_leftovers_into(
     // The same for a vendor key that held nothing but this product. The
     // product's own .reg backup recreates the parent on restore.
     for (hive, subpath) in removed_keys {
-        if let Some(parent) = empty_vendor_key(hive, &subpath) {
+        let foreseen = |parent: &String| {
+            let name = format!("{}\\{}", hive.short_name(), parent);
+            foreseen_keys.iter().any(|k| k.eq_ignore_ascii_case(&name))
+        };
+        if let Some(parent) = empty_vendor_key(hive, &subpath).filter(foreseen) {
             if registry::delete_key_tree(hive, &parent).is_ok() {
                 outcome
                     .emptied_keys
@@ -571,6 +586,7 @@ fn would_empty_folders(items: &[Leftover], user_files: &[PathBuf]) -> Vec<PathBu
         let emptied = std::fs::read_dir(parent)
             .is_ok_and(|entries| entries.flatten().all(|e| going.contains(&key(&e.path()))));
         if emptied
+            && clean::protect::refusal(parent, false).is_none()
             && !scanner::is_protected_path(parent)
             && !scanner::path_within_shared_dir(parent)
             && !scanner::within_any(parent, user_files)
@@ -646,6 +662,18 @@ fn empty_vendor_key(hive: crate::model::Hive, subpath: &str) -> Option<String> {
     registry::key_is_empty(hive, parent).then(|| parent.to_string())
 }
 
+/// Why the protected list keeps a file or folder item, read now; None for any other kind.
+pub fn protected_reason(item: &Leftover) -> Option<String> {
+    if !matches!(item.kind, LeftoverKind::File | LeftoverKind::Directory) {
+        return None;
+    }
+    let path = Path::new(&item.path);
+    if path.symlink_metadata().is_err() {
+        return None;
+    }
+    clean::protect::refusal(path, false)
+}
+
 /// Take back what the backup recorded for an item whose removal did not happen.
 fn forget_backup(session: Option<&mut BackupSession>, count: Option<usize>) {
     if let (Some(s), Some(n)) = (session, count) {
@@ -713,6 +741,10 @@ fn remove_one(
             }
             if scanner::is_protected_path(&path) {
                 bail!("protected path");
+            }
+            // The user's protected list, read now, right before the removal.
+            if let Some(why) = clean::protect::refusal(&path, false) {
+                bail!(why);
             }
             match session {
                 Some(s) => {
@@ -1434,5 +1466,206 @@ mod tests {
         for term in ["--", "os error", "("] {
             assert!(!words.contains(term), "{term} in {words}");
         }
+    }
+
+    /// Make `lines` this test thread's protected list, in a folder of `root`.
+    fn protected_list(root: &Path, lines: &[String]) -> PathBuf {
+        let file = root
+            .join("list")
+            .join("Oxidize")
+            .join(clean::protect::FILE_NAME);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, lines.join("\r\n")).unwrap();
+        clean::protect::use_test_list(&file);
+        file
+    }
+
+    fn folder_item(path: &Path, confidence: Confidence) -> Leftover {
+        Leftover::fs(
+            LeftoverKind::Directory,
+            path.to_path_buf(),
+            confidence,
+            "exact name, in the vendor's folder",
+            None,
+            false,
+        )
+    }
+
+    fn removal(dry_run: bool, make_backups: bool) -> SafetyContext {
+        SafetyContext {
+            dry_run,
+            make_backups,
+            keep_emptied_parents: false,
+        }
+    }
+
+    fn kept(outcome: &DeletionOutcome) -> bool {
+        outcome
+            .items
+            .iter()
+            .all(|i| matches!(&i.status, ItemStatus::Failed(why) if why.contains("protected")))
+    }
+
+    #[test]
+    fn a_listed_data_folder_is_kept_in_the_dry_run_and_for_real() {
+        let root = crate::backup::TestDir::new("oxidize_protect_data_folder_test");
+        let data = root.join(r"AppData\Brightway\Lumen");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("settings.ini"), "theme=dark").unwrap();
+        protected_list(&root, &[data.display().to_string()]);
+        // High as a forced or unattended removal takes it, and Medium as `--all` does.
+        for confidence in [Confidence::High, Confidence::Medium] {
+            let items = [folder_item(&data, confidence)];
+            let dry = remove_leftovers(&items, "Lumen", &removal(true, false)).unwrap();
+            assert!(kept(&dry), "{:?}", dry.items);
+            for backup in [false, true] {
+                let out = remove_leftovers(&items, "Lumen", &removal(false, backup)).unwrap();
+                assert!(kept(&out), "{:?}", out.items);
+                assert_eq!(out.deleted, 0);
+                assert!(data.join("settings.ini").exists());
+            }
+        }
+        // The vendor's folder holds it, so it does not go as a whole either.
+        let vendor = data.parent().unwrap().to_path_buf();
+        let out = remove_leftovers(
+            &[folder_item(&vendor, Confidence::High)],
+            "Lumen",
+            &removal(false, false),
+        )
+        .unwrap();
+        assert!(kept(&out), "{:?}", out.items);
+        assert!(data.join("settings.ini").exists());
+    }
+
+    #[test]
+    fn a_listed_file_keeps_the_folder_it_is_in() {
+        let root = crate::backup::TestDir::new("oxidize_protect_listed_file_test");
+        let cache = root.join(r"Lumen\Cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let file = cache.join("keep.db");
+        std::fs::write(&file, "mine").unwrap();
+        std::fs::write(cache.join("tmp.bin"), "x").unwrap();
+        protected_list(&root, &[file.display().to_string()]);
+        for dir in [cache.clone(), root.join("Lumen")] {
+            let out = remove_leftovers(
+                &[folder_item(&dir, Confidence::High)],
+                "Lumen",
+                &removal(false, false),
+            )
+            .unwrap();
+            assert!(kept(&out), "{:?}", out.items);
+        }
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn a_listed_folder_by_another_name_is_the_same_folder() {
+        let root = crate::backup::TestDir::new("oxidize_protect_junction_guard_test");
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("keep")).unwrap();
+        std::fs::write(real.join(r"keep\a.txt"), "mine").unwrap();
+        let link = root.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        // Listed by the junction's name in another case, removed by the real name, and the other way.
+        let by_link = link.join("KEEP").display().to_string();
+        let by_real = format!(r"\\?\{}", real.join("keep").display());
+        for (entry, gone) in [(by_link, real.join("keep")), (by_real, link.join("keep"))] {
+            protected_list(&root, std::slice::from_ref(&entry));
+            let out = remove_leftovers(
+                &[folder_item(&gone, Confidence::High)],
+                "Lumen",
+                &removal(false, false),
+            )
+            .unwrap();
+            assert!(kept(&out), "{entry}: {:?}", out.items);
+            assert!(real.join(r"keep\a.txt").exists());
+        }
+        // A link that leads to the listed folder takes nothing behind it.
+        let _ = remove_leftovers(
+            &[folder_item(&link, Confidence::High)],
+            "Lumen",
+            &removal(false, false),
+        );
+        assert!(real.join(r"keep\a.txt").exists());
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_used_keeps_every_file_and_says_why() {
+        let root = crate::backup::TestDir::new("oxidize_protect_unusable_test");
+        let other = root.join("Other");
+        for line in [
+            r"Work\Keep",
+            r"%OXIDIZE_PROTECT_NEVER_SET%\Keep",
+            r"C:\",
+            "C:Keep",
+            r"\\?\C:\",
+            r"C:\.",
+        ] {
+            std::fs::create_dir_all(&other).unwrap();
+            let file = protected_list(&root, &[line.to_string()]);
+            let out = remove_leftovers(
+                &[folder_item(&other, Confidence::High)],
+                "Lumen",
+                &removal(false, false),
+            )
+            .unwrap();
+            let ItemStatus::Failed(why) = &out.items[0].status else {
+                panic!("{line}: {:?}", out.items);
+            };
+            assert!(why.contains(&file.display().to_string()), "{why}");
+            assert!(other.exists(), "{line}");
+        }
+        // A missing list is an empty one: the folder goes.
+        clean::protect::use_test_list(&root.join(r"none\protected.txt"));
+        let out = remove_leftovers(
+            &[folder_item(&other, Confidence::High)],
+            "Lumen",
+            &removal(false, false),
+        )
+        .unwrap();
+        assert_eq!(out.deleted, 1, "{:?}", out.items);
+        assert!(!other.exists());
+    }
+
+    #[test]
+    fn a_folder_that_holds_a_listed_entry_is_not_emptied_away() {
+        let root = crate::backup::TestDir::new("oxidize_protect_emptied_test");
+        let vendor = root.join("Brightway");
+        let app = vendor.join("Lumen");
+        std::fs::create_dir_all(&app).unwrap();
+        // Listed, not made yet: the vendor's folder holds it all the same.
+        protected_list(&root, &[vendor.join("Later").display().to_string()]);
+        let out = remove_leftovers(
+            &[folder_item(&app, Confidence::High)],
+            "Lumen",
+            &removal(false, false),
+        )
+        .unwrap();
+        assert_eq!(out.deleted, 1, "{:?}", out.items);
+        assert!(out.emptied_parents.is_empty(), "{:?}", out.emptied_parents);
+        assert!(vendor.exists());
+        let (would, _) = would_empty(&[folder_item(&app, Confidence::High)], false);
+        assert!(would.is_empty());
+    }
+
+    #[test]
+    fn the_list_and_its_folder_are_kept_from_a_programs_removal() {
+        let root = crate::backup::TestDir::new("oxidize_protect_own_list_test");
+        let file = protected_list(&root, &[]);
+        let own = file.parent().unwrap().to_path_buf();
+        let out = remove_leftovers(
+            &[folder_item(&own, Confidence::High)],
+            "Oxidize",
+            &removal(false, false),
+        )
+        .unwrap();
+        assert!(kept(&out), "{:?}", out.items);
+        assert!(file.exists());
     }
 }

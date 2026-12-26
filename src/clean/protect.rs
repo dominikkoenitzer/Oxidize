@@ -11,6 +11,10 @@ use anyhow::{Context, Result};
 
 use crate::util;
 
+mod rule;
+
+pub use rule::FileId;
+
 /// The file name under `%LOCALAPPDATA%\Oxidize`.
 pub const FILE_NAME: &str = "protected.txt";
 
@@ -225,15 +229,259 @@ fn entry_and_key(entry: &str) -> Result<(&str, String), NotAdded> {
 }
 
 /// `%LOCALAPPDATA%\Oxidize\protected.txt`.
+#[cfg(not(test))]
 pub fn file_path() -> Result<PathBuf> {
     let local = crate::scanner::env_dir("LOCALAPPDATA")
         .context("LOCALAPPDATA is not set to a full path")?;
     Ok(local.join("Oxidize").join(FILE_NAME))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LIST: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The tests never read or write the user's own list: each test thread has
+/// its own, in a folder of the test run, missing until a test writes it.
+#[cfg(test)]
+pub fn file_path() -> Result<PathBuf> {
+    let set = TEST_LIST.with(|t| t.borrow().clone());
+    match set {
+        Some(path) => Ok(path),
+        None => {
+            let id = format!("{:?}", std::thread::current().id());
+            let id: String = id.chars().filter(|c| c.is_ascii_digit()).collect();
+            Ok(crate::backup::test_path(&format!("protect_list_{id}"))
+                .join("Oxidize")
+                .join(FILE_NAME))
+        }
+    }
+}
+
+/// Make `path` the list this test thread reads.
+#[cfg(test)]
+pub(crate) fn use_test_list(path: &Path) {
+    TEST_LIST.with(|t| *t.borrow_mut() = Some(path.to_path_buf()));
+}
+
 /// The user's list. A missing file is an empty list.
 pub fn load() -> Result<Protected> {
     load_from(&file_path()?)
+}
+
+/// The list as a removal reads it, at the moment of the removal. A missing
+/// file is an empty list. A file that cannot be read, or a line that names
+/// no folder (a variable that is not set, no drive letter, a whole drive),
+/// stops every removal; the error is one plain sentence naming the file.
+pub fn load_for_removal() -> Result<Protected> {
+    let path = file_path().context(
+        "Nothing is removed: where the protected list is cannot be told, as LOCALAPPDATA is not set",
+    )?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Protected::default()),
+        Err(e) => anyhow::bail!(
+            "Nothing is removed: the protected list {} cannot be read ({e}).",
+            path.display()
+        ),
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    for (n, line) in text.lines().enumerate() {
+        let entry = line.trim().trim_start_matches('\u{feff}').trim();
+        if entry.starts_with('#') || entry.trim_matches('"').trim().is_empty() {
+            continue;
+        }
+        let why = rule::bad_line(&util::expand_env_vars(entry.trim_matches('"').trim())).or(
+            match entry_and_key(entry) {
+                Err(NotAdded::DriveRoot) => Some("is a whole drive"),
+                Err(NotAdded::NotFullPath) => Some("is not a full path with a drive letter"),
+                _ => None,
+            },
+        );
+        if let Some(why) = why {
+            anyhow::bail!(
+                "Nothing is removed: line {} of the protected list {}, {entry}, {why}.",
+                n + 1,
+                path.display()
+            );
+        }
+    }
+    Ok(Protected::from_file_text(text))
+}
+
+/// `load_for_removal` with the list's own folder, which holds the list,
+/// listed too: for cleaning and for a program's files and leftovers.
+pub fn load_for_clean() -> Result<Protected> {
+    let mut list = load_for_removal()?;
+    if let Some(dir) = file_path().ok().as_deref().and_then(Path::parent) {
+        list.add(&dir.display().to_string());
+    }
+    Ok(list)
+}
+
+/// What the protected list says of removing a path, read at that moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Nothing listed is the path, inside it or holds it.
+    Free,
+    /// The entry, as written, that the path is, lies inside or holds.
+    Listed(String),
+    /// The path cannot be checked: one plain sentence says why.
+    Unsure(String),
+}
+
+/// Is removing `path` free of the protected list, read now? Every entry that
+/// exists is compared by volume and file id, so a junction, a link, a short
+/// name, another case, a `\\?\` form, a share of this PC, a `subst` drive or
+/// a mounted volume is the same folder; one that does not exist by its name.
+/// The list's own folder counts as listed, unless `own_backups`: Oxidize
+/// handling its backups folder, where only what the user listed counts.
+pub fn verdict(path: &Path, own_backups: bool) -> Verdict {
+    let list = match load_for_removal() {
+        Ok(list) => list,
+        Err(e) => return Verdict::Unsure(format!("{e:#}")),
+    };
+    let mut entries: Vec<String> = list.entries().to_vec();
+    if !own_backups {
+        if let Some(dir) = file_path().ok().as_deref().and_then(Path::parent) {
+            entries.push(dir.display().to_string());
+        }
+    }
+    verdict_among(path, &entries)
+}
+
+fn verdict_among(path: &Path, entries: &[String]) -> Verdict {
+    if entries.is_empty() {
+        return Verdict::Free;
+    }
+    let chain = match id_chain(path) {
+        Ok(chain) => Some(chain),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Verdict::Unsure(format!(
+                "{} is kept: it cannot be checked against the protected list ({e}).",
+                path.display()
+            ))
+        }
+    };
+    let key = key_of(path);
+    for written in entries {
+        let entry = PathBuf::from(util::expand_env_vars(
+            written.trim().trim_matches('"').trim(),
+        ));
+        let k = key_of(&entry);
+        if key == k || under(&key, &k) || under(&k, &key) {
+            return Verdict::Listed(written.clone());
+        }
+        match id_chain(&entry) {
+            Ok(theirs) => {
+                if chain
+                    .as_deref()
+                    .is_some_and(|c| rule::touches_by_id(c, &theirs))
+                {
+                    return Verdict::Listed(written.clone());
+                }
+            }
+            // Run as administrator, a `subst` or mapped drive of the user's session is not there.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !(crate::safety::is_elevated()
+                        && !crate::system::volume_available(&entry)) => {}
+            Err(e) => {
+                return Verdict::Unsure(format!(
+                    "{} is kept: the protected entry {written} cannot be checked ({e}).",
+                    path.display()
+                ))
+            }
+        }
+    }
+    Verdict::Free
+}
+
+/// Why removing `path` is refused, as one plain sentence; None when it is free.
+pub fn refusal(path: &Path, own_backups: bool) -> Option<String> {
+    match verdict(path, own_backups) {
+        Verdict::Free => None,
+        Verdict::Listed(entry) => Some(format!(
+            "{} is kept: it is on the protected list, inside an entry of it or holds one ({entry}).",
+            path.display()
+        )),
+        Verdict::Unsure(why) => Some(why),
+    }
+}
+
+/// The entries of the list that exist now, by their ids, to see after an
+/// uninstaller which of them it took. An unusable list is an error.
+pub fn existing_entries() -> Result<Vec<(String, rule::FileId)>> {
+    let list = load_for_removal()?;
+    Ok(list
+        .entries()
+        .iter()
+        .filter_map(|written| {
+            let path = PathBuf::from(util::expand_env_vars(
+                written.trim().trim_matches('"').trim(),
+            ));
+            file_id(&path).ok().map(|id| (written.clone(), id))
+        })
+        .collect())
+}
+
+/// Those of `before` that are gone now, or are another file by that name.
+pub fn gone_since(before: &[(String, rule::FileId)]) -> Vec<String> {
+    before
+        .iter()
+        .filter(|(written, id)| {
+            let path = PathBuf::from(util::expand_env_vars(
+                written.trim().trim_matches('"').trim(),
+            ));
+            file_id(&path).ok() != Some(*id)
+        })
+        .map(|(written, _)| written.clone())
+        .collect()
+}
+
+/// The ids of `p` and of each folder above it that can be read, nearest first.
+fn id_chain(p: &Path) -> std::io::Result<Vec<rule::FileId>> {
+    let full = std::path::absolute(p)?;
+    let mut chain = vec![file_id(&full)?];
+    let mut at = full.parent();
+    while let Some(dir) = at {
+        if let Ok(id) = file_id(dir) {
+            chain.push(id);
+        }
+        at = dir.parent();
+    }
+    Ok(chain)
+}
+
+/// The volume serial number and file index of what `p` names, links followed.
+#[cfg(windows)]
+fn file_id(p: &Path) -> std::io::Result<rule::FileId> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(p)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((info.dwVolumeSerialNumber, index))
+}
+
+#[cfg(not(windows))]
+fn file_id(p: &Path) -> std::io::Result<rule::FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(p)?;
+    Ok((meta.dev() as u32, meta.ino()))
 }
 
 pub fn load_from(path: &Path) -> Result<Protected> {
@@ -306,10 +554,15 @@ fn local_admin_share(s: &str, computer: Option<&str>) -> Option<String> {
 }
 
 /// `path` with the real name of its deepest existing part, and the rest
-/// as written.
+/// as written. Only a part that is not there is passed over; a part that
+/// cannot be read for another reason ends the walk with the name as written,
+/// and `verdict` counts such a path as one it cannot check.
 fn real_name(path: &Path) -> PathBuf {
-    if let Ok(real) = std::fs::canonicalize(path) {
-        return real;
+    let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    match std::fs::canonicalize(path) {
+        Ok(real) => return real,
+        Err(e) if !missing(&e) => return path.to_path_buf(),
+        Err(_) => {}
     }
     let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
     let mut at = path;
@@ -318,8 +571,10 @@ fn real_name(path: &Path) -> PathBuf {
             Some(name) => rest.push(name),
             None => break,
         }
-        if let Ok(real) = std::fs::canonicalize(parent) {
-            return rest.iter().rev().fold(real, |p, part| p.join(part));
+        match std::fs::canonicalize(parent) {
+            Ok(real) => return rest.iter().rev().fold(real, |p, part| p.join(part)),
+            Err(e) if !missing(&e) => break,
+            Err(_) => {}
         }
         at = parent;
     }

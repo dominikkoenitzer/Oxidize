@@ -82,6 +82,20 @@ them where they are.
 whether that path is on it or inside a folder that is, and which entry
 covers it.
 
+The list holds for uninstalls as well: a program's files and leftovers, the
+second scan after its uninstaller, orphans and a removal an assistant asks
+for never take a listed folder or file, one inside it or a folder that holds
+one, forced or not. The list is read again right before each removal, and a
+folder reached by another name, through a junction or a link, is the same
+folder. If the list cannot be read, or a line of it is not a full path, a
+variable in it is not set or it names a whole drive, nothing is removed and
+the run says which line of which file. Before a program's own uninstaller
+runs, its install folder and data folders are checked: if one holds a listed
+entry, the uninstaller does not start, and what happens to the entry is
+yours to decide. A listed folder the uninstaller deletes anyway is named
+afterwards. The list file and its folder are kept the same way. Registry
+keys, services and tasks are not on the list.
+
 Oxidize never cleans the registry, prefetch files, `WinSxS` or
 `C:\Windows\Installer` directly, cookies, passwords or history, and it does
 not wipe free space.

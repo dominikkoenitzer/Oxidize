@@ -157,7 +157,7 @@ pub(crate) fn list_rows(
 ) -> Result<Vec<Listed>> {
     let mut rows: Vec<Listed> = Vec::new();
     if !args.store {
-        rows.extend(programs.into_iter().map(Listed::Program));
+        rows.extend(programs.into_iter().map(|p| Listed::Program(p.into())));
     }
     match packages {
         Ok(packages) => rows.extend(store_rows(&packages, args.system)),
@@ -181,13 +181,40 @@ pub(crate) fn list_rows(
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(crate) enum Listed {
-    Program(Program),
+    Program(ListedProgram),
     Store {
         #[serde(flatten)]
         package: Package,
         /// Why the guard keeps the app, `None` when it may go.
         protected: Option<Refusal>,
     },
+}
+
+/// A program as `list` prints it: its fields, and the id that picks this one
+/// entry where another has the same registry id, as `HKCU\ID`.
+#[derive(Debug, Serialize)]
+pub(crate) struct ListedProgram {
+    #[serde(flatten)]
+    program: Program,
+    qualified_id: String,
+}
+
+impl From<Program> for ListedProgram {
+    fn from(program: Program) -> Self {
+        let qualified_id = qualified_id(&program);
+        ListedProgram {
+            program,
+            qualified_id,
+        }
+    }
+}
+
+impl std::ops::Deref for ListedProgram {
+    type Target = Program;
+
+    fn deref(&self) -> &Program {
+        &self.program
+    }
 }
 
 impl Listed {
@@ -1279,6 +1306,17 @@ fn complete_json(
         json_out["would_close"] = json!(out.would_close);
         json_out["would_end"] = json!(out.would_end);
         json_out["would_remove"] = json!(out.selected);
+        // What goes because the removal leaves it empty, in new fields.
+        let (folders, keys) = out
+            .removal
+            .as_ref()
+            .map(|o| (o.emptied_parents.clone(), o.emptied_keys.clone()))
+            .unwrap_or_default();
+        json_out["would_empty_folders"] = json!(folders
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>());
+        json_out["would_empty_keys"] = json!(keys);
     } else {
         json_out["closed"] = json!(out.closed);
         json_out["uninstaller"] = match (&out.vendor, &out.uninstaller) {
@@ -1464,14 +1502,15 @@ impl complete::Pc for CliPc<'_> {
             });
         }
         if self.g.dry_run {
-            // The list above already says what would go and why.
+            // The list above says what would go and why; the folders and keys it empties come after it.
             let outcome = safety::remove_leftovers(items, label, &self.g.safety())?;
             if !self.g.json {
+                let emptied = print_emptied(&outcome.emptied_parents, &outcome.emptied_keys);
                 println!();
                 println!(
                     "{}",
                     term::dim(&would_remove_line(
-                        &plural(items.len(), "item", "items"),
+                        &plural(items.len() + emptied, "item", "items"),
                         self.g.backup
                     ))
                 );
@@ -1954,9 +1993,23 @@ pub(crate) fn remove_package(
     if let Err(reason) = package_guard(app, &installed) {
         bail!("{}", kept(app, &reason));
     }
+    // Windows deletes the app's own data folder with it; a listed entry there stops it.
+    let data = crate::scanner::env_dir("LOCALAPPDATA")
+        .and_then(|local| crate::packages::data_folder(&local, &app.family_name));
+    let folders: Vec<PathBuf> = data.into_iter().collect();
+    if let Some(stop) = uninstall::protected_stop(&folders) {
+        return Err(stop.into());
+    }
+    let listed = clean::protect::existing_entries()
+        .map_err(|e| uninstall::ProtectedStop(format!("The app was not removed: {e:#}")))?;
     // Only an app that may go is closed, and one that stays keeps it.
     before()?;
-    store.remove(app)
+    let outcome = store.remove(app)?;
+    let gone = clean::protect::gone_since(&listed);
+    if !gone.is_empty() {
+        return Err(uninstall::ProtectedGone(gone).into());
+    }
+    Ok(outcome)
 }
 
 /// Whether Windows may bring a removed app back: it is provisioned for new
@@ -2464,7 +2517,7 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
     if args.traces {
         return cmd_clean_traces(g);
     }
-    let protected = clean::protect::load()?;
+    let protected = clean::protect::load_for_clean()?;
     if !g.json {
         term::info("Analysing...");
     }
@@ -2557,7 +2610,7 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
 /// `oxidize clean --traces`: show the usage traces, or clear them with
 /// `--yes`.
 fn cmd_clean_traces(g: &Global) -> Result<()> {
-    let protected = clean::protect::load()?;
+    let protected = clean::protect::load_for_clean()?;
     let places = traces::TracePlaces::this_pc();
     let shell = traces::shell_for(&places);
     let run = g.yes && !g.dry_run;
@@ -3125,7 +3178,7 @@ pub(crate) fn selected_leftovers(report: &ScanReport, levels: &LevelOpts) -> Vec
     let threshold = levels.threshold();
     report
         .all()
-        .filter(|l| l.confidence <= threshold)
+        .filter(|l| l.confidence <= threshold && l.protected.is_none())
         .cloned()
         .collect()
 }
@@ -3181,11 +3234,12 @@ fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<Deleti
             for item in &outcome.items {
                 println!("{}", item_line(item));
             }
+            let emptied = print_emptied(&outcome.emptied_parents, &outcome.emptied_keys);
             println!();
             println!(
                 "{}",
                 term::dim(&would_remove_line(
-                    &plural(selected.len(), "item", "items"),
+                    &plural(selected.len() + emptied, "item", "items"),
                     g.backup
                 ))
             );
@@ -3193,18 +3247,22 @@ fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<Deleti
         return Ok(outcome);
     }
 
+    // The folders and keys the removal empties go too, so the question names them.
+    let (folders, keys) = safety::would_empty(selected, ctx.keep_emptied_parents);
+    let mut emptied = 0;
     if !g.json {
+        emptied = print_emptied(&folders, &keys);
         println!();
     }
     let question = if ctx.make_backups {
         format!(
             "Remove {}? Backups are kept for restore.",
-            plural(selected.len(), "item", "items")
+            plural(selected.len() + emptied, "item", "items")
         )
     } else {
         format!(
             "Remove {} permanently?",
-            plural(selected.len(), "item", "items")
+            plural(selected.len() + emptied, "item", "items")
         )
     };
     // Enter means yes while a backup is kept, and no when it is not.
@@ -3220,6 +3278,19 @@ fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<Deleti
         print_outcome(&outcome);
     }
     Ok(outcome)
+}
+
+/// Name each folder and key that goes because the removal leaves it empty,
+/// before anything goes. Says how many there are.
+fn print_emptied(folders: &[PathBuf], keys: &[String]) -> usize {
+    let verb = term::dim("would remove");
+    for p in folders {
+        println!("  {verb}  {}  {}", p.display(), term::dim("emptied folder"));
+    }
+    for k in keys {
+        println!("  {verb}  {k}  {}", term::dim("emptied key"));
+    }
+    folders.len() + keys.len()
 }
 
 /// One item of a removal as a line of output.
@@ -3433,7 +3504,7 @@ pub(crate) fn resolve_any<'a>(
 /// A program's id with its hive and view before it, the form that picks one
 /// of several entries with the same id: `HKCU\Lumen_is1`, `HKLM\Lumen_is1`,
 /// `HKLM\WOW6432Node\Lumen_is1` for the 32-bit view.
-pub(crate) fn qualified_id(p: &Program) -> String {
+pub fn qualified_id(p: &Program) -> String {
     let view = match p.source.view {
         crate::model::RegistryView::Native64 => "",
         crate::model::RegistryView::Wow6432 => "WOW6432Node\\",
@@ -4414,6 +4485,34 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_as_json_names_the_folders_and_keys_it_would_empty() {
+        let p = program(
+            "Example Player",
+            "example-player",
+            Some(r"C:\x\uninstall.exe"),
+        );
+        let plan = uninstall::plan(&p, true).unwrap();
+        let mut out = outcome(true);
+        out.removal = Some(DeletionOutcome {
+            dry_run: true,
+            emptied_parents: vec![PathBuf::from(r"C:\Users\me\AppData\Local\Example")],
+            emptied_keys: vec![r"HKCU\SOFTWARE\Example".to_string()],
+            ..DeletionOutcome::default()
+        });
+        let j = complete_json(&p, &plan, &out, Confidence::High, true);
+        assert_eq!(
+            j["would_empty_folders"][0],
+            r"C:\Users\me\AppData\Local\Example"
+        );
+        assert_eq!(j["would_empty_keys"][0], r"HKCU\SOFTWARE\Example");
+        // The existing fields stay as they were.
+        assert_eq!(
+            j["would_remove"][0]["path"],
+            r"C:\Users\me\AppData\Local\ExamplePlayer"
+        );
+    }
+
+    #[test]
     fn a_process_to_be_ended_is_named_in_the_plan_the_dry_run_and_the_result() {
         let p = program(
             "Example Player",
@@ -5131,12 +5230,55 @@ mod tests {
     fn a_listed_program_keeps_its_json_and_gains_a_kind_in_front() {
         let p = program("Belko", "BelkoSoftware Belko-Browser", Some("x.exe"));
         let before = serde_json::to_string_pretty(&p).unwrap();
-        let listed = serde_json::to_string_pretty(&Listed::Program(p)).unwrap();
+        let picked = qualified_id(&p);
+        let listed = serde_json::to_string_pretty(&Listed::Program(p.into())).unwrap();
         assert!(
             listed.starts_with("{\n  \"kind\": \"program\",\n"),
             "{listed}"
         );
-        assert_eq!(listed.replacen("\n  \"kind\": \"program\",", "", 1), before);
+        let added = format!(
+            ",\n  \"qualified_id\": {}",
+            serde_json::to_string(&picked).unwrap()
+        );
+        let listed = listed.replacen("\n  \"kind\": \"program\",", "", 1);
+        assert_eq!(listed.replacen(&added, "", 1), before);
+    }
+
+    #[test]
+    fn two_copies_with_one_id_are_listed_with_the_id_that_picks_each() {
+        let mut machine = program("Lumen", "Lumen_is1", Some("x.exe"));
+        machine.source = RegistrySource::new(Hive::LocalMachine, RegistryView::Native64);
+        let mut wow = machine.clone();
+        wow.source = RegistrySource::new(Hive::LocalMachine, RegistryView::Wow6432);
+        let mut user = machine.clone();
+        user.source = RegistrySource::new(Hive::CurrentUser, RegistryView::Native64);
+        let rows = list_rows(
+            vec![machine, wow, user],
+            Ok(Vec::new()),
+            &ListArgs {
+                filter: None,
+                system: false,
+                store: false,
+                sort: crate::cli::SortKey::Name,
+            },
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::to_value(&rows).unwrap();
+        let mut ids: Vec<&str> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["qualified_id"].as_str().unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            [
+                r"HKCU\Lumen_is1",
+                r"HKLM\Lumen_is1",
+                r"HKLM\WOW6432Node\Lumen_is1"
+            ]
+        );
     }
 
     #[test]
@@ -5212,7 +5354,7 @@ mod tests {
 
     #[test]
     fn programs_and_store_apps_sort_filter_and_count_together() {
-        let mut rows = vec![Listed::Program(program("Zinnia", "Zinnia", None))];
+        let mut rows = vec![Listed::Program(program("Zinnia", "Zinnia", None).into())];
         rows.extend(store_rows(
             &FakePackageStore::new(vec![
                 package("Vendor.Notes", "Notes"),
@@ -5222,7 +5364,7 @@ mod tests {
             .unwrap(),
             false,
         ));
-        rows.push(Listed::Program(program("belko", "belko", None)));
+        rows.push(Listed::Program(program("belko", "belko", None).into()));
         sort_rows(&mut rows, SortKey::Name);
         assert_eq!(
             row_names(&rows),
