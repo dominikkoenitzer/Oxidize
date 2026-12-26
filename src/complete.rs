@@ -403,6 +403,8 @@ pub struct Outcome {
     pub error_chain: Option<String>,
     /// The backup refusal that stopped the removal, for the window to word.
     pub refused: Option<BackupRefused>,
+    /// How the run ended for what runs after it: a listed entry gone or a wait that ran out ends a batch.
+    pub end: crate::uninstall::End,
     pub seconds: f64,
 }
 
@@ -470,6 +472,7 @@ pub fn remove_completely(
         error: None,
         error_chain: None,
         refused: None,
+        end: crate::uninstall::End::Ran,
         seconds: 0.0,
     };
 
@@ -654,6 +657,7 @@ fn set_error(out: &mut Outcome, e: &anyhow::Error) {
     let chain = format!("{e:#}");
     out.error_chain = (chain != plain).then_some(chain);
     out.error = Some(plain);
+    out.end = crate::uninstall::end_of(e);
 }
 
 /// The High items of `rescan` that the scan the removal worked from did not
@@ -1717,6 +1721,7 @@ mod tests {
             Some("was still running after 60 s")
         );
         assert_eq!(out.error.as_deref(), Some(crate::uninstall::STILL_RUNNING));
+        assert_eq!(out.end, crate::uninstall::End::StillRunning);
     }
 
     #[test]
@@ -1736,6 +1741,7 @@ mod tests {
         assert!(error.contains(&keep.display().to_string()), "{error}");
         assert!(error.contains("protected list"), "{error}");
         assert!(!out.complete());
+        assert_eq!(out.end, crate::uninstall::End::ListedGone);
     }
 
     #[test]
@@ -1783,6 +1789,7 @@ mod tests {
         assert_eq!(pc.calls(), ["scan true", "close 100", "uninstall"]);
         assert!(out.removal.is_none(), "{out:?}");
         assert_eq!(out.error.as_deref(), Some(crate::uninstall::STILL_RUNNING));
+        assert_eq!(out.end, crate::uninstall::End::StillRunning);
         assert!(!out.complete());
     }
 

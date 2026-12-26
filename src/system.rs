@@ -57,6 +57,7 @@ pub enum Known {
     Windows,
     Profile,
     LocalAppData,
+    ProgramData,
 }
 
 /// Where Windows says `which` is, whatever the environment says. None when
@@ -69,6 +70,7 @@ pub fn known_folder(which: Known) -> Option<PathBuf> {
             Known::Windows => FOLDERID_Windows,
             Known::Profile => FOLDERID_Profile,
             Known::LocalAppData => FOLDERID_LocalAppData,
+            Known::ProgramData => FOLDERID_ProgramData,
         };
         known_path(&id)
     }
@@ -951,21 +953,31 @@ pub fn running_exes() -> Vec<PathBuf> {
     out
 }
 
-/// Every running process: its id, the id of the one that started it, and its image when known.
-pub fn process_tree() -> Vec<(u32, Option<u32>, Option<PathBuf>)> {
-    let Some(sys) = process_table() else {
-        return Vec::new();
-    };
-    sys.processes()
+/// A running process.
+pub struct Process {
+    pub pid: u32,
+    /// The process that started it.
+    pub parent: Option<u32>,
+    /// Its image, when it can be read.
+    pub exe: Option<PathBuf>,
+    /// When it started, in seconds since 1970; 0 when that cannot be read.
+    pub start: u64,
+}
+
+/// Every running process. None when the list cannot be read: no list could be set up, or the one read lacks this process, which always runs.
+pub fn process_tree() -> Option<Vec<Process>> {
+    let sys = process_table()?;
+    let tree: Vec<_> = sys
+        .processes()
         .iter()
-        .map(|(pid, p)| {
-            (
-                pid.as_u32(),
-                p.parent().map(|parent| parent.as_u32()),
-                p.exe().map(Path::to_path_buf),
-            )
+        .map(|(pid, p)| Process {
+            pid: pid.as_u32(),
+            parent: p.parent().map(|parent| parent.as_u32()),
+            exe: p.exe().map(Path::to_path_buf),
+            start: p.start_time(),
         })
-        .collect()
+        .collect();
+    crate::uninstall::wait::was_read(tree.iter().map(|p| p.pid), std::process::id()).then_some(tree)
 }
 
 /// Every running process with a known image path.

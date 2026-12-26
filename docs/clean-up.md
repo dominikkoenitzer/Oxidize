@@ -74,10 +74,16 @@ come back.
 Folders you list in `%LOCALAPPDATA%\Oxidize\protected.txt`, one per line,
 are never cleaned, with everything in them, temp folders included. `%TEMP%`
 and other variables work in the list, and the Clean up tab edits it.
-A line that is not a full path once variables are expanded, or that names a
-whole drive, protects nothing; it stays in the file but not in the list.
-Lines starting with `#` are notes, and a save from the Clean up tab keeps
-them where they are.
+A line that is not a full path once variables are expanded, that holds a
+character Windows never allows in a path, such as `?` or `"`, or that names a
+whole drive, protects nothing, and it stops every removal and every cleaning
+until it is mended: the run, `oxidize protect` and the Clean up tab name the
+line. A line is a path as it stands, so ` # my note` behind a path is part of
+it and the line names another folder; only a line that starts with `#` is a
+note, and a save from the Clean up tab keeps notes where they are. When a
+line holds ` #` and names nothing that is there while the part before ` #`
+is, `oxidize protect` and the Clean up tab say so in one sentence for each
+such line; the line keeps its meaning.
 `oxidize protect` prints the list, and `oxidize protect --check <path>` says
 whether that path is on it or inside a folder that is, and which entry
 covers it.

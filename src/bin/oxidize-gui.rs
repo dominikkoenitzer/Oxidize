@@ -160,6 +160,8 @@ enum Msg {
         still_installed: bool,
     },
     Removed(DeletionOutcome),
+    /// The dry run of an uninstaller ended; its line.
+    UninstallDryRun(String),
     /// A complete removal ended.
     Completed {
         program: Program,
@@ -306,6 +308,8 @@ struct OxidizeApp {
     scan_program: fn(&Program) -> ScanReport,
     /// What a list reload runs on its worker thread; a test puts a stand-in here.
     read_programs: fn(bool) -> Vec<Program>,
+    /// What the dry run of an uninstaller reads on its worker thread; a test puts a stand-in here.
+    dry_run_refusal: fn(&uninstall::UninstallPlan) -> Option<String>,
 }
 
 /// Finds the backup by name and puts it back, or only checks it in a dry run.
@@ -327,6 +331,14 @@ fn scan_program(program: &Program) -> ScanReport {
     let target = scanner::build_target_with(program, &snap);
     let installed = uninstall::still_installed(program);
     scanner::scan_with(&target, installed, &snap)
+}
+
+/// The line the dry run of an uninstaller ends with: the run's own sentence when its file or the protected list stops it.
+fn uninstall_dry_run_line(command: &str, refusal: Option<&str>) -> String {
+    match refusal {
+        Some(why) => format!("dry run: {why}"),
+        None => format!("dry run: would run {command}"),
+    }
 }
 
 impl OxidizeApp {
@@ -372,6 +384,7 @@ impl OxidizeApp {
             restore_backup,
             scan_program,
             read_programs: registry::enumerate_installed_programs,
+            dry_run_refusal: uninstall::dry_run_refusal,
         }
     }
 
@@ -536,6 +549,24 @@ impl OxidizeApp {
         });
     }
 
+    /// The dry run of an uninstaller, off the window's thread, since the protected list's look goes through its folders.
+    fn start_uninstall_dry_run(
+        &mut self,
+        ctx: &egui::Context,
+        program: &Program,
+        plan: uninstall::UninstallPlan,
+    ) {
+        self.status = format!(
+            "dry run: checking the protected list for {}...",
+            program.display_name
+        );
+        let dry_run_refusal = self.dry_run_refusal;
+        self.spawn(ctx, move || {
+            let refusal = dry_run_refusal(&plan);
+            Msg::UninstallDryRun(uninstall_dry_run_line(&plan.display(), refusal.as_deref()))
+        });
+    }
+
     fn start_remove(
         &mut self,
         ctx: &egui::Context,
@@ -625,11 +656,12 @@ impl OxidizeApp {
 
     /// The protected list as a clearing or cleaning reads it, right before it starts. When it cannot be used its sentence is shown instead, and nothing runs.
     fn list_for_clean(&mut self) -> Option<clean::protect::Protected> {
-        let read = match &self.cleanup.list_file {
-            Ok(file) => {
+        // This account's own list is the one a removal reads first; the signed-in user's, shown in the panel, holds beside it.
+        let read = match (&self.cleanup.own_file, &self.cleanup.list_file) {
+            (Some(file), _) | (None, Ok(file)) => {
                 clean::protect::load_for_clean_from(file).map_err(|e| util::plain_error(e.as_ref()))
             }
-            Err(e) => Err(e.clone()),
+            (None, Err(e)) => Err(e.clone()),
         };
         match read {
             Ok(list) => Some(list),
@@ -972,6 +1004,11 @@ impl OxidizeApp {
                     };
                     self.job_done();
                     self.reload_programs(ctx);
+                }
+                Msg::UninstallDryRun(line) => {
+                    self.log.push(line.clone());
+                    self.status = line;
+                    self.job_done();
                 }
                 Msg::Removed(outcome) => {
                     // As the removal ran, not as the setting reads now.
@@ -1682,11 +1719,7 @@ impl OxidizeApp {
                 Action::Uninstall(p) if self.confirm.is_none() => {
                     if self.dry_run {
                         match uninstall::plan(&p, self.silent) {
-                            Ok(plan) => {
-                                let line = format!("dry run: would run {}", plan.display());
-                                self.log.push(line.clone());
-                                self.status = line;
-                            }
+                            Ok(plan) => self.start_uninstall_dry_run(ctx, &p, plan),
                             Err(e) => {
                                 let line = format!(
                                     "Cannot uninstall {}: {}",
@@ -3909,6 +3942,8 @@ mod tests {
         let mut app = OxidizeApp::blank(cleanup::Cleanup::from_file(Ok(stand_in_list())));
         app.scan_program = stand_in_scan;
         app.read_programs = stand_in_programs;
+        // Neither its file nor the protected list keeps an uninstaller from starting.
+        app.dry_run_refusal = |_| None;
         app
     }
 
@@ -4810,6 +4845,7 @@ mod tests {
             error: None,
             error_chain: None,
             refused: None,
+            end: oxidize::uninstall::End::Ran,
             seconds: 4.2,
         }
     }
@@ -6091,10 +6127,78 @@ mod tests {
         let mut program = example_program();
         program.uninstall_string = Some(r"D:\Apps\Example\uninstall.exe".to_string());
         app.act(&ctx, Action::Uninstall(program));
+        for msg in wait_for_answers(&mut app, 1) {
+            app.tx.send(msg).unwrap();
+        }
+        app.drain_messages(&ctx);
         assert_eq!(
             app.status,
             r"dry run: would run D:\Apps\Example\uninstall.exe"
         );
+        assert!(!app.busy());
+    }
+
+    #[test]
+    fn a_dry_run_of_the_uninstaller_names_the_stop_of_the_protected_list() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.dry_run = true;
+        app.dry_run_refusal = |_| {
+            Some(
+                r"The uninstaller was not started: D:\Games holds or lies in D:\Games\Saves, which is on the protected list".to_string(),
+            )
+        };
+        let mut program = example_program();
+        program.uninstall_string = Some(r"D:\Games\uninstall.exe".to_string());
+        app.act(&ctx, Action::Uninstall(program));
+        // The look goes through folders, so it runs off the window's thread.
+        assert!(app.busy());
+        assert_eq!(
+            app.status,
+            "dry run: checking the protected list for Example Player..."
+        );
+        for msg in wait_for_answers(&mut app, 1) {
+            app.tx.send(msg).unwrap();
+        }
+        app.drain_messages(&ctx);
+        let line = r"dry run: The uninstaller was not started: D:\Games holds or lies in D:\Games\Saves, which is on the protected list";
+        assert_eq!(app.status, line);
+        assert_eq!(app.log.last().map(String::as_str), Some(line));
+        assert!(app.confirm.is_none());
+        assert!(!app.busy());
+        // Without a stop it says what it would run, as before.
+        assert_eq!(
+            uninstall_dry_run_line(r"D:\Games\uninstall.exe", None),
+            r"dry run: would run D:\Games\uninstall.exe"
+        );
+    }
+
+    #[test]
+    fn a_dry_run_of_an_uninstaller_whose_file_is_missing_says_so_as_the_run_does() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.dry_run = true;
+        // The real look: a missing file is told before the list would be read.
+        app.dry_run_refusal = uninstall::dry_run_refusal;
+        let gone = std::env::temp_dir()
+            .join("oxidize-dry-run-gone-uninstaller")
+            .join("uninstall.exe");
+        let mut program = example_program();
+        program.uninstall_string = Some(format!("\"{}\"", gone.display()));
+        app.act(&ctx, Action::Uninstall(program));
+        for msg in wait_for_answers(&mut app, 1) {
+            app.tx.send(msg).unwrap();
+        }
+        app.drain_messages(&ctx);
+        assert_eq!(
+            app.status,
+            format!(
+                "dry run: {}: {}",
+                uninstall::UNINSTALLER_MISSING,
+                gone.display()
+            )
+        );
+        assert!(app.confirm.is_none());
     }
 
     #[test]

@@ -368,6 +368,11 @@ impl Finding {
         for k in walk.kept {
             self.keep(k.reason, k.count, k.bytes);
         }
+        for note in walk.unsure {
+            if !self.notes.contains(&note) {
+                self.notes.push(note);
+            }
+        }
         match &mut self.work {
             Work::Files(groups) => groups.push((walk.candidates, rule)),
             other => *other = Work::Files(vec![(walk.candidates, rule)]),
@@ -801,6 +806,7 @@ pub fn analyse(places: &Places, opts: &Options) -> Analysis {
             .collect::<Vec<_>>()
     });
     findings.sort_by_key(|f| f.category);
+    say_once(findings.iter_mut().map(|f| &mut f.notes));
     Analysis {
         findings,
         elevated: opts.elevated,
@@ -1384,6 +1390,11 @@ pub fn clean(analysis: &Analysis, choice: &Choice, opts: &CleanOptions) -> Vec<C
                     for k in done.kept {
                         c.keep(k.reason, k.count, k.bytes);
                     }
+                    for note in done.unsure {
+                        if !c.notes.contains(&note) {
+                            c.notes.push(note);
+                        }
+                    }
                 }
             }
             Work::Bin(items) => {
@@ -1400,9 +1411,25 @@ pub fn clean(analysis: &Analysis, choice: &Choice, opts: &CleanOptions) -> Vec<C
         for k in &f.kept {
             c.keep(k.reason.clone(), k.count, k.bytes);
         }
+        let met: Vec<String> = f
+            .notes
+            .iter()
+            .filter(|n| protect::Checker::is_note(n) && !c.notes.contains(n))
+            .cloned()
+            .collect();
+        c.notes.extend(met);
         out.push(c);
     }
+    say_once(out.iter_mut().map(|c| &mut c.notes));
     out
+}
+
+/// Each note on an entry of the list that cannot be checked once per run, where it is met first.
+fn say_once<'a>(notes: impl Iterator<Item = &'a mut Vec<String>>) {
+    let mut said = std::collections::HashSet::new();
+    for n in notes {
+        n.retain(|note| !protect::Checker::is_note(note) || said.insert(note.clone()));
+    }
 }
 
 fn run_tool(f: &Finding, dir: Option<&Path>, c: &mut Cleaned, opts: &CleanOptions) {

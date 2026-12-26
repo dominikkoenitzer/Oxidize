@@ -225,6 +225,55 @@ fn name_words(name: &str) -> Vec<String> {
         .collect()
 }
 
+/// The words of a name as a copy of the same maker's is read (see `kin_twin`): `name_words` with 64-bit in Chinese as `x64`, Uzbek whole, a phrase of `JOINED` or "SP 1" as one word, and the word for language after a language left out.
+fn kin_words(name: &str) -> Vec<String> {
+    let mut lower = fold(name);
+    for (bits, arch) in [
+        ("64 位元", " x64 "),
+        ("32 位元", " x86 "),
+        ("64位元", " x64 "),
+        ("32位元", " x86 "),
+        ("64 位", " x64 "),
+        ("32 位", " x86 "),
+        ("64位", " x64 "),
+        ("32位", " x86 "),
+    ] {
+        lower = lower.replace(bits, arch);
+    }
+    // Uzbek written with an apostrophe of punctuation, which would cut it in two.
+    for mark in ['\'', '\u{2018}', '\u{2019}', '\u{2bc}', '`'] {
+        lower = lower.replace(&format!("o{mark}zbek"), "o\u{2bb}zbek");
+    }
+    let mut words = name_words(&lower);
+    let mut i = 0;
+    while i + 1 < words.len() {
+        let pair = (words[i].as_str(), words[i + 1].as_str());
+        let numbered = pair.0 == "sp" && pair.1.chars().all(|c| c.is_ascii_digit());
+        if JOINED.contains(&pair) || numbered {
+            let next = words.remove(i + 1);
+            words[i].push_str(&next);
+        } else if LANGUAGE_FILLERS.contains(&pair.1) && is_any_language(pair.0) {
+            words.remove(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+    words
+}
+
+/// Two words that name a copy only together, read as one: "Service Pack" is `servicepack`, while "Lumen Service" or "Lumen License Server" stays a program of its own.
+const JOINED: &[(&str, &str)] = &[
+    ("service", "pack"),
+    ("maintenance", "release"),
+    ("open", "source"),
+    ("site", "license"),
+    ("site", "licence"),
+    ("hot", "fix"),
+];
+
+/// The word for language after a language's name: "Azərbaycan dili", "Монгол хэл".
+const LANGUAGE_FILLERS: &[&str] = &["dili", "хэл"];
+
 /// The words without the publisher's, unless nothing else is left.
 fn without_publisher(words: Vec<String>, publisher: &[String]) -> Vec<String> {
     let publisher: Vec<String> = publisher.iter().map(|p| fold(p)).collect();
@@ -334,8 +383,16 @@ fn other_arch(name: &str, own: &str) -> bool {
 /// Does another installed program have the program's name, versions and
 /// architectures aside: a second copy, one per user beside one per machine?
 /// `publisher` are the publisher's words.
-pub(super) fn twin_installed(own: &str, others: &[String], publisher: &[String]) -> bool {
-    others.iter().any(|other| is_twin(own, other, publisher))
+/// `kin` are those of `others` by the same publisher or by none.
+pub(super) fn twin_installed(
+    own: &str,
+    others: &[String],
+    kin: &[String],
+    publisher: &[String],
+) -> bool {
+    others
+        .iter()
+        .any(|other| copy_of(own, other, kin, publisher))
 }
 
 /// Words a per-user or per-machine copy adds to its name: "(User)", "for jdoe", and the entry some installers add for the uninstall alone: "(remove only)".
@@ -481,6 +538,91 @@ const PACKAGE_WORDS: &[&str] = &[
     "workstation",
     "client",
     "launcher",
+];
+
+/// Words of a copy, an edition or a channel that count only between programs of one maker, or of a maker not known: another maker's product line may carry them, "Lumen Secure" by another maker is no copy of "Lumen".
+const KIN_COPY_WORDS: &[&str] = &[
+    "msix",
+    "servicepack",
+    "hotfix",
+    "maintenancerelease",
+    "adopter",
+    "evergreen",
+    "store",
+    "freeware",
+    "opensource",
+    "unlimited",
+    "max",
+    "mini",
+    "core",
+    "secure",
+    "debug",
+    "le",
+    "kids",
+    "nfr",
+    "sitelicense",
+    "sitelicence",
+];
+
+/// Languages written out, in English and in their own spelling, that count as `KIN_COPY_WORDS` do.
+const KIN_LANGUAGE_WORDS: &[&str] = &[
+    "azerbaijani",
+    "azeri",
+    "mongolian",
+    "uzbek",
+    "swahili",
+    "punjabi",
+    "panjabi",
+    "luxembourgish",
+    "scottish",
+    "gaelic",
+    "azərbaycan",
+    "азәрбајҹан",
+    "монгол",
+    "o\u{2bb}zbek",
+    "o\u{2bb}zbekcha",
+    "ўзбек",
+    "ўзбекча",
+    "kiswahili",
+    "ਪੰਜਾਬੀ",
+    "پنجابی",
+    "lëtzebuergesch",
+    "gàidhlig",
+];
+
+/// A company form in a name, as `name_words` gives it, the dots inside kept, that counts as `KIN_COPY_WORDS` do: "Brightway Ltd", "Lumen Co., Ltd.", "Lumen S.A.".
+const COMPANY_FORM_WORDS: &[&str] = &[
+    "ltd",
+    "limited",
+    "inc",
+    "incorporated",
+    "llc",
+    "l.l.c",
+    "llp",
+    "gmbh",
+    "ag",
+    "kg",
+    "corp",
+    "corporation",
+    "co",
+    "co.ltd",
+    "company",
+    "pty",
+    "pvt",
+    "pte",
+    "plc",
+    "sa",
+    "s.a",
+    "sas",
+    "s.a.s",
+    "sarl",
+    "srl",
+    "s.r.l",
+    "s.p.a",
+    "bv",
+    "b.v",
+    "nv",
+    "n.v",
 ];
 
 /// Words of a language pack, and languages written out, in English and in their own spelling and script: "Lumen - German Language Pack", "Lumen (Türkçe)".
@@ -724,6 +866,24 @@ fn is_copy_word(word: &str) -> bool {
         || is_tagged_version(word)
 }
 
+/// A word of `is_copy_word` or one that counts only between programs of one maker: `KIN_COPY_WORDS`, a language of `KIN_LANGUAGE_WORDS`, a company form, a service pack's number (`sp1`) or the second release `r2`.
+fn is_kin_copy_word(word: &str) -> bool {
+    let service_pack = word
+        .strip_prefix("sp")
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    is_copy_word(word)
+        || listed(KIN_COPY_WORDS, word)
+        || listed(KIN_LANGUAGE_WORDS, word)
+        || listed(COMPANY_FORM_WORDS, word)
+        || service_pack
+        || word == "r2"
+}
+
+/// A language written out or as a tag, of either list.
+fn is_any_language(word: &str) -> bool {
+    is_language(word) || listed(KIN_LANGUAGE_WORDS, word)
+}
+
 /// A release channel glued to its number, or a version with one: `rc1`, `rc.1`, `beta2`, `126.0a1`, `5.0b2`.
 fn is_tagged_version(word: &str) -> bool {
     const TAGS: &[&str] = &[
@@ -752,6 +912,27 @@ fn is_tagged_version(word: &str) -> bool {
 /// words aside? A name made of the publisher's words alone keeps them:
 /// "Lumen" by Lumen Labs. A name made of such words alone, the publisher's aside, keeps its own full name: "Team" is no copy of "Lumen Team".
 fn is_twin(own: &str, other: &str, publisher: &[String]) -> bool {
+    twin_as(own, other, publisher, name_words, is_copy_word)
+}
+
+/// `is_twin` with the words that count only between programs of one maker (see `kin_words` and `is_kin_copy_word`).
+fn kin_twin(own: &str, other: &str, publisher: &[String]) -> bool {
+    twin_as(own, other, publisher, kin_words, is_kin_copy_word)
+}
+
+/// Is `other` a copy of `own`: by the words that count for every maker, or, when it is of the same maker or of none known (`kin`), by those that count only there?
+fn copy_of(own: &str, other: &String, kin: &[String], publisher: &[String]) -> bool {
+    is_twin(own, other, publisher) || (kin.contains(other) && kin_twin(own, other, publisher))
+}
+
+/// `is_twin` with the way a name is cut into words and the words of a copy given.
+fn twin_as(
+    own: &str,
+    other: &str,
+    publisher: &[String],
+    name_words: fn(&str) -> Vec<String>,
+    is_copy_word: fn(&str) -> bool,
+) -> bool {
     // The words that say which program it is; those in `keep` are never taken off.
     let words = |name: &str, keep: &[String]| -> Vec<String> {
         let all = name_words(name);
@@ -808,7 +989,7 @@ pub(super) fn shared_name(
             && is_own_name(name, own, publisher)
             && others
                 .iter()
-                .any(|o| is_twin(own, o, publisher) && carried_by(name, o)))
+                .any(|o| copy_of(own, o, kin, publisher) && carried_by(name, o)))
 }
 
 /// Is a folder's name the program's name cut down to one word by dropping the
@@ -1056,6 +1237,128 @@ pub(super) const OTHER_COPY_ROWS: &[(&str, &str)] = &[
     ("Lumen", "Lumen (हिन्दी)"),
     ("Lumen", "Lumen - Deutsches Sprachpaket"),
     ("Lumen", "Lumen für jdoe"),
+    // A service pack, a second release, a hotfix, a channel, the store or the package it came as.
+    ("Lumen", "Lumen SP1"),
+    ("Lumen", "Lumen 2.0 SP2"),
+    ("Lumen", "Lumen Service Pack 2"),
+    ("Lumen", "Lumen 2008 R2"),
+    ("Lumen", "Lumen Hotfix"),
+    ("Lumen", "Lumen Maintenance Release"),
+    ("Lumen", "Lumen Early Adopter"),
+    ("Lumen", "Lumen Evergreen"),
+    ("Lumen", "Lumen (Store)"),
+    ("Lumen", "Lumen MSIX"),
+    // How it is sold or licensed, and an edition.
+    ("Lumen", "Lumen Freeware"),
+    ("Lumen", "Lumen Open Source"),
+    ("Lumen", "Lumen (Open-Source)"),
+    ("Lumen", "Lumen Unlimited"),
+    ("Lumen", "Lumen Max"),
+    ("Lumen", "Lumen Mini"),
+    ("Lumen", "Lumen Core"),
+    ("Lumen", "Lumen Secure"),
+    ("Lumen", "Lumen Debug"),
+    ("Lumen", "Lumen LE"),
+    ("Lumen", "Lumen Kids"),
+    ("Lumen", "Lumen NFR"),
+    ("Lumen", "Lumen Site License"),
+    ("Lumen", "Lumen Site Licence"),
+    // A company form in the name, with its dots or without.
+    ("Lumen", "Lumen Ltd"),
+    ("Lumen", "Lumen (Brightway Ltd)"),
+    ("Lumen", "Lumen Limited"),
+    ("Lumen", "Lumen Inc."),
+    ("Lumen", "Lumen LLC"),
+    ("Lumen", "Lumen GmbH"),
+    ("Lumen", "Lumen AG"),
+    ("Lumen", "Lumen Corporation"),
+    ("Lumen", "Lumen Co., Ltd."),
+    ("Lumen", "Lumen Pty Ltd"),
+    ("Lumen", "Lumen S.A."),
+    ("Lumen", "Lumen B.V."),
+    // 64-bit and 32-bit in Chinese, with the space and without.
+    ("Lumen", "Lumen 64位"),
+    ("Lumen", "Lumen (64 位)"),
+    ("Lumen", "Lumen (32位)"),
+    // More languages, in English and in their own spelling.
+    ("Lumen", "Lumen (Azerbaijani)"),
+    ("Lumen", "Lumen (Azərbaycan)"),
+    ("Lumen", "Lumen (Азәрбајҹан)"),
+    ("Lumen", "Lumen (Mongolian)"),
+    ("Lumen", "Lumen (Монгол)"),
+    ("Lumen", "Lumen (Uzbek)"),
+    ("Lumen", "Lumen (O'zbek)"),
+    ("Lumen", "Lumen (O\u{2018}zbek)"),
+    ("Lumen", "Lumen (O\u{2019}zbek)"),
+    ("Lumen", "Lumen (O\u{2bb}zbek)"),
+    ("Lumen", "Lumen (Ўзбек)"),
+    ("Lumen", "Lumen (Swahili)"),
+    ("Lumen", "Lumen (Kiswahili)"),
+    ("Lumen", "Lumen (Punjabi)"),
+    ("Lumen", "Lumen (ਪੰਜਾਬੀ)"),
+    ("Lumen", "Lumen (پنجابی)"),
+    ("Lumen", "Lumen (Luxembourgish)"),
+    ("Lumen", "Lumen (Lëtzebuergesch)"),
+    ("Lumen", "Lumen (Scottish Gaelic)"),
+    ("Lumen", "Lumen (Gàidhlig)"),
+    // Forms of a company that had no row, and those added after the review.
+    ("Lumen", "Lumen Corp"),
+    ("Lumen", "Lumen Company"),
+    ("Lumen", "Lumen Incorporated"),
+    ("Lumen", "Lumen LLP"),
+    ("Lumen", "Lumen PLC"),
+    ("Lumen", "Lumen SAS"),
+    ("Lumen", "Lumen S.A.S."),
+    ("Lumen", "Lumen SRL"),
+    ("Lumen", "Lumen S.r.l."),
+    ("Lumen", "Lumen BV"),
+    ("Lumen", "Lumen NV"),
+    ("Lumen", "Lumen N.V."),
+    ("Lumen", "Lumen Pvt. Ltd."),
+    ("Lumen", "Lumen Pte. Ltd."),
+    ("Lumen", "Lumen GmbH & Co. KG"),
+    ("Lumen", "Lumen L.L.C."),
+    ("Lumen", "Lumen Co.Ltd."),
+    ("Lumen", "Lumen S.p.A."),
+    ("Lumen", "Lumen SARL"),
+    // 64-bit and 32-bit in Traditional Chinese, and 32-bit with a space.
+    ("Lumen", "Lumen (64 位元)"),
+    ("Lumen", "Lumen (32 位元)"),
+    ("Lumen", "Lumen 64位元"),
+    ("Lumen", "Lumen (32 位)"),
+    // Spellings in common use, and the word for language after a language.
+    ("Lumen", "Lumen (O\u{2bb}zbekcha)"),
+    ("Lumen", "Lumen (Ўзбекча)"),
+    ("Lumen", "Lumen (Azeri)"),
+    ("Lumen", "Lumen (Panjabi)"),
+    ("Lumen", "Lumen (Azərbaycan dili)"),
+    ("Lumen", "Lumen (Монгол хэл)"),
+    // A service pack written apart, and a hotfix in two words.
+    ("Lumen", "Lumen SP 1"),
+    ("Lumen", "Lumen SP-1"),
+    ("Lumen", "Lumen Hot Fix"),
+];
+
+/// Removed program, the copy that stays: its own full name is no proof either, read with the words apart as well as joined.
+#[cfg(test)]
+pub(super) const TWIN_ROWS: &[(&str, &str)] = &[
+    ("Lumen Service", "Lumen Service Pack 2"),
+    ("Lumen Maintenance", "Lumen Maintenance Release"),
+];
+
+/// Removed program, another maker's program that stays: a word that counts only between programs of one maker leaves the removed one's name its own.
+#[cfg(test)]
+pub(super) const ANOTHER_MAKER_ROWS: &[(&str, &str)] = &[
+    ("Lumen", "Lumen Secure"),
+    ("Lumen", "Lumen Core"),
+    ("Lumen", "Lumen Max"),
+    ("Lumen", "Lumen Mini"),
+    ("Lumen", "Lumen Store"),
+    ("Lumen", "Lumen Kids"),
+    ("Lumen", "Lumen Debug"),
+    ("Lumen", "Lumen LE"),
+    ("Lumen", "Lumen AG"),
+    ("Lumen", "Lumen PLC"),
 ];
 
 /// Removed program, the program that stays: the removed one's full name is still its own.
@@ -1068,6 +1371,17 @@ pub(super) const OWN_NAME_ROWS: &[(&str, &str)] = &[
     ("Lumen", "Lumen.NET"),
     ("Lumen Preview", "Lumen"),
     ("Lumen (de)", "Lumen (en)"),
+    // Another program of the maker's, as a viewer is.
+    ("Lumen", "Lumen Viewer"),
+    ("Lumen", "Lumen Tools"),
+    ("Lumen", "Lumen Runtime"),
+    ("Lumen", "Lumen Mobile"),
+    ("Lumen", "Lumen Service"),
+    ("Lumen", "Lumen License Server"),
+    // A product line numbered with R, a tag after digits, a word that only follows a language.
+    ("Lumen", "Lumen R7"),
+    ("Lumen", "Lumen 2.0r2"),
+    ("Lumen", "Lumen Dili"),
 ];
 
 #[cfg(test)]
@@ -1276,7 +1590,7 @@ mod tests {
                 name,
                 own,
                 !others.is_empty(),
-                twin_installed(own, &others, &[]),
+                twin_installed(own, &others, &others, &[]),
                 &others,
                 &others,
                 &[],
@@ -1312,7 +1626,7 @@ mod tests {
     fn a_name_beside_another_programs_is_read_with_its_architecture_and_version() {
         let own = |name: &str, own: &str, others: &[&str]| {
             let others: Vec<String> = others.iter().map(|o| o.to_string()).collect();
-            let twin = twin_installed(own, &others, &[]);
+            let twin = twin_installed(own, &others, &others, &[]);
             version_is_own(name, own, !others.is_empty(), twin, &others, &others, &[])
         };
         // An architecture the other program's name does not spell out, or one against the program's own.
@@ -1513,11 +1827,16 @@ mod tests {
     fn a_twin_installed_caps_the_programs_own_name() {
         let own = |name: &str, own: &str, others: &[&str]| {
             let others: Vec<String> = others.iter().map(|o| o.to_string()).collect();
-            let twin = twin_installed(own, &others, &[]);
+            let twin = twin_installed(own, &others, &others, &[]);
             version_is_own(name, own, !others.is_empty(), twin, &others, &others, &[])
         };
         // One copy per user and one per machine.
-        assert!(twin_installed("Lumen", &["Lumen".to_string()], &[]));
+        assert!(twin_installed(
+            "Lumen",
+            &["Lumen".to_string()],
+            &["Lumen".to_string()],
+            &[]
+        ));
         assert!(!own("Lumen", "Lumen", &["Lumen"]));
         assert!(!own("lumen", "Lumen", &["Lumen"]));
         assert!(!own("Lumen", "Lumen", &["Lumen 5.2"]));
@@ -1526,9 +1845,19 @@ mod tests {
         assert!(own("Lumen 2023", "Lumen 2023", &["Lumen 2024"]));
         assert!(own("Lumen x64", "Lumen (x64)", &["Lumen (x86)"]));
         // Another product that carries the name is no twin; an edition is one, `pro` being noise.
-        assert!(!twin_installed("Lumen", &["Lumen Studio".to_string()], &[]));
+        assert!(!twin_installed(
+            "Lumen",
+            &["Lumen Studio".to_string()],
+            &["Lumen Studio".to_string()],
+            &[]
+        ));
         assert!(own("Lumen", "Lumen", &["Lumen Studio"]));
-        assert!(twin_installed("Lumen", &["Lumen Pro".to_string()], &[]));
+        assert!(twin_installed(
+            "Lumen",
+            &["Lumen Pro".to_string()],
+            &["Lumen Pro".to_string()],
+            &[]
+        ));
         assert!(!own("Lumen", "Lumen", &["Lumen Pro"]));
         assert!(own("Lumen", "Lumen", &[]));
     }
@@ -1537,7 +1866,7 @@ mod tests {
     fn own_beside(name: &str, own: &str, others: &[&str]) -> bool {
         let others: Vec<String> = others.iter().map(|o| o.to_string()).collect();
         let publisher = vec!["brightway".to_string()];
-        let twin = twin_installed(own, &others, &publisher);
+        let twin = twin_installed(own, &others, &others, &publisher);
         version_is_own(
             name,
             own,
@@ -1551,22 +1880,44 @@ mod tests {
 
     #[test]
     fn another_copy_whose_name_is_not_nearly_equal_takes_the_proof() {
-        for (removed, stays) in OTHER_COPY_ROWS {
-            assert!(
-                !own_beside("Lumen", removed, &[stays]),
-                "Brightway\\Lumen for {removed} beside {stays}"
-            );
-        }
-        for (removed, stays) in OWN_NAME_ROWS {
-            assert!(
-                own_beside(removed, removed, &[stays]),
-                "{removed} beside {stays}"
-            );
-        }
+        let still: Vec<_> = OTHER_COPY_ROWS
+            .iter()
+            .filter(|(removed, stays)| own_beside("Lumen", removed, &[stays]))
+            .collect();
+        let lost: Vec<_> = OWN_NAME_ROWS
+            .iter()
+            .filter(|(removed, stays)| !own_beside(removed, removed, &[stays]))
+            .collect();
+        let proves: Vec<_> = TWIN_ROWS
+            .iter()
+            .filter(|(removed, stays)| own_beside(removed, removed, &[stays]))
+            .collect();
+        // Another maker's program: in `others`, not in `kin`.
+        let publisher = vec!["brightway".to_string()];
+        let taken: Vec<_> = ANOTHER_MAKER_ROWS
+            .iter()
+            .filter(|(removed, stays)| {
+                let others = vec![stays.to_string()];
+                let twin = twin_installed(removed, &others, &[], &publisher);
+                !version_is_own(removed, removed, true, twin, &others, &[], &publisher)
+            })
+            .collect();
+        assert!(
+            still.is_empty() && lost.is_empty() && proves.is_empty() && taken.is_empty(),
+            "Brightway\\Lumen still proves: {still:?}; no longer their own: {lost:?}; still proves beside its copy: {proves:?}; taken by another maker: {taken:?}"
+        );
+        // A word that counted before counts for another maker's program still.
+        assert!(twin_installed(
+            "Lumen",
+            &["Lumen Preview".to_string()],
+            &[],
+            &publisher
+        ));
         // `Lumen` beside Lumen.NET stays the program's own.
         assert!(own_beside("Lumen", "Lumen", &["Lumen.NET"]));
         assert!(!twin_installed(
             "Lumen",
+            &["Lumen.NET".to_string()],
             &["Lumen.NET".to_string()],
             &["brightway".to_string()]
         ));
@@ -1607,25 +1958,39 @@ mod tests {
         assert!(!twin_installed(
             "Team",
             &["Team Viewer".to_string()],
+            &["Team Viewer".to_string()],
             &brightway
         ));
         // A second copy of it is still known as one.
         assert!(twin_installed(
             "Team",
             &["Team (User)".to_string()],
+            &["Team (User)".to_string()],
             &brightway
         ));
-        assert!(twin_installed("Team", &["Team".to_string()], &brightway));
-        assert!(twin_installed("Home", &["Home x64".to_string()], &[]));
+        assert!(twin_installed(
+            "Team",
+            &["Team".to_string()],
+            &["Team".to_string()],
+            &brightway
+        ));
+        assert!(twin_installed(
+            "Home",
+            &["Home x64".to_string()],
+            &["Home x64".to_string()],
+            &[]
+        ));
         assert!(!own_beside("Team", "Team", &["Team (User)"]));
         // Accents on both sides, precomposed or with a separate mark.
         assert!(twin_installed(
             "Lumen (Français)",
             &["Lumen (Franc\u{327}ais)".to_string()],
+            &["Lumen (Franc\u{327}ais)".to_string()],
             &brightway
         ));
         assert!(twin_installed(
             "Lume\u{301}n",
+            &["Lumén (de)".to_string()],
             &["Lumén (de)".to_string()],
             &brightway
         ));
@@ -1633,7 +1998,16 @@ mod tests {
 
     #[test]
     fn every_listed_word_is_one_word_without_accents() {
-        let lists = [COPY_WORDS, PACKAGE_WORDS, LANGUAGE_WORDS, LANGUAGE_TAGS];
+        let lists = [
+            COPY_WORDS,
+            PACKAGE_WORDS,
+            KIN_COPY_WORDS,
+            KIN_LANGUAGE_WORDS,
+            COMPANY_FORM_WORDS,
+            LANGUAGE_FILLERS,
+            LANGUAGE_WORDS,
+            LANGUAGE_TAGS,
+        ];
         for word in lists.iter().flat_map(|l| l.iter()) {
             assert_eq!(name_words(word), [fold(word)], "{word}");
             assert_eq!(fold(&fold(word)), fold(word), "{word}");
@@ -1653,11 +2027,16 @@ mod tests {
         let own = |name: &str, own: &str, others: &[&str], kin: &[&str], publisher: &[String]| {
             let others: Vec<String> = others.iter().map(|o| o.to_string()).collect();
             let kin: Vec<String> = kin.iter().map(|o| o.to_string()).collect();
-            let twin = twin_installed(own, &others, publisher);
+            let twin = twin_installed(own, &others, &kin, publisher);
             version_is_own(name, own, true, twin, &others, &kin, publisher)
         };
         // "Lumen" by Lumen Labs, once per user and once per machine: still a twin.
-        assert!(twin_installed("Lumen", &["Lumen".to_string()], &lumen_labs));
+        assert!(twin_installed(
+            "Lumen",
+            &["Lumen".to_string()],
+            &["Lumen".to_string()],
+            &lumen_labs
+        ));
         assert!(!own("Lumen", "Lumen", &["Lumen"], &["Lumen"], &lumen_labs));
         assert!(!own(
             "Lumen",
@@ -1714,7 +2093,12 @@ mod tests {
         // Two letters that are a word of a name are no language.
         for other in ["Lumen AI", "Lumen Go", "Lumen VR"] {
             assert!(
-                !twin_installed("Lumen", &[other.to_string()], &brightway),
+                !twin_installed(
+                    "Lumen",
+                    &[other.to_string()],
+                    &[other.to_string()],
+                    &brightway
+                ),
                 "{other}"
             );
             assert!(
@@ -1724,6 +2108,7 @@ mod tests {
         }
         assert!(!twin_installed(
             "AutoCAD 2024 - English",
+            &["AutoCAD LT 2024 - English".to_string()],
             &["AutoCAD LT 2024 - English".to_string()],
             &[]
         ));

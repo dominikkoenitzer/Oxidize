@@ -11,8 +11,12 @@ use anyhow::{Context, Result};
 
 use crate::util;
 
+mod by_id;
+mod check;
+mod links;
 mod rule;
 
+pub use check::Checker;
 pub use rule::FileId;
 
 /// The file name under `%LOCALAPPDATA%\Oxidize`.
@@ -216,7 +220,8 @@ fn entry_and_key(entry: &str) -> Result<(&str, String), NotAdded> {
         return Err(NotAdded::Empty);
     }
     let path = util::expand_env_vars(entry);
-    if !Path::new(&path).is_absolute() {
+    // A character Windows never allows in a path would stop every removal, so such a line is not added.
+    if !Path::new(&path).is_absolute() || rule::bad_line(&path).is_some() {
         return Err(NotAdded::NotFullPath);
     }
     let key = key_of(Path::new(&path));
@@ -371,19 +376,95 @@ fn users_list(own: &Path) -> Result<Vec<Protected>> {
                 shown(place)
             )
         }
-        Err(rule::Refused::OtherAccount) => anyhow::bail!(
-            "Nothing is removed: this run is not the account signed in to Windows, and that user's protected list cannot be found."
-        ),
-        Err(rule::Refused::CannotTell) => anyhow::bail!(
-            "Nothing is removed: the account signed in to Windows cannot be told, so neither can its protected list."
-        ),
+        Err(rule::Refused::OtherAccount) => anyhow::bail!(OTHER_ACCOUNT),
+        Err(rule::Refused::CannotTell) => anyhow::bail!(CANNOT_TELL),
     }
+}
+
+/// The stop when this run is another account and the signed-in user's list cannot be found.
+const OTHER_ACCOUNT: &str = "Nothing is removed: this run is not the account signed in to Windows, and that user's protected list cannot be found.";
+
+/// The stop when the account signed in cannot be told.
+const CANNOT_TELL: &str = "Nothing is removed: the account signed in to Windows cannot be told, so neither can its protected list.";
+
+/// The list the window's panel shows and changes, and this account's own beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelList {
+    /// The list of the user signed in, which the panel shows and changes.
+    pub shown: PathBuf,
+    /// This account's own list when it is another file; its entries hold as well.
+    pub own: Option<PathBuf>,
+}
+
+/// Which list the panel shows and changes: the one `users_list_path` gives, or in a run without a handover the one found for the user signed in; where neither can be told, the sentence that stops every removal.
+pub fn panel_list() -> Result<PanelList> {
+    let handed = handed_over();
+    let found = session_users_list();
+    let shown = match rule::shown_list(handed.is_some(), runs_as_session_user(), found.is_some()) {
+        Ok(rule::Shown::Handed) => handed,
+        Ok(rule::Shown::Found) => found,
+        Ok(rule::Shown::Own) => None,
+        Err(rule::Refused::OtherAccount) => anyhow::bail!(OTHER_ACCOUNT),
+        Err(_) => anyhow::bail!(CANNOT_TELL),
+    };
+    // Every removal reads this account's own list too, so where it cannot be told nothing is shown either.
+    let own = removal_list_path()?;
+    let shown = shown.unwrap_or_else(|| own.clone());
+    let own = (key_of(&own) != key_of(&shown)).then_some(own);
+    Ok(PanelList { shown, own })
+}
+
+/// Why the panel refuses `entry` for the list it shows: a `%VAR%` in another account's list would be read as this account's folder.
+pub fn panel_refusal(shown_is_own: bool, entry: &str) -> Option<&'static str> {
+    rule::variable_refused(shown_is_own, entry).then_some(
+        "A path with a %VAR% would be read as this account's folder, so it is not put on the list of the user signed in.",
+    )
+}
+
+/// The files a removal reads the list from: this account's own, then those of the user signed in that hold beside it.
+pub fn list_files() -> Result<Vec<PathBuf>> {
+    let mut files = vec![removal_list_path()?];
+    for file in users_list_files() {
+        if !files.iter().any(|f| key_of(f) == key_of(&file)) {
+            files.push(file);
+        }
+    }
+    Ok(files)
 }
 
 /// The sentence of the first line of the list in `path` that names no folder, as every removal says it; None when each line names one or the file is not there.
 pub fn line_problem(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     checked(path, &text).err().map(|e| e.to_string())
+}
+
+/// A sentence for every line of the list in `path` that holds " #" and names nothing that is there, while the part before " #" is there; each line keeps its meaning.
+pub fn note_problems(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let state = |p: &str| match std::fs::symlink_metadata(p) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    };
+    text.lines()
+        .enumerate()
+        .filter_map(|(n, line)| {
+            let entry = line.trim().trim_start_matches('\u{feff}').trim();
+            if entry.starts_with('#') {
+                return None;
+            }
+            let expanded = util::expand_env_vars(entry.trim_matches('"').trim());
+            let before = rule::note_behind_path(&expanded, state)?;
+            Some(format!(
+                "Line {} of the protected list {}, {entry}, names nothing that is there, while {before} is: \" #\" and what follows are part of the path, as only a line that starts with # is a note.",
+                n + 1,
+                path.display()
+            ))
+        })
+        .collect()
 }
 
 /// The list in `text`, read from `path`, or the sentence that stops every removal because a line of it names no folder.
@@ -516,68 +597,73 @@ fn users_list_files() -> Vec<PathBuf> {
 /// How many entries of the folders an uninstaller may delete are looked at for links.
 const LINK_WALK: usize = 500_000;
 
-/// A link inside `folder` whose target is, holds or lies in an entry of the list, with the verdict on its target; a link to a folder off the list is looked through once, and a walk that cannot finish cannot tell.
+/// A link inside `folder` whose target is, holds or lies in an entry of the list, with the verdict on its target; a link to a folder off the list is looked through once, and a walk that cannot finish or an item it cannot read cannot tell. With no entry in a list that holds there is nothing to look for.
 pub fn link_into_list(folder: &Path) -> Option<(PathBuf, Verdict)> {
     link_into_list_within(folder, LINK_WALK)
 }
 
 /// `link_into_list` looking at no more than `cap` entries.
 fn link_into_list_within(folder: &Path, cap: usize) -> Option<(PathBuf, Verdict)> {
-    let unsure = |why: String| Some((folder.to_path_buf(), Verdict::Unsure(why)));
-    let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
-    let mut seen = 0usize;
-    let mut followed: Vec<PathBuf> = Vec::new();
-    let mut stack = vec![folder.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if missing(&e) => continue,
-            Err(e) => {
-                return unsure(format!(
-                    "{} cannot be looked through for links into the protected list ({e}).",
-                    dir.display()
-                ))
-            }
-        };
-        for entry in entries.flatten() {
-            seen += 1;
-            if seen > cap {
-                return unsure(format!(
-                    "{} holds more than {cap} files and folders, so it cannot be told that no link in it leads into the protected list.",
-                    folder.display()
-                ));
-            }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if kind.is_symlink() {
-                match std::fs::canonicalize(&path) {
-                    Ok(target) => match verdict(&target, false) {
-                        Verdict::Free => {
-                            // What it leads to may hold a link of its own.
-                            if target.is_dir() && !followed.contains(&target) {
-                                followed.push(target.clone());
-                                stack.push(target);
-                            }
-                        }
-                        found => return Some((path, found)),
-                    },
-                    // A target that is not there holds nothing to lose.
-                    Err(e) if missing(&e) => {}
-                    Err(e) => {
-                        return unsure(format!(
-                            "the link {} cannot be followed to see whether it leads into the protected list ({e}).",
-                            path.display()
-                        ))
-                    }
+    link_into_list_read(folder, cap, read_folder)
+}
+
+/// The items of a folder with their kinds, as the look for links reads them.
+fn read_folder(
+    dir: &Path,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<(PathBuf, std::io::Result<links::Kind>)>>>
+{
+    Ok(std::fs::read_dir(dir)?.map(|item| {
+        item.map(|entry| {
+            let kind = entry.file_type().map(|t| {
+                if t.is_symlink() {
+                    links::Kind::Link
+                } else if t.is_dir() {
+                    links::Kind::Folder
+                } else {
+                    links::Kind::Other
                 }
-            } else if kind.is_dir() {
-                stack.push(path);
-            }
-        }
+            });
+            (entry.path(), kind)
+        })
+    }))
+}
+
+/// `link_into_list_within` with the reading of a folder behind `read`. Without an entry in a list that holds there is no walk; a list that cannot be used cannot tell.
+fn link_into_list_read<I>(
+    folder: &Path,
+    cap: usize,
+    read: impl FnMut(&Path) -> std::io::Result<I>,
+) -> Option<(PathBuf, Verdict)>
+where
+    I: IntoIterator<Item = std::io::Result<(PathBuf, std::io::Result<links::Kind>)>>,
+{
+    let entries = match load_for_removal() {
+        Ok(list) => list.entries().len(),
+        Err(e) => return Some((folder.to_path_buf(), Verdict::Unsure(format!("{e:#}")))),
+    };
+    let follow = |link: &Path| -> std::io::Result<(PathBuf, bool)> {
+        let target = std::fs::canonicalize(link)?;
+        let is_folder = std::fs::metadata(&target)?.is_dir();
+        Ok((target, is_folder))
+    };
+    let kept = |target: &Path| match verdict(target, false) {
+        Verdict::Free => None,
+        found => Some(found),
+    };
+    match links::links_found(entries, || {
+        links::links_within(folder, cap, read, follow, kept)
+    }) {
+        links::Links::Clear => None,
+        links::Links::Into(link, found) => Some((link, found)),
+        links::Links::CannotTell(gap) => Some((
+            folder.to_path_buf(),
+            Verdict::Unsure(links::gap_sentence(
+                folder,
+                &gap,
+                crate::safety::is_elevated(),
+            )),
+        )),
     }
-    None
 }
 
 /// What the protected list says of removing a path, read at that moment.
@@ -677,30 +763,59 @@ pub fn refusal(path: &Path, own_backups: bool) -> Option<String> {
 /// uninstaller which of them it took. An unusable list is an error.
 pub fn existing_entries() -> Result<Vec<(String, rule::FileId)>> {
     let list = load_for_removal()?;
-    Ok(list
-        .entries()
-        .iter()
-        .filter_map(|written| {
-            let path = PathBuf::from(util::expand_env_vars(
-                written.trim().trim_matches('"').trim(),
-            ));
-            file_id(&path).ok().map(|id| (written.clone(), id))
-        })
-        .collect())
+    // The list files it read are noted too: one that goes would read as an empty list at the next look.
+    let files: Vec<String> = std::iter::once(removal_list_path()?)
+        .chain(users_list_files())
+        .map(|p| p.display().to_string())
+        .collect();
+    let mut noted = Vec::new();
+    for written in rule::to_note(list.entries(), &files) {
+        match look_at(&written) {
+            (rule::Look::There(id), _) => noted.push((written, id)),
+            (rule::Look::Missing, _) => {}
+            (rule::Look::CannotTell, e) => anyhow::bail!(
+                "{written} cannot be read ({}), so whether the protected list still holds afterwards could not be told.",
+                e.map(|e| e.to_string()).unwrap_or_default()
+            ),
+        }
+    }
+    Ok(noted)
 }
 
-/// Those of `before` that are gone now, or are another file by that name.
-pub fn gone_since(before: &[(String, rule::FileId)]) -> Vec<String> {
-    before
-        .iter()
-        .filter(|(written, id)| {
-            let path = PathBuf::from(util::expand_env_vars(
-                written.trim().trim_matches('"').trim(),
-            ));
-            file_id(&path).ok() != Some(*id)
-        })
-        .map(|(written, _)| written.clone())
-        .collect()
+/// A listed entry as written, looked at now, with the error when it could not be read.
+fn look_at(written: &str) -> (rule::Look, Option<std::io::Error>) {
+    let path = PathBuf::from(util::expand_env_vars(
+        written.trim().trim_matches('"').trim(),
+    ));
+    match file_id(&path) {
+        Ok(id) => (rule::look(Ok(id)), None),
+        Err(e) => (
+            rule::look(Err(e.kind() == std::io::ErrorKind::NotFound)),
+            Some(e),
+        ),
+    }
+}
+
+/// What a second look at the entries noted `before` finds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Since {
+    /// Gone now, or another file by that name.
+    pub gone: Vec<String>,
+    /// Not readable now, so whether they are still there cannot be told.
+    pub unsure: Vec<String>,
+}
+
+/// Those of `before` that are gone now, and those that cannot be read now.
+pub fn gone_since(before: &[(String, rule::FileId)]) -> Since {
+    let mut since = Since::default();
+    for (written, id) in before {
+        match rule::gone_at(*id, look_at(written).0) {
+            Some(true) => since.gone.push(written.clone()),
+            Some(false) => {}
+            None => since.unsure.push(written.clone()),
+        }
+    }
+    since
 }
 
 /// The ids of `p` and of each folder above it that can be read, nearest first.
@@ -760,16 +875,167 @@ pub fn save(list: &Protected) -> Result<()> {
     save_to(list, &file_path()?)
 }
 
+/// Write the list into `path`. The file is written through its own handle, so it keeps its owner and rights and the user can still change it after a run as administrator; it is opened without sharing, so a removal that reads it meanwhile finds it unreadable and stops. A link in place of the file or of its folder is refused with one sentence and nothing is written: both are checked on the opened handles, and the folder stays held until the write is done.
 pub fn save_to(list: &Protected, path: &Path) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    use std::io::{Seek, Write};
+    let dir = path
+        .parent()
+        .with_context(|| format!("{} has no folder", path.display()))?;
+    let link = |at: rule::LinkAt| {
+        let what = match at {
+            rule::LinkAt::Folder => format!("the folder {}", dir.display()),
+            rule::LinkAt::File => path.display().to_string(),
+        };
+        anyhow::anyhow!(
+            "Nothing was written: {what} is a link, so the protected list could land somewhere else."
+        )
+    };
+    // A link in the way also makes these fail with "already exists" or "access is denied": it is named as the link it is.
+    let failed = |at: rule::LinkAt, place: &Path, doing: &str, e: std::io::Error| {
+        if held::is_link(place) {
+            link(at)
+        } else {
+            anyhow::Error::new(e).context(format!("{doing} {}", place.display()))
+        }
+    };
+    std::fs::create_dir_all(dir).map_err(|e| failed(rule::LinkAt::Folder, dir, "creating", e))?;
+    let folder =
+        held::open_folder(dir).map_err(|e| failed(rule::LinkAt::Folder, dir, "opening", e))?;
+    let in_folder = held::read(&folder).with_context(|| format!("reading {}", dir.display()))?;
+    if in_folder.reparse {
+        return Err(link(rule::LinkAt::Folder));
     }
-    // Written beside the file and renamed over it, so a crash never leaves
-    // half a list, which would leave the rest unprotected.
-    let tmp = path.with_extension("txt.new");
-    std::fs::write(&tmp, list.to_file_text())
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+    if held::is_link(path) {
+        return Err(link(rule::LinkAt::File));
+    }
+    let mut file =
+        held::open_file(path).map_err(|e| failed(rule::LinkAt::File, path, "opening", e))?;
+    let opened = held::read(&file).with_context(|| format!("reading {}", path.display()))?;
+    let file_held = rule::Held {
+        reparse: opened.reparse,
+        names: opened.names,
+        here: rule::file_here(&opened.at, &in_folder.at, &path.to_string_lossy()),
+    };
+    rule::list_write(in_folder.reparse, file_held).map_err(link)?;
+    let text = list.to_file_text();
+    file.seek(std::io::SeekFrom::Start(0))
+        .and_then(|_| file.write_all(text.as_bytes()))
+        .with_context(|| format!("writing {}", path.display()))?;
+    file.set_len(text.len() as u64)
+        .with_context(|| format!("cutting {} to the new list", path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("writing {}", path.display()))?;
+    drop(file);
+    drop(folder);
+    Ok(())
+}
+
+/// Handles on the list's folder and file that do not follow a link, and what they say.
+mod held {
+    use std::fs::File;
+    use std::path::Path;
+
+    /// What a handle says: a link opened as itself, how many names it has, and where it ends.
+    pub(super) struct Info {
+        pub reparse: bool,
+        pub names: u32,
+        /// The final path, every link above resolved.
+        pub at: String,
+    }
+
+    /// Is `path` itself a link, as a look before or after an open?
+    pub(super) fn is_link(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    /// The folder itself, opened to list it and shared without delete, so neither it nor a folder above it can be renamed or deleted while the handle is open.
+    #[cfg(windows)]
+    pub(super) fn open_folder(dir: &Path) -> std::io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_LIST_DIRECTORY: u32 = 0x0001;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)
+    }
+
+    /// The file itself, created when it is missing, never what a link points to, and shared with nobody.
+    #[cfg(windows)]
+    pub(super) fn open_file(path: &Path) -> std::io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+
+    /// What the handle says about the folder or file it has open.
+    #[cfg(windows)]
+    pub(super) fn read(file: &File) -> std::io::Result<Info> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_NAME_NORMALIZED,
+        };
+        let handle = HANDLE(file.as_raw_handle());
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(handle, &mut info) }
+            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))?;
+        let mut buf = vec![0u16; 32_768];
+        let n =
+            unsafe { GetFinalPathNameByHandleW(handle, &mut buf, FILE_NAME_NORMALIZED) } as usize;
+        if n == 0 || n >= buf.len() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Info {
+            reparse: info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0,
+            names: info.nNumberOfLinks,
+            at: String::from_utf16_lossy(&buf[..n]),
+        })
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn open_folder(dir: &Path) -> std::io::Result<File> {
+        File::open(dir)
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn open_file(path: &Path) -> std::io::Result<File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn read(file: &File) -> std::io::Result<Info> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        let at = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        Ok(Info {
+            reparse: false,
+            names: if meta.is_dir() {
+                1
+            } else {
+                meta.nlink() as u32
+            },
+            at: at.display().to_string(),
+        })
+    }
 }
 
 /// A path the way it is compared: the real name where it exists, lower
@@ -917,6 +1183,51 @@ mod tests {
         assert!(Protected::default()
             .covered_by(Path::new(r"C:\T"))
             .is_none());
+    }
+
+    #[test]
+    fn a_note_behind_a_path_is_named_and_the_line_keeps_its_meaning() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_note_test");
+        let saves = dir.join("Saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        let file = dir.join("protected.txt");
+        let line = format!("{} # my saves", saves.display());
+        std::fs::write(&file, format!("# a note\n{line}\n")).unwrap();
+        let said = note_problems(&file);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("Line 2 of the protected list"),
+            "{said:?}"
+        );
+        assert!(said[0].contains(&line), "{said:?}");
+        // The line still names the folder as written, so the one before " #" is not protected.
+        let list = load_from(&file).unwrap();
+        assert_eq!(list.entries(), [line.as_str()]);
+        assert!(!list.covers(&saves));
+        assert!(line_problem(&file).is_none());
+        // A folder whose name holds " #" is named as it stands.
+        std::fs::create_dir_all(Path::new(&line)).unwrap();
+        assert!(note_problems(&file).is_empty());
+        // A character Windows never allows: every such line is named, and the list stops every removal in plain words.
+        let asks = format!("{} # keep?", saves.display());
+        let quoted = format!("\"{}\" # mine", saves.display());
+        std::fs::write(&file, format!("{asks}\n{quoted}\n")).unwrap();
+        let said = note_problems(&file);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said[0].starts_with("Line 1 ") && said[0].contains(&asks),
+            "{said:?}"
+        );
+        assert!(
+            said[1].starts_with("Line 2 ") && said[1].contains(&quoted),
+            "{said:?}"
+        );
+        let stop = line_problem(&file).expect("the line stops every removal");
+        assert!(
+            stop.contains("holds a character Windows never allows in a path"),
+            "{stop}"
+        );
+        assert!(stop.contains(&asks), "{stop}");
     }
 
     #[test]
@@ -1190,6 +1501,207 @@ mod tests {
         let found = link_into_list_within(&dir.join("Big"), 3);
         assert!(matches!(found, Some((_, Verdict::Unsure(_)))), "{found:?}");
         assert!(link_into_list_within(&dir.join("Big"), 10).is_none());
+    }
+
+    #[test]
+    fn without_an_entry_no_folder_is_walked_for_links_and_with_one_a_closed_one_stops() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_link_walk_entries_test");
+        let install = dir.join("Lumen");
+        let closed = install.join("Closed");
+        let keep = dir.join("Keep");
+        for d in [&closed, &keep] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for i in 0..3 {
+            std::fs::write(install.join(format!("{i}.dll")), "").unwrap();
+        }
+        // The closed folder, as a run without the rights to read it sees it.
+        let read = |d: &Path| {
+            if d == closed {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                read_folder(d)
+            }
+        };
+        let none = dir.join(r"none\Oxidize\protected.txt");
+        let empty = list_file(&dir, "empty", "");
+        let one = list_file(&dir, "one", &format!("{}\n", keep.display()));
+        let unusable = list_file(&dir, "unusable", "Work\\Keep\n");
+        // (the lists, the file) -> the uninstaller starts, with a closed subfolder and with the limit passed.
+        for (lists, file, starts) in [
+            ("no list", &none, true),
+            ("an empty list", &empty, true),
+            ("one entry", &one, false),
+            ("a list that cannot be used", &unusable, false),
+        ] {
+            use_test_list(file);
+            let found = link_into_list_read(&install, LINK_WALK, read);
+            assert_eq!(found.is_none(), starts, "{lists}, closed: {found:?}");
+            let found = link_into_list_read(&install, 2, read_folder);
+            assert_eq!(found.is_none(), starts, "{lists}, limit: {found:?}");
+        }
+        // With an entry the closed folder is named, and the way on when this run is not elevated.
+        use_test_list(&one);
+        let found = link_into_list_read(&install, LINK_WALK, read);
+        let Some((_, Verdict::Unsure(why))) = found else {
+            panic!("{found:?}");
+        };
+        assert!(why.starts_with(&closed.display().to_string()), "{why}");
+        assert_eq!(
+            why.contains("administrator"),
+            !crate::safety::is_elevated(),
+            "{why}"
+        );
+        // A list that cannot be used refuses with its own sentence.
+        use_test_list(&unusable);
+        let found = link_into_list_read(&install, LINK_WALK, read_folder);
+        let Some((_, Verdict::Unsure(why))) = found else {
+            panic!("{found:?}");
+        };
+        assert!(why.starts_with("Nothing is removed"), "{why}");
+    }
+
+    #[test]
+    fn the_panel_shows_the_list_of_the_user_signed_in_and_names_the_own_beside_it() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_panel_list_test");
+        let own = list_file(&dir, "admin", "");
+        use_test_list(&own);
+        let user = list_file(&dir, "user", "");
+        let handed = list_file(&dir, "handed", "");
+        let panel = |shown: &Path, own: Option<&Path>| PanelList {
+            shown: shown.to_path_buf(),
+            own: own.map(Path::to_path_buf),
+        };
+        // Oxidize's own start as administrator: the list handed over.
+        use_test_account(Some(&handed), Some(false), Some(&user));
+        assert_eq!(panel_list().unwrap(), panel(&handed, Some(&own)));
+        // Another administrator's account without a handover: the one found for the user signed in.
+        use_test_account(None, Some(false), Some(&user));
+        assert_eq!(panel_list().unwrap(), panel(&user, Some(&own)));
+        assert_eq!(list_files().unwrap(), [own.clone(), user.clone()]);
+        // The user's own run: their list, nothing beside it.
+        use_test_account(None, Some(true), Some(&user));
+        assert_eq!(panel_list().unwrap(), panel(&own, None));
+        assert_eq!(list_files().unwrap(), std::slice::from_ref(&own));
+        // Neither can be told: the sentence of the stop.
+        use_test_account(None, Some(false), None);
+        assert_eq!(panel_list().unwrap_err().to_string(), OTHER_ACCOUNT);
+        use_test_account(None, None, None);
+        assert_eq!(panel_list().unwrap_err().to_string(), CANNOT_TELL);
+        assert!(panel_refusal(false, r"%TEMP%\Keep").is_some());
+        assert_eq!(panel_refusal(true, r"%TEMP%\Keep"), None);
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_list_is_refused_and_nothing_is_written() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_list_link_test");
+        let file = list_file(&dir, "user", "");
+        std::fs::remove_file(&file).unwrap();
+        let elsewhere = dir.join("elsewhere.txt");
+        std::fs::write(&elsewhere, "keep me\n").unwrap();
+        std::fs::hard_link(&elsewhere, &file).unwrap();
+        let list = Protected::new([r"C:\Keep".to_string()]);
+        let e = save_to(&list, &file).unwrap_err().to_string();
+        assert!(
+            e.starts_with("Nothing was written:") && e.contains("is a link"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep me\n");
+        // A junction in place of the file.
+        std::fs::remove_file(&file).unwrap();
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&file)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let e = save_to(&list, &file).unwrap_err().to_string();
+        assert!(e.contains("is a link"), "{e}");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_lists_folder_is_refused_and_nothing_is_written() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_folder_link_test");
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let folder = dir.join("user").join("Oxidize");
+        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&folder)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let list = Protected::new([r"C:\Keep".to_string()]);
+        let e = save_to(&list, &folder.join(FILE_NAME))
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("Nothing was written: the folder"), "{e}");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        // A junction whose target is gone fails at the folder's creation, and is named as the link it is.
+        std::fs::remove_dir(&target).unwrap();
+        let e = save_to(&list, &folder.join(FILE_NAME))
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("Nothing was written: the folder"), "{e}");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_link_above_the_lists_folder_is_no_matter() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_link_above_test");
+        let real = dir.join("real");
+        std::fs::create_dir_all(real.join("user")).unwrap();
+        let above = dir.join("above");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&above)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let file = above.join("user").join("Oxidize").join(FILE_NAME);
+        let list = Protected::new([r"C:\Keep".to_string()]);
+        save_to(&list, &file).unwrap();
+        let written = real.join("user").join("Oxidize").join(FILE_NAME);
+        assert_eq!(load_from(&written).unwrap().entries(), [r"C:\Keep"]);
+    }
+
+    #[test]
+    fn a_removal_that_reads_the_list_while_it_is_written_stops() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_write_share_test");
+        let file = list_file(&dir, "user", "C:\\Keep\n");
+        let held = held::open_file(&file).unwrap();
+        let e = load_for_removal_from(&file).unwrap_err().to_string();
+        assert!(
+            e.starts_with("Nothing is removed: the protected list"),
+            "{e}"
+        );
+        drop(held);
+        assert_eq!(
+            load_for_removal_from(&file).unwrap().entries(),
+            [r"C:\Keep"]
+        );
+    }
+
+    #[test]
+    fn a_save_writes_into_the_same_file_so_its_owner_and_rights_stay() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_same_file_test");
+        let file = list_file(&dir, "user", "C:\\One\nC:\\Two\nC:\\Three\n");
+        let before = file_id(&file).unwrap();
+        let mut list = load_from(&file).unwrap();
+        assert!(list.remove(r"C:\Two"));
+        save_to(&list, &file).unwrap();
+        assert_eq!(file_id(&file).unwrap(), before);
+        assert_eq!(
+            load_from(&file).unwrap().entries(),
+            [r"C:\One", r"C:\Three"]
+        );
     }
 
     #[test]

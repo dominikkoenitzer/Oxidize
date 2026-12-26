@@ -24,12 +24,18 @@ pub struct Cleanup {
     pub protected: protect::Protected,
     /// The file the protected list is kept in, or why there is none.
     pub list_file: Result<PathBuf, String>,
+    /// This account's own list when the panel shows the signed-in user's instead; its entries hold as well.
+    pub own_file: Option<PathBuf>,
+    /// The entries of `own_file`, named beside the list without a control.
+    pub also_kept: Vec<String>,
     /// Why the protected list could not be read. Until it can, nothing is
     /// analysed, cleaned or written over it: the empty list in its place
     /// protects nothing.
     pub unreadable: Option<String>,
     /// The sentence naming a line of the list that names no folder. The panel still opens; clearing and cleaning refuse until it is mended.
     pub broken: Option<String>,
+    /// A sentence for each line whose note behind " #" makes it name another folder; they stop nothing.
+    pub note: Vec<String>,
     /// The folder being typed into the protected list.
     pub new_protected: String,
     /// A problem reading or saving the protected list.
@@ -103,8 +109,27 @@ impl Cleanup {
         }
     }
 
+    /// The tab with the list of the user signed in, and this account's own beside it when that is another file.
     pub fn new() -> Self {
-        Self::from_file(protect::file_path())
+        match protect::panel_list() {
+            Ok(lists) => {
+                let mut tab = Self::from_file(Ok(lists.shown));
+                tab.own_file = lists.own;
+                tab.read_own();
+                tab
+            }
+            Err(e) => Self::from_file(Err(e)),
+        }
+    }
+
+    /// Read the entries of this account's own list again, when the panel shows another one.
+    fn read_own(&mut self) {
+        self.also_kept = self
+            .own_file
+            .as_deref()
+            .and_then(|f| protect::load_from(f).ok())
+            .map(|p| p.entries().to_vec())
+            .unwrap_or_default();
     }
 
     /// The tab with the protected list read from `file`.
@@ -119,6 +144,10 @@ impl Cleanup {
             Err(e) => (protect::Protected::default(), Some(e)),
         };
         let broken = list_file.as_deref().ok().and_then(broken_line);
+        let note = list_file
+            .as_deref()
+            .map(protect::note_problems)
+            .unwrap_or_default();
         Cleanup {
             analysis: None,
             ticked: Vec::new(),
@@ -127,8 +156,11 @@ impl Cleanup {
             protected,
             protect_error: unreadable.clone(),
             list_file,
+            own_file: None,
+            also_kept: Vec::new(),
             unreadable,
             broken,
+            note,
             new_protected: String::new(),
             refused: None,
             slate: Slate::default(),
@@ -282,7 +314,14 @@ impl Cleanup {
 
     pub(crate) fn add_protected(&mut self) {
         let entry = self.new_protected.trim().to_string();
-        if entry.is_empty() || !self.can_change_list() || !self.read_again() {
+        if entry.is_empty() || !self.can_change_list() {
+            return;
+        }
+        if let Some(why) = protect::panel_refusal(self.own_file.is_none(), &entry) {
+            self.refused = Some((self.new_protected.clone(), why));
+            return;
+        }
+        if !self.read_again() {
             return;
         }
         // A refused folder stays in the field, so it can be put right.
@@ -314,6 +353,7 @@ impl Cleanup {
         match protect::load_from(file) {
             Ok(list) => {
                 self.protected = list;
+                self.read_own();
                 true
             }
             Err(e) => {
@@ -335,6 +375,11 @@ impl Cleanup {
         // A refusal such as "Already protected." may no longer hold.
         self.refused = None;
         self.broken = self.list_file.as_deref().ok().and_then(broken_line);
+        self.note = self
+            .list_file
+            .as_deref()
+            .map(protect::note_problems)
+            .unwrap_or_default();
         // An analysis made before the list changed may hold what is now
         // protected; the cleaning checks the list again, but the numbers on
         // screen would be wrong.
@@ -361,6 +406,7 @@ impl Cleanup {
                     .as_deref()
                     .filter(|b| self.protect_error.as_deref() != Some(*b)),
             )
+            .chain(self.note.iter().map(String::as_str))
             .chain(refused)
             .collect()
     }
@@ -1043,12 +1089,26 @@ pub fn protected_panel(ui: &mut egui::Ui, t: &Tint, state: &mut Cleanup) {
         )
         .wrap(),
     );
-    if let Ok(path) = protect::file_path() {
+    if let Ok(path) = &state.list_file {
         ui.add(
             egui::Label::new(
                 RichText::new(format!("Kept in {}", path.display()))
                     .small()
                     .color(t.weak),
+            )
+            .wrap(),
+        );
+    }
+    if let (Some(own), false) = (&state.own_file, state.also_kept.is_empty()) {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "This account's own list {} keeps these as well: {}",
+                    own.display(),
+                    state.also_kept.join("; ")
+                ))
+                .small()
+                .color(t.weak),
             )
             .wrap(),
         );
@@ -1194,8 +1254,11 @@ pub(crate) mod tests {
             results: None,
             protected: protect::Protected::default(),
             list_file: Ok(std::env::temp_dir().join("oxidize-gui-test-protected.txt")),
+            own_file: None,
+            also_kept: Vec::new(),
             unreadable: None,
             broken: None,
+            note: Vec::new(),
             new_protected: String::new(),
             protect_error: None,
             refused: None,
@@ -1329,6 +1392,25 @@ pub(crate) mod tests {
         assert_eq!(state.refusal(&Action::Refresh), None);
         // Said where a cleaning starts, before anything is clicked.
         assert_eq!(headline(&state, false).1, why);
+    }
+
+    #[test]
+    fn a_variable_is_refused_on_the_list_of_the_user_signed_in() {
+        let mut state = tab();
+        state.own_file = Some(PathBuf::from(
+            r"C:\Users\Admin\AppData\Local\Oxidize\protected.txt",
+        ));
+        state.new_protected = r"%TEMP%\Keep".to_string();
+        state.add_protected();
+        let why = state.refused.as_ref().map(|(_, why)| *why);
+        assert_eq!(
+            why,
+            protect::panel_refusal(false, r"%TEMP%\Keep"),
+            "{why:?}"
+        );
+        assert!(why.is_some());
+        assert_eq!(state.new_protected, r"%TEMP%\Keep");
+        assert!(state.protected.is_empty());
     }
 
     #[test]
@@ -1515,6 +1597,27 @@ pub(crate) mod tests {
         let (big, small) = headline(&c, false);
         assert_eq!(big, format!("{} freed", util::human_size(2048)));
         assert_eq!(small, "Analyse again to see what is left.");
+    }
+
+    #[test]
+    fn the_panel_names_a_note_behind_a_path_and_stops_nothing() {
+        let dir =
+            std::env::temp_dir().join(format!("oxidize-gui-test-listnote-{}", std::process::id()));
+        let saves = dir.join("Saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        let file = dir.join("protected.txt");
+        let line = format!("{} # my saves", saves.display());
+        std::fs::write(&file, format!("{line}\n")).unwrap();
+        let c = Cleanup::from_file(Ok(file.clone()));
+        let lines: Vec<String> = c.protect_lines().iter().map(|l| l.to_string()).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            c.broken.is_none(),
+            "the line names a folder, nothing is refused"
+        );
+        assert_eq!(c.protected.entries(), [line.as_str()]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(&line), "{lines:?}");
     }
 
     #[test]

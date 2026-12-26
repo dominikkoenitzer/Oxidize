@@ -59,6 +59,10 @@ pub trait Inspect: Send + Sync {
     fn running(&self) -> Vec<Running>;
     /// The machine-wide folders, which need administrator rights.
     fn machine_dirs(&self) -> Vec<PathBuf>;
+    /// Why the protected list would keep the uninstaller of `plan` from starting, read now as the run reads it; `starts` is false where the run would not start it.
+    fn uninstaller_stop(&self, plan: &UninstallPlan, starts: bool) -> Option<String>;
+    /// Why the protected list would keep the Store app from being removed, read now as its removal reads it.
+    fn package_stop(&self, app: &Package) -> Option<String>;
 }
 
 /// The one way the server changes anything: carrying out an approved plan.
@@ -282,11 +286,15 @@ enum PlanStep {
         vendor: VendorStep,
         target: ScanTarget,
         leftovers: Vec<Leftover>,
+        /// Why the protected list would keep the uninstaller from starting, read when planned; applying looks again.
+        would_stop: Option<String>,
     },
     /// Remove the Store app, then the leftovers listed.
     Store {
         app: Package,
         leftovers: Vec<Leftover>,
+        /// Why the protected list would keep it from being removed, read when planned; applying looks again.
+        would_stop: Option<String>,
     },
     /// Nothing installed answers to the name: remove the leftovers listed.
     Leftovers {
@@ -366,21 +374,25 @@ fn make_plan(m: &dyn Inspect, p: &PlanParams) -> Result<RemovalPlan> {
                         &leftovers,
                         &machine_dirs,
                     );
+                    let would_stop = m.uninstaller_stop(&plan, vendor.runs());
                     PlanStep::Program {
                         leftovers,
                         program: Box::new(program),
                         uninstaller: plan,
                         vendor,
                         target,
+                        would_stop,
                     }
                 }
                 Step::Store(app) => {
                     // Windows deletes the data folder with the app.
                     let report =
                         commands::store_app_leftovers(&app, None, |t| m.scan(t, false).items);
+                    let would_stop = m.package_stop(&app);
                     PlanStep::Store {
                         leftovers: commands::selected_leftovers(&report, &levels),
                         app,
+                        would_stop,
                     }
                 }
             });
@@ -558,6 +570,7 @@ fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
                     program,
                     uninstaller,
                     vendor,
+                    would_stop,
                     ..
                 } => json!({
                     "kind": "program",
@@ -566,13 +579,18 @@ fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
                     "uninstaller": uninstaller.display(),
                     "uninstaller_source": uninstaller.source,
                     "uninstaller_step": vendor,
+                    // Why the uninstaller would not start because of the protected list, as the command line's dry run says it.
+                    "would_stop": would_stop,
                 }),
-                PlanStep::Store { app, .. } => json!({
+                PlanStep::Store {
+                    app, would_stop, ..
+                } => json!({
                     "kind": "store",
                     "name": app.display_name,
                     "id": app.family_name,
                     "uninstaller": commands::package_command(app),
                     "warning": commands::STORE_APP_WARNING,
+                    "would_stop": would_stop,
                 }),
                 PlanStep::Leftovers { name, .. } => json!({
                     "kind": "leftovers",
@@ -640,14 +658,45 @@ impl Plans {
 // --------
 
 /// Carry out a plan, step after step. One step failing does not stop the
-/// next. Only the leftovers the plan listed are removed; what a scan finds
+/// next, unless a listed entry went or a wait ran out: then no later step starts, and those are `untouched`.
+/// Only the leftovers the plan listed are removed; what a scan finds
 /// afterwards is reported, not touched.
-fn apply(m: &dyn Inspect, r: &dyn Remove, id: &str, plan: &RemovalPlan) -> Value {
+fn apply(
+    m: &dyn Inspect,
+    r: &dyn Remove,
+    id: &str,
+    plan: &RemovalPlan,
+    noted: Vec<(String, crate::clean::protect::FileId)>,
+) -> Value {
     let elevated = m.is_elevated();
-    let steps: Vec<Value> = plan
-        .steps
-        .iter()
-        .map(|step| apply_step(m, r, step, plan, elevated))
+    // `noted` is one note for the whole plan: an entry gone or unreadable since its start stops it before the next step.
+    let mut between: Option<anyhow::Error> = None;
+    let look = || match crate::uninstall::check_after(&noted) {
+        Ok(()) => crate::uninstall::End::Ran,
+        Err(e) => {
+            let end = crate::uninstall::end_of(&e);
+            between = Some(e);
+            end
+        }
+    };
+    let mut steps: Vec<Value> = Vec::new();
+    let untouched = crate::uninstall::run_until_stopped(plan.steps.len(), look, |i| {
+        let (out, end) = apply_step(m, r, &plan.steps[i], plan, elevated);
+        steps.push(out);
+        end
+    });
+    // What was found gone between two steps is told with the step it followed.
+    if let (Some(e), Some(last)) = (between, steps.last_mut()) {
+        let said = format!("{e:#}");
+        last["error"] = match last["error"].as_str() {
+            Some(own) => json!(format!("{own} {said}")),
+            None => json!(said),
+        };
+        last["failed"] = json!(true);
+    }
+    let untouched: Vec<Value> = untouched
+        .into_iter()
+        .map(|i| untouched_json(&plan.steps[i]))
         .collect();
     let backups: Vec<&Value> = steps
         .iter()
@@ -660,16 +709,33 @@ fn apply(m: &dyn Inspect, r: &dyn Remove, id: &str, plan: &RemovalPlan) -> Value
         "steps": steps,
         "failed": failed,
         "backups": backups,
+        "untouched": untouched,
     })
 }
 
+/// A step a stop left untouched, as the command line names one.
+fn untouched_json(step: &PlanStep) -> Value {
+    match step {
+        PlanStep::Program {
+            program,
+            uninstaller,
+            ..
+        } => json!({ "kind": "program", "program": program, "command": uninstaller.display() }),
+        PlanStep::Store { app, .. } => {
+            json!({ "kind": "store", "program": app, "command": commands::package_command(app) })
+        }
+        PlanStep::Leftovers { name, .. } => json!({ "kind": "leftovers", "name": name }),
+    }
+}
+
+/// One step of a plan, and how it ended for the steps after it.
 fn apply_step(
     m: &dyn Inspect,
     r: &dyn Remove,
     step: &PlanStep,
     plan: &RemovalPlan,
     elevated: bool,
-) -> Value {
+) -> (Value, crate::uninstall::End) {
     let level = plan.level;
     let name = step.name().to_string();
     let mut out = json!({ "name": name });
@@ -680,6 +746,7 @@ fn apply_step(
             vendor,
             target,
             leftovers,
+            ..
         } => {
             out["kind"] = json!("program");
             let closed = close_running(m, r, target, leftovers);
@@ -764,7 +831,7 @@ fn apply_step(
         Err(e) => {
             out["error"] = json!(format!("{e:#}"));
             out["failed"] = json!(true);
-            return out;
+            return (out, crate::uninstall::end_of(&e));
         }
     };
     if !gone {
@@ -773,7 +840,7 @@ fn apply_step(
             "{name} is still registered. The uninstaller may have been cancelled or is still running, so its leftovers were not removed."
         ));
         out["failed"] = json!(true);
-        return out;
+        return (out, crate::uninstall::End::Ran);
     }
 
     let planned = step.leftovers();
@@ -840,7 +907,7 @@ fn apply_step(
     out["remaining"] = json!(after.items);
     out["nothing_left"] = json!(verdict.nothing_left);
     out["failed"] = json!(failed);
-    out
+    (out, crate::uninstall::End::Ran)
 }
 
 // The server
@@ -970,6 +1037,10 @@ impl Server {
         let applying = Arc::clone(&self.applying);
         blocking(move || {
             let _one_at_a_time = applying.lock().unwrap_or_else(|e| e.into_inner());
+            // A list that cannot be read stops every removal: no step starts, and the plan stays open.
+            let noted = crate::clean::protect::existing_entries().map_err(|e| {
+                crate::uninstall::ProtectedStop(format!("Nothing was applied: {e:#}"))
+            })?;
             let plan = plans
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -980,7 +1051,7 @@ impl Server {
                         p.plan_id
                     )
                 })?;
-            Ok(apply(&*m, &*r, &p.plan_id, &plan))
+            Ok(apply(&*m, &*r, &p.plan_id, &plan, noted))
         })
         .await
     }
@@ -1068,6 +1139,8 @@ mod tests {
         apps: Vec<Package>,
         found: HashMap<String, Vec<Leftover>>,
         seen: Option<Arc<Recorder>>,
+        /// What the protected list says about every uninstaller that would start.
+        stop: Option<String>,
     }
 
     impl FakePc {
@@ -1131,6 +1204,7 @@ mod tests {
             apps: vec![package("Vendor.Notes", "Notes")],
             found,
             seen: None,
+            stop: None,
         }
     }
 
@@ -1228,6 +1302,12 @@ mod tests {
                 PathBuf::from(r"C:\Program Files"),
                 PathBuf::from(r"C:\ProgramData"),
             ]
+        }
+        fn uninstaller_stop(&self, _plan: &UninstallPlan, starts: bool) -> Option<String> {
+            starts.then(|| self.stop.clone()).flatten()
+        }
+        fn package_stop(&self, _app: &Package) -> Option<String> {
+            self.stop.clone()
         }
     }
 
@@ -1772,6 +1852,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_plan_names_why_the_protected_list_would_stop_an_uninstaller() {
+        let stop = r"The uninstaller was not started: C:\Apps\game-service holds or lies in C:\Apps\game-service\Saves, which is on the protected list";
+        let mut machine = pc();
+        machine.stop = Some(stop.to_string());
+        let (server, recorder) = server_on(machine);
+        let (mut session, _) = Session::open(server).await;
+        let plan = session
+            .call(
+                "plan_removal",
+                json!({ "programs": ["Game Service", "Example", "OldGame", "Notes"] }),
+            )
+            .await;
+        let steps = &plan["structuredContent"]["steps"];
+        // A Store app is asked as its removal asks.
+        assert_eq!(steps[2]["kind"], "store", "{plan}");
+        assert_eq!(steps[2]["would_stop"], stop, "{plan}");
+        let steps = json!([&steps[0], &steps[1], &steps[3]]);
+        // Its uninstaller would run, so the plan says what the run would stop with.
+        assert_eq!(steps[0]["uninstaller_step"]["action"], "run", "{plan}");
+        assert_eq!(steps[0]["would_stop"], stop, "{plan}");
+        // One Oxidize removes alone starts no uninstaller, so nothing stops it.
+        assert_eq!(steps[1]["uninstaller_step"]["action"], "skip", "{plan}");
+        assert_eq!(steps[1].get("would_stop"), Some(&Value::Null), "{plan}");
+        // Leftovers by name have no uninstaller at all.
+        assert!(steps[2].get("would_stop").is_none(), "{plan}");
+        assert!(recorder.calls().is_empty());
+
+        // Nothing on the list: the field is there and empty.
+        let (server, _) = server_on(pc());
+        let (mut session, _) = Session::open(server).await;
+        let plan = session
+            .call(
+                "plan_removal",
+                json!({ "programs": ["Game Service", "Notes"] }),
+            )
+            .await;
+        for step in plan["structuredContent"]["steps"].as_array().unwrap() {
+            assert_eq!(step.get("would_stop"), Some(&Value::Null), "{plan}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_item_that_needs_administrator_rights_comes_back_with_the_command_for_it() {
         let (server, _) = server_on(pc());
         let (mut session, _) = Session::open(server).await;
@@ -1912,6 +2034,37 @@ mod tests {
         assert_eq!(step["still_installed"], true, "{step}");
         assert_eq!(step["failed"], true, "{step}");
         assert!(step.get("backup").is_none(), "{step}");
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_ran_out_leaves_the_later_steps_untouched() {
+        let recorder = Recorder {
+            never_ends: true,
+            ..Recorder::default()
+        };
+        let (server, recorder) = server_with(pc(), recorder);
+        let (mut session, _) = Session::open(server).await;
+        let plan = session
+            .call(
+                "plan_removal",
+                json!({ "programs": ["Game Service", "Notes"] }),
+            )
+            .await;
+        let id = plan_id(&plan);
+        let done = session
+            .call("apply_removal_plan", json!({ "plan_id": id }))
+            .await;
+        // Nothing of Notes was asked for after the wait for the first uninstaller ran out.
+        assert_eq!(
+            recorder.calls(),
+            ["close 400", r"uninstall C:\Apps\game-service\uninstall.exe"]
+        );
+        let result = &done["structuredContent"];
+        assert_eq!(result["steps"].as_array().unwrap().len(), 1, "{result}");
+        assert_eq!(result["steps"][0]["failed"], true, "{result}");
+        let untouched = result["untouched"].as_array().unwrap();
+        assert_eq!(untouched.len(), 1, "{result}");
+        assert_eq!(untouched[0]["program"]["display_name"], "Notes", "{result}");
     }
 
     #[tokio::test]

@@ -74,6 +74,14 @@ impl Inspect for ThisPc {
     fn machine_dirs(&self) -> Vec<PathBuf> {
         complete::machine_dirs()
     }
+
+    fn uninstaller_stop(&self, plan: &UninstallPlan, starts: bool) -> Option<String> {
+        uninstall::dry_run_stop(plan, starts).map(|stop| stop.0)
+    }
+
+    fn package_stop(&self, app: &Package) -> Option<String> {
+        commands::package_stop(app, scanner::env_dir("LOCALAPPDATA").as_deref()).map(|stop| stop.0)
+    }
 }
 
 /// The steps `oxidize uninstall` takes, always with a backup. The

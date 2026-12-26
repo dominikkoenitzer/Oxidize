@@ -474,6 +474,8 @@ pub(crate) mod fake {
         pub(crate) keeps_registered: bool,
         /// Family names Windows installs for new accounts.
         pub(crate) provisioned: Vec<String>,
+        /// A folder the removal of the app with this full name deletes with it.
+        pub(crate) takes: Option<(String, std::path::PathBuf)>,
     }
 
     impl FakePackageStore {
@@ -484,6 +486,7 @@ pub(crate) mod fake {
                 fail_with: None,
                 keeps_registered: false,
                 provisioned: Vec::new(),
+                takes: None,
             }
         }
     }
@@ -503,6 +506,9 @@ pub(crate) mod fake {
 
         fn remove(&self, package: &Package) -> Result<RemovalOutcome> {
             self.removed.borrow_mut().push(package.full_name.clone());
+            if let Some((_, folder)) = self.takes.as_ref().filter(|t| t.0 == package.full_name) {
+                std::fs::remove_dir_all(folder)?;
+            }
             if let Some(error) = &self.fail_with {
                 bail!("Windows did not remove {}: {error}", package.display_name);
             }

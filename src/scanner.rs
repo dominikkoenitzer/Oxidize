@@ -410,6 +410,7 @@ fn build_target_from(
     target.twin_installed = rules::twin_installed(
         &target.display_name,
         &target.namesakes,
+        &target.kin_namesakes,
         &target.publisher_tokens,
     );
 
@@ -1198,6 +1199,7 @@ fn name_only_target_from(name: &str, publisher: Option<&str>, snap: &Snapshot) -
         target.twin_installed = rules::twin_installed(
             &target.display_name,
             &target.namesakes,
+            &target.kin_namesakes,
             &target.publisher_tokens,
         );
         return target;
@@ -1222,6 +1224,7 @@ fn name_only_target_from(name: &str, publisher: Option<&str>, snap: &Snapshot) -
     target.twin_installed = rules::twin_installed(
         &target.display_name,
         &target.namesakes,
+        &target.kin_namesakes,
         &target.publisher_tokens,
     );
     target

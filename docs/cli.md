@@ -49,6 +49,14 @@ The plan is shown once, each program then gets its own
 leftover scan and removal, and its own backup with `--backup`, and a summary
 follows. If any program
 failed, the batch exits with the code of the first one that did.
+The batch notes the protected list at its start and looks again before each
+later program. A listed entry gone or no longer readable since then, or an
+uninstaller still running when the wait ran out, stops the batch there: no
+further uninstaller, Store app removal or leftover removal starts, and the
+summary names what was removed, the listed entry that is gone and the
+programs left untouched. `apply_removal_plan` of `oxidize mcp` stops the same
+way. A program whose uninstaller the protected list keeps from starting is
+not run, and the batch goes on with the next.
 
 A program Windows no longer lists is scanned by name alone. Its publisher,
 which tells vendor folders and the vendor's files Windows remembers apart,
@@ -95,9 +103,12 @@ with `--json` or `-y`; otherwise the run keeps its own window for its questions.
 | 0 | done |
 | 1 | error |
 | 2 | the command line did not parse, or asked a command for what it does not do |
-| 3 | the program is still installed after its uninstall |
+| 3 | the uninstaller ended, but the program is still registered after the wait for its entry to go |
 | 4 | the removal is incomplete: an item failed or something is left |
 | 5 | cancelled: a question was answered no, or `--json` ran without `-y` |
+
+An uninstaller still running when the wait ran out is an error, 1, and no
+longer 3: what it may still delete cannot be told, so nothing more is removed.
 
 ## JSON output
 
@@ -120,8 +131,16 @@ says more. A dry
 run has `would_close`, `would_end` and `would_remove` instead, and
 `would_empty_folders` and `would_empty_keys`, what goes too because the
 removal leaves it empty; the dry run and the question in the terminal list
-those as well. With several names a batch
-prints `{"programs": [...], "uninstalled", "failed", "cancelled"}`; a single
+those as well. A dry run also has `would_stop`, for a program and for a Store
+app: why the protected list would stop the run before the uninstaller or the
+app's removal starts, or null. For a program the run then still closes and
+ends what `would_close` and `would_end` name, stops before the uninstaller,
+and nothing in `would_remove` goes; the run looks at the list again all the
+same. With several names a batch
+prints `{"programs": [...], "uninstalled", "failed", "cancelled", "untouched"}`;
+`untouched` lists the programs and Store apps a stopped batch did not start,
+each `{"kind", "program", "command"}` in the order they would have run, and
+is empty when the batch ran to its end. A single
 name keeps the single-program shape. `oxidize scan <program> --json` prints
 `program_name`, `installed` and `items`. In `oxidize list --json` every entry
 has a `kind`, `program` or `store`; a program also has `qualified_id`, its
@@ -153,7 +172,9 @@ has the code `pinned`.
 (the full path as compared: variables expanded, its real name, lower case),
 `protected`, `by` (the entry as written that covers it, or `null`) and
 `holds`, the entries inside it, which keep it from being removed as a whole.
-Without `--check` it prints the list's `file` and its `entries`.
+Without `--check` it prints the list's `file`, `files`, every file the
+entries come from (this account's own list, then the signed-in user's where
+that holds as well), and its `entries`.
 
 The protected list holds for `uninstall`, `scan --remove`, `orphans --remove`
 and the MCP server as well as for `clean`: a listed file or folder, one inside
@@ -163,7 +184,17 @@ it or a folder holding one is never removed, with or without `--yes`,
 with that sentence; a dry run shows it the same way, never as one that goes.
 An uninstaller whose install or data folder holds a listed entry is not
 started, and one that deleted a listed entry anyway ends the run with an
-error naming it.
+error naming it. The folder the uninstaller itself lies in is checked as a
+whole as well, so for an uninstaller in a launcher's folder one listed folder
+in it, such as saved games, keeps every game of that launcher from being
+uninstalled. With any entry on the list, these folders, the launcher's
+included, are also looked through for links into the list: a subfolder that
+cannot be read or more than 500,000 entries there keep every game of that
+launcher from being uninstalled, and the sentence says how to go on. When
+Oxidize cannot tell the signed-in user from the shell window of its desktop,
+as in a remote shell, a task without a session, a replacement or agentur shell,
+while Explorer restarts or in a run as SYSTEM, it cannot tell that user's
+list either, so nothing is removed or cleaned, and the run says so.
 
 ## What gets checked
 

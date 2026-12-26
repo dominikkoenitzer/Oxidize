@@ -25,9 +25,11 @@ pub const NOT_STARTED: &str = "the uninstall entry names a file Oxidize does not
 pub const UNREADABLE: &str =
     "The uninstall command could not be read with certainty, so nothing was started.";
 
+mod end;
 mod launch;
-mod wait;
+pub(crate) mod wait;
 
+pub use end::{run_until_stopped, End};
 pub use wait::Done;
 
 #[derive(Debug, Clone)]
@@ -206,7 +208,7 @@ impl std::fmt::Display for ProtectedStop {
 
 impl std::error::Error for ProtectedStop {}
 
-/// The uninstaller took an entry of the protected list. An error of its own.
+/// An entry of the protected list went while an uninstaller or a Store app's removal ran. An error of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtectedGone(pub Vec<String>);
 
@@ -214,13 +216,59 @@ impl std::fmt::Display for ProtectedGone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "The uninstaller deleted what the protected list names: {}.",
+            "What the protected list names, or the list file itself, is gone since the removal started: {}.",
             self.0.join(", ")
         )
     }
 }
 
 impl std::error::Error for ProtectedGone {}
+
+/// An entry of the protected list cannot be read after a removal ran, so whether it is still there cannot be told. An error of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedUnsure(pub Vec<String>);
+
+impl std::fmt::Display for ProtectedUnsure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Whether what the protected list names, or the list file itself, is still there cannot be told, as it cannot be read now: {}.",
+            self.0.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for ProtectedUnsure {}
+
+/// The wait for the uninstaller ran out: `STILL_RUNNING`, as an error of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StillRunning;
+
+impl std::fmt::Display for StillRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(STILL_RUNNING)
+    }
+}
+
+impl std::error::Error for StillRunning {}
+
+/// How a run that stopped with `e` ended, for the runs after it: read from the type of the error, not its words.
+pub fn end_of(e: &anyhow::Error) -> End {
+    if carries::<ProtectedGone>(e) || carries::<ProtectedUnsure>(e) {
+        End::ListedGone
+    } else if carries::<StillRunning>(e) {
+        End::StillRunning
+    } else if carries::<ProtectedStop>(e) {
+        End::NotStarted
+    } else {
+        End::Ran
+    }
+}
+
+/// Does `e` hold a `T`: as itself, as a cause in its chain, or as a context put on it (the chain shows a context only as its wrapper).
+fn carries<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<T>().is_some() || e.chain().any(|c| c.is::<T>())
+}
 
 /// Why the uninstaller must not start: one of `folders` is, holds or lies in
 /// an entry of the protected list, read now. The words leave the entry to the user.
@@ -288,13 +336,15 @@ fn listed_before(plan: &UninstallPlan) -> Result<Vec<(String, crate::clean::prot
         .map_err(|e| ProtectedStop(format!("The uninstaller was not started: {e:#}")).into())
 }
 
-/// After the uninstaller: every listed entry that was there before and is gone now.
-fn check_after(before: &[(String, crate::clean::protect::FileId)]) -> Result<()> {
-    let gone = crate::clean::protect::gone_since(before);
-    if gone.is_empty() {
-        Ok(())
+/// After a removal: a listed entry noted `before` that is gone now ends it, and so does one that cannot be read now.
+pub fn check_after(before: &[(String, crate::clean::protect::FileId)]) -> Result<()> {
+    let since = crate::clean::protect::gone_since(before);
+    if !since.gone.is_empty() {
+        Err(ProtectedGone(since.gone).into())
+    } else if !since.unsure.is_empty() {
+        Err(ProtectedUnsure(since.unsure).into())
     } else {
-        Err(ProtectedGone(gone).into())
+        Ok(())
     }
 }
 
@@ -353,20 +403,30 @@ pub fn start(
         bail!(missing);
     }
     let before = listed_before(plan)?;
-    let running: Vec<u32> = system::process_tree().iter().map(|p| p.0).collect();
+    let running =
+        system::process_tree().map(|tree| tree.iter().map(|p| (p.pid, p.start)).collect());
     let mut child = Command::new(exe)
         .args(args)
         .stdin(stdin)
         .stdout(stdout)
         .spawn()
         .map_err(|e| launch_error(e, exe))?;
-    let started = Started {
+    let mut started = Started {
         pid: Some(child.id()),
         running,
+        handle: None,
     };
     let start = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        let status = match child.try_wait() {
+            Ok(status) => status,
+            Err(e) => {
+                // Whether it still runs cannot be told: a listed entry gone wins, else it ends as a wait that ran out.
+                check_after(&before)?;
+                return Err(anyhow::Error::new(e).context(StillRunning));
+            }
+        };
+        if let Some(status) = status {
             break Some(status);
         }
         if max.is_some_and(|max| start.elapsed() >= max) {
@@ -377,6 +437,8 @@ pub fn start(
     if status.is_some() {
         check_after(&before)?;
     }
+    // While its handle is open, Windows does not give the uninstaller's id to another process.
+    started.handle = Some(std::sync::Arc::new(child));
     Ok(Ran {
         before,
         started,
@@ -385,11 +447,22 @@ pub fn start(
 }
 
 /// The uninstaller's first process, and the processes that ran before it started: what counts as the uninstaller while the wait looks for it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Started {
     pid: Option<u32>,
-    running: Vec<u32>,
+    /// Their ids and start times; None when the list could not be read before the start.
+    running: Option<Vec<(u32, u64)>>,
+    /// The first process, held open so that its id stays its own through the wait.
+    handle: Option<std::sync::Arc<std::process::Child>>,
 }
+
+impl PartialEq for Started {
+    fn eq(&self, other: &Self) -> bool {
+        self.pid == other.pid && self.running == other.running
+    }
+}
+
+impl Eq for Started {}
 
 /// Why the uninstaller is not started, known before anything runs: its file
 /// is really not there, it is no kind of file Oxidize starts, or where its
@@ -413,6 +486,20 @@ pub fn missing_program(plan: &UninstallPlan) -> Option<String> {
         launch::Launch::OtherKind => Some(format!("{NOT_STARTED}: {exe}")),
         launch::Launch::Unreadable => Some(format!("{UNREADABLE} {}", plan.argv.join(" "))),
     }
+}
+
+/// What a dry run names as the stop of `plan`, read now as the run reads it; `starts` is false where the run would not start the uninstaller.
+pub fn dry_run_stop(plan: &UninstallPlan, starts: bool) -> Option<ProtectedStop> {
+    launch::dry_run_stop(
+        starts,
+        || missing_program(plan).is_some(),
+        || stop_for(plan),
+    )
+}
+
+/// What keeps the uninstaller of `plan` from starting, read now in the run's order: a file that does not start, then the protected list.
+pub fn dry_run_refusal(plan: &UninstallPlan) -> Option<String> {
+    launch::dry_run_refusal(missing_program(plan), || stop_for(plan).map(|stop| stop.0))
 }
 
 fn launch_error(e: std::io::Error, exe: &str) -> anyhow::Error {
@@ -485,10 +572,14 @@ impl Ran {
     /// Whether the program is gone, once the uninstaller is done: `done` waits for that, and is asked only when its first process ended. Then the protected list is looked at again: an entry gone since the start ends the run with `ProtectedGone`, and a wait that ran out is no success.
     pub fn gone(&self, done: impl FnOnce() -> Done) -> Result<bool> {
         let done = if self.ended { done() } else { Done::Running };
-        match wait::after(done, crate::clean::protect::gone_since(&self.before)) {
+        let since = crate::clean::protect::gone_since(&self.before);
+        if since.gone.is_empty() && !since.unsure.is_empty() {
+            return Err(ProtectedUnsure(since.unsure).into());
+        }
+        match wait::after(done, since.gone) {
             wait::After::Done(gone) => Ok(gone),
             wait::After::ListedGone(gone) => Err(ProtectedGone(gone).into()),
-            wait::After::StillRunning => bail!(STILL_RUNNING),
+            wait::After::StillRunning => Err(StillRunning.into()),
         }
     }
 }
@@ -498,7 +589,7 @@ pub fn still_installed(program: &Program) -> bool {
     registry::key_exists(program.source.hive, &program.uninstall_subpath())
 }
 
-/// After the launched process exits, an EXE uninstaller may still be running as a detached copy, and go on deleting after its entry is gone. Wait while a process that looks like the uninstaller is alive, up to `max`, whether the entry is there or not. `msiexec /x` returns once it is done.
+/// After the launched process exits, an EXE uninstaller may still be running as a detached copy, and go on deleting after its entry is gone. Wait while a process that looks like the uninstaller is alive, up to `max`, whether the entry is there or not; a list of processes that cannot be read is no answer, so the wait goes on to `max`. `msiexec /x` returns once it is done.
 pub fn wait_for_completion(
     program: &Program,
     plan: &UninstallPlan,
@@ -506,9 +597,15 @@ pub fn wait_for_completion(
     started: &Started,
 ) -> Done {
     if plan.is_msi {
-        return wait::until_done(|| still_installed(program), || false, max, Duration::ZERO);
+        return wait::until_done(
+            || still_installed(program),
+            || Some(false),
+            max,
+            Duration::ZERO,
+        );
     }
-    // A drive root as the install folder would hold every program on the drive.
+    // A folder the scanner calls too wide, such as Program Files itself or a profile, would hold other programs.
+    let narrow = |dir: &std::path::PathBuf| !crate::scanner::is_protected_path(dir);
     let install_dir = crate::scanner::recorded_install_folder(program)
         .or_else(|| {
             program
@@ -517,28 +614,67 @@ pub fn wait_for_completion(
                 .map(util::expand_env_vars)
                 .map(std::path::PathBuf::from)
         })
-        .filter(|p| p.components().count() > 2);
+        .filter(narrow);
+    let command: Vec<std::path::PathBuf> =
+        command_folders(plan).into_iter().filter(narrow).collect();
+    let named: Vec<std::path::PathBuf> =
+        wait::named_folders(plan.argv.get(1..).unwrap_or_default())
+            .into_iter()
+            .filter(narrow)
+            .collect();
+    let package_caches: Vec<std::path::PathBuf> = [
+        system::known_folder(system::Known::ProgramData)
+            .or_else(|| crate::scanner::env_dir("ProgramData")),
+        system::known_folder(system::Known::LocalAppData)
+            .or_else(|| crate::scanner::env_dir("LOCALAPPDATA")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|data| data.join("Package Cache"))
+    .collect();
+    let temp: Vec<std::path::PathBuf> = ["TMP", "TEMP"]
+        .into_iter()
+        .filter_map(crate::scanner::env_dir)
+        .collect();
+    let windows = system::windows_dir();
+    // Matching on the file name alone waits for any unrelated program that happens to share it: a Steam game uninstalls through `steam.exe`, which runs the whole time, and every Squirrel app uninstalls through `Update.exe`. What the uninstaller started counts only where its helpers run, so a browser it opened does not keep the wait open.
+    let places = wait::Places {
+        install: install_dir.as_deref(),
+        command: &command,
+        named: &named,
+        package_caches: &package_caches,
+        temp: &temp,
+        windows: &windows,
+        under: &system::path_under,
+        temp_copy: &is_temp_uninstaller,
+    };
     let me = std::process::id();
-    // A running process is only ours if it runs from the program's own folder or is the uninstaller's copy of itself in %TEMP%. Matching on the file name alone waits for any unrelated program that happens to share it: a Steam game uninstalls through `steam.exe`, which runs the whole time, and every Squirrel app uninstalls through `Update.exe`. A process the uninstaller started counts whatever it is; one that ran before it started, a tray icon of the program or Oxidize itself, does not.
     let alive = || {
-        let tree = system::process_tree();
+        let tree = system::process_tree()?;
         let parents: std::collections::HashMap<u32, u32> = tree
             .iter()
-            .filter_map(|(pid, parent, _)| parent.map(|p| (*pid, p)))
+            .filter_map(|p| p.parent.map(|parent| (p.pid, parent)))
             .collect();
-        tree.iter().any(|(pid, _, exe)| {
-            *pid != me
-                && (started
-                    .pid
-                    .is_some_and(|root| wait::descends(*pid, root, &parents))
-                    || (!started.running.contains(pid)
-                        && exe.as_deref().is_some_and(|exe| {
-                            install_dir
-                                .as_deref()
-                                .is_some_and(|d| system::path_under(exe, d))
-                                || is_temp_uninstaller(exe)
-                        })))
-        })
+        let by_id: std::collections::HashMap<u32, &system::Process> =
+            tree.iter().map(|p| (p.pid, p)).collect();
+        let ran_before =
+            |p: &system::Process| wait::ran_before(started.running.as_deref(), p.pid, p.start);
+        // The walk up from a process ends at the shell and at a process that ran before the start.
+        let stop = |pid: u32| {
+            by_id
+                .get(&pid)
+                .is_some_and(|p| ran_before(p) || p.exe.as_deref().is_some_and(wait::is_shell))
+        };
+        Some(tree.iter().any(|p| {
+            p.pid != me
+                && places.counts(
+                    p.exe.as_deref(),
+                    started
+                        .pid
+                        .is_some_and(|root| wait::descends(p.pid, root, &parents, stop)),
+                    ran_before(p),
+                )
+        }))
     };
     wait::until_done(
         || still_installed(program),
@@ -1044,6 +1180,23 @@ mod tests {
     }
 
     #[test]
+    fn an_uninstaller_that_deletes_the_list_itself_is_named_after_it() {
+        let root = crate::backup::TestDir::new("oxidize_protect_list_gone_test");
+        let keep = root.join("Saves");
+        std::fs::create_dir_all(&keep).unwrap();
+        list_with(&root, &keep);
+        // It deletes the list's own folder; the next look would read no list at all.
+        let folder = root.join(r"list\Oxidize");
+        let plan = cmd_plan(&format!("rmdir /s /q \"{}\"", folder.display()), Vec::new());
+        let err = run(&plan).unwrap_err();
+        let gone = err
+            .downcast_ref::<ProtectedGone>()
+            .expect("an error of its own");
+        assert_eq!(gone.0, [folder.join("protected.txt").display().to_string()]);
+        assert!(keep.exists());
+    }
+
+    #[test]
     fn a_listed_folder_the_uninstaller_deleted_is_named() {
         let root = crate::backup::TestDir::new("oxidize_protect_uninstaller_gone_test");
         let keep = root.join("Elsewhere");
@@ -1087,7 +1240,7 @@ mod tests {
     fn until_written(done: &Path) -> Done {
         wait::until_done(
             || false,
-            || !done.exists(),
+            || Some(!done.exists()),
             Duration::from_secs(60),
             Duration::from_millis(100),
         )
@@ -1150,12 +1303,31 @@ mod tests {
         let out = || {
             wait::until_done(
                 || false,
-                || true,
+                || Some(true),
                 Duration::from_millis(300),
                 Duration::ZERO,
             )
         };
-        assert_eq!(ran.gone(out).unwrap_err().to_string(), STILL_RUNNING);
+        let err = ran.gone(out).unwrap_err();
+        assert_eq!(err.to_string(), STILL_RUNNING);
+        assert_eq!(end_of(&err), End::StillRunning);
+    }
+
+    #[test]
+    fn the_end_of_a_run_is_read_from_the_type_of_its_error() {
+        let gone = anyhow::Error::new(ProtectedGone(vec![r"C:\Keep".to_string()]));
+        assert_eq!(end_of(&gone), End::ListedGone);
+        assert_eq!(end_of(&gone.context("removing Paint")), End::ListedGone);
+        assert_eq!(end_of(&anyhow::Error::new(StillRunning)), End::StillRunning);
+        // A wait that cannot be told puts StillRunning on the error of try_wait as a context.
+        let unread =
+            anyhow::Error::new(std::io::Error::other("try_wait failed")).context(StillRunning);
+        assert_eq!(end_of(&unread), End::StillRunning);
+        let stop = anyhow::Error::new(ProtectedStop("not started".to_string()));
+        assert_eq!(end_of(&stop), End::NotStarted);
+        // Words alone are no end of their own.
+        assert_eq!(end_of(&anyhow::anyhow!("{STILL_RUNNING}")), End::Ran);
+        assert_eq!(end_of(&anyhow::anyhow!("access denied")), End::Ran);
     }
 
     #[test]
