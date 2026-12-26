@@ -634,12 +634,22 @@ pub fn remove_completely(
 }
 
 /// An item the earlier scan found High keeps that level and its reason: its
-/// proof was read before the uninstaller or the removal could take it.
+/// proof was read before the uninstaller or the removal could take it. A
+/// folder either scan asks about for what it holds stays asked about.
 fn keep_proven(report: &mut ScanReport, before: &ScanReport) {
     let same =
         |a: &Leftover, b: &Leftover| a.kind == b.kind && a.path.eq_ignore_ascii_case(&b.path);
+    let asks = |l: &Leftover| l.held.as_ref().is_some_and(|h| h.asks());
     for item in report.items.iter_mut() {
-        if item.confidence == Confidence::High {
+        // Of two looks into a folder the more careful one holds.
+        if let Some(asked) = before.items.iter().find(|b| asks(b) && same(b, item)) {
+            if item.confidence < asked.confidence {
+                item.confidence = asked.confidence;
+                item.reason = asked.reason.clone();
+            }
+            continue;
+        }
+        if item.confidence == Confidence::High || asks(item) {
             continue;
         }
         let proven = before

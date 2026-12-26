@@ -5,7 +5,7 @@
 //! sibling products, so the scanner descends into it and never flags it
 //! wholesale. Denylists keep the OS and shared locations out entirely.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -13,13 +13,14 @@ use std::thread;
 
 use crate::lnk;
 use crate::model::{
-    Confidence, Hive, Leftover, LeftoverKind, Package, Program, RegistrySource, ScanReport,
+    Confidence, Held, Hive, Leftover, LeftoverKind, Package, Program, RegistrySource, ScanReport,
     ScanTarget,
 };
 use crate::registry;
 use crate::system;
 use crate::util::{self, normalize, significant_tokens};
 
+mod content;
 pub(crate) mod guards;
 mod links;
 mod records;
@@ -428,7 +429,35 @@ fn build_target_from(
             }
         }
     }
+    as_it_is_now(&mut target);
     target
+}
+
+/// Look into the vendor's folders the target counts as the program's: one that holds something nobody vouches for is asked about from now on, and nothing is proven by lying in it. An answer never turns back.
+fn as_it_is_now(target: &mut ScanTarget) {
+    if let Some(dir) = target.vendor_dir.take() {
+        if vendor_folder_strangers(&dir, target).is_empty() {
+            target.vendor_dir = Some(dir);
+        } else {
+            target.vendor_dir_asked = Some(dir);
+        }
+    }
+    // The vendor's folder itself, recorded as the install folder.
+    let vendors = target
+        .install_location
+        .as_deref()
+        .filter(|_| target.install_vouched)
+        .filter(|loc| {
+            loc.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|leaf| {
+                    (is_brand_name(leaf, target) || matches_publisher(leaf, target))
+                        && !is_exact_product(leaf, target)
+                })
+        });
+    if vendors.is_some_and(|loc| !vendor_folder_strangers(loc, target).is_empty()) {
+        target.install_vouched = false;
+    }
 }
 
 // Brand
@@ -749,13 +778,13 @@ fn proving_brand(target: &ScanTarget) -> Option<&str> {
     (!target.publisher_guessed && target.publisher.as_deref().is_some_and(names)).then_some(brand)
 }
 
-/// Does the vendor's folder at `dir` hold a folder named for another of the
-/// vendor's products: one that carries the brand or reads as a product name,
-/// with a word in it that is not the program's own (`Corvane Studio` beside
-/// `Corvane Glide`)? Plain folders such as `Logs` name no product.
-fn holds_other_product(dir: &Path, target: &ScanTarget) -> bool {
+/// The folders in the vendor's folder at `dir` named for another of the
+/// vendor's products: each carries the brand or reads as a product name, with
+/// a word in it that is not the program's own (`Corvane Studio` beside
+/// `Corvane Glide`). Plain folders such as `Logs` name no product.
+fn other_products(dir: &Path, target: &ScanTarget) -> BTreeSet<String> {
     let Some(brand) = target.brand.as_deref() else {
-        return false;
+        return BTreeSet::new();
     };
     let own = own_name_words(target);
     // The program's whole name glued into one word is its own too:
@@ -776,17 +805,152 @@ fn holds_other_product(dir: &Path, target: &ScanTarget) -> bool {
         .into_iter()
         .flatten()
         .flatten()
-        .any(|entry| {
-            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                return false;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let words = significant_tokens(&name);
+        .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| {
+            let words = significant_tokens(name);
             !words.is_empty()
                 && !words.iter().all(is_own)
-                && (rules::carries_joined(&self::words(&name), brand)
-                    || score_product(&name, target).is_some())
+                && (rules::carries_joined(&self::words(name), brand)
+                    || score_product(name, target).is_some())
         })
+        .collect()
+}
+
+/// What lies in the vendor's folder at `dir` and nobody vouches for, by name: it goes whole only when there is nothing. Known is what carries the program's whole name, the install folder, a folder whose name says its content is made anew, and a file like a log. Whatever cannot be read is not known. A folder that is not there holds nothing.
+///
+/// Where the vendor's folder has the program's own whole name, `Corvane` of the program Corvane, it is the program's folder and its parts have any name: there only a folder named for another product counts.
+fn vendor_folder_strangers(dir: &Path, target: &ScanTarget) -> BTreeSet<String> {
+    let leaf = dir.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    if is_exact_product(leaf, target) {
+        return other_products(dir, target);
+    }
+    let loc = target
+        .install_location
+        .as_deref()
+        .filter(|_| target.install_vouched)
+        .map(norm_path_key);
+    let mut out = BTreeSet::new();
+    strangers_below(dir, "", loc.as_deref(), target, &mut out);
+    out
+}
+
+/// `above` is the way from the vendor's folder down to `dir`, for the names.
+fn strangers_below(
+    dir: &Path,
+    above: &str,
+    loc: Option<&str>,
+    target: &ScanTarget,
+    out: &mut BTreeSet<String>,
+) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            out.insert(format!("{above}(cannot be read)"));
+            return;
+        }
+    };
+    let named = |name: &str| {
+        is_exact_with_version(name, target)
+            || content::own_with_helper(name, &target.display_name)
+            || content::own_with_helper(name, &target.name_tokens.concat())
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            out.insert(format!("{above}(cannot be read)"));
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        let shown = format!("{above}{name}");
+        let known = match entry.file_type() {
+            Ok(ft) if ft.is_file() => {
+                let stem = name
+                    .rsplit_once('.')
+                    .map_or(name.as_str(), |(stem, _)| stem);
+                content::like_a_log(&name)
+                    || named(stem)
+                    || target.exe_names.contains(&name.to_lowercase())
+            }
+            Ok(ft) => {
+                let path = entry.path();
+                let key = norm_path_key(&path);
+                if ft.is_dir() && fs::read_dir(&path).is_err() {
+                    false
+                } else if ft.is_dir() && loc.is_some_and(|loc| dir_contains(&key, loc)) {
+                    // On the way down to the install folder: known when everything in it is.
+                    strangers_below(&path, &format!("{shown}\\"), loc, target, out);
+                    true
+                } else {
+                    content::made_anew(&name) || named(&name) || loc == Some(key.as_str())
+                }
+            }
+            Err(_) => false,
+        };
+        if !known {
+            out.insert(shown);
+        }
+    }
+}
+
+/// How the scan lists the vendor's folder at `dir`, for the reason `sure` when everything in it is known and the brand proves it, and what it saw in it.
+fn vendor_folder_grade(
+    dir: &Path,
+    target: &ScanTarget,
+    sure: &str,
+) -> (Confidence, String, Arc<Held>) {
+    let names = vendor_folder_strangers(dir, target);
+    let (conf, reason) = if !names.is_empty() {
+        (Confidence::Medium, asked_about(&names))
+    } else if proven_by_brand(dir, target) {
+        (Confidence::High, sure.to_string())
+    } else {
+        let why = "a folder named with the first word of the publisher's name";
+        (Confidence::Medium, why.to_string())
+    };
+    (conf, reason, Arc::new(Held { names }))
+}
+
+/// Why a vendor's folder that holds `names` is asked about.
+fn asked_about(names: &BTreeSet<String>) -> String {
+    let what = content::first_and_more(names.iter());
+    format!("the vendor's folder, but it also holds {what}, which may not be the program's")
+}
+
+/// Does the brand prove that the folder at `dir` is the vendor's? The publisher's whole name does. A brand that is only the first word of a longer name does with the install folder inside.
+fn proven_by_brand(dir: &Path, target: &ScanTarget) -> bool {
+    let leaf = dir.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    let key = norm_path_key(dir);
+    brand_is_whole(target)
+        || is_publisher_exactly(leaf, target)
+        || target
+            .install_location
+            .as_deref()
+            .is_some_and(|loc| holds_install(&key, &norm_path_key(loc)))
+}
+
+/// The same for a key, a link type or a path that is gone, which hold no folder: there a folder of that name on the install folder's path is the second proof.
+fn brand_proves_name(name: &str, target: &ScanTarget) -> bool {
+    brand_is_whole(target)
+        || is_publisher_exactly(name, target)
+        || target.install_location.as_deref().is_some_and(|loc| {
+            loc.components()
+                .filter_map(|c| c.as_os_str().to_str())
+                .any(|part| normalize(part) == normalize(name))
+        })
+}
+
+/// Is the brand the publisher's whole name, not only its first word?
+fn brand_is_whole(target: &ScanTarget) -> bool {
+    let (Some(brand), Some(publisher)) = (&target.brand, &target.publisher) else {
+        return false;
+    };
+    let split: Vec<String> = words(publisher)
+        .into_iter()
+        .filter(|w| !COMPANY_FORMS.contains(&w.as_str()))
+        .collect();
+    content::brand_is_whole_name(brand, &company_words(publisher))
+        || content::brand_is_whole_name(brand, &split)
 }
 
 /// Is the recorded install folder the program's own? Its path has to be
@@ -828,10 +992,7 @@ fn vendor_dir_of(
         return None;
     }
     let dir = root.join(first);
-    if is_protected_path_in(&dir, protected)
-        || others.iter().any(|o| system::path_under(o, &dir))
-        || holds_other_product(&dir, target)
-    {
+    if is_protected_path_in(&dir, protected) || others.iter().any(|o| system::path_under(o, &dir)) {
         return None;
     }
     let foreign = runs.iter().any(|(names, exe)| {
@@ -1245,6 +1406,7 @@ pub fn name_target(name: &str, publisher: Option<&str>) -> ScanTarget {
         brand_alone: false,
         install_vouched: false,
         vendor_dir: None,
+        vendor_dir_asked: None,
         shorter_namesakes: Vec::new(),
         name_in_use: false,
         namesakes: Vec::new(),
@@ -1834,8 +1996,11 @@ fn path_names_brand(p: &Path, target: &ScanTarget) -> bool {
     let Some(brand) = proving_brand(target) else {
         return false;
     };
-    below_root(p, &install_roots())
-        .is_some_and(|(_, segments)| segments.iter().any(|s| carries_brand(s, brand)))
+    below_root(p, &install_roots()).is_some_and(|(_, segments)| {
+        segments
+            .iter()
+            .any(|s| carries_brand(s, brand) && brand_proves_name(s, target))
+    })
 }
 
 /// The folders that are wholly the program's: its own install folder and
@@ -2359,6 +2524,63 @@ fn holds_namesake_child(dir: &Path, target: &ScanTarget) -> bool {
     })
 }
 
+/// List the vendor's folder at `path` as sure as its content allows, and, when it is asked about, the program's own folders in it by themselves.
+fn push_vendor_folder(
+    path: &Path,
+    target: &ScanTarget,
+    other_installs: &[PathBuf],
+    name_shared: bool,
+    sure: &str,
+    out: &mut Vec<Leftover>,
+    roots: &[PathBuf],
+) {
+    let (conf, reason, held) = vendor_folder_grade(path, target, sure);
+    let before = out.len();
+    push_dir_leftover(out, path.to_path_buf(), conf, reason, roots);
+    for item in &mut out[before..] {
+        item.held = Some(held.clone());
+    }
+    if conf != Confidence::High {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let unproven = name_shared || !publisher_proves(name, target);
+        let note = format!("in vendor folder {name}");
+        flag_product_children(path, target, other_installs, unproven, out, &note, roots);
+    }
+}
+
+/// The answer about a folder's content holds for every find of that folder and of each folder that holds it, whatever else speaks for them.
+fn lower_what_is_asked_about(items: &mut [Leftover]) {
+    let asked: Vec<(String, Arc<Held>, String)> = items
+        .iter()
+        .filter(|l| l.kind == LeftoverKind::Directory && l.confidence != Confidence::High)
+        .filter_map(|l| {
+            let held = l.held.as_ref().filter(|h| h.asks())?;
+            Some((
+                norm_path_key(Path::new(&l.path)),
+                held.clone(),
+                l.reason.clone(),
+            ))
+        })
+        .collect();
+    if asked.is_empty() {
+        return;
+    }
+    for item in items
+        .iter_mut()
+        .filter(|l| l.kind == LeftoverKind::Directory && l.confidence == Confidence::High)
+    {
+        let key = norm_path_key(Path::new(&item.path));
+        if let Some((_, held, reason)) = asked.iter().find(|(k, ..)| holds_install(&key, k)) {
+            item.confidence = Confidence::Medium;
+            item.reason = reason.clone();
+            item.held = Some(held.clone());
+        }
+    }
+}
+
 /// Flag product-matching children of `parent`, never `parent` itself. A
 /// child counts by the key rule, so the folders of the vendor's other
 /// channels and test builds stay, and a child that is or holds another
@@ -2549,13 +2771,17 @@ fn scan_children(
                 // installed and no other program inside: all of it goes. A
                 // folder in it named for another of their products may be
                 // that product's data, kept after it was uninstalled, so then
-                // it is worth a look first.
-                let conf = if holds_other_product(&path, target) {
-                    Confidence::Medium
-                } else {
-                    Confidence::High
-                };
-                push_dir_leftover(out, path, conf, VENDOR_FOLDER.to_string(), roots);
+                // it is worth a look first, and what is the program's own in
+                // it is found by itself.
+                push_vendor_folder(
+                    &path,
+                    target,
+                    other_installs,
+                    name_shared,
+                    VENDOR_FOLDER,
+                    out,
+                    roots,
+                );
             } else if is_exact_product(&name, target)
                 && !target.vendor_is_shared
                 && !houses_other
@@ -2736,13 +2962,20 @@ fn scan_filesystem(target: &ScanTarget, snap: &Snapshot) -> Vec<Leftover> {
         let Some(loc) = &target.install_location else {
             return out;
         };
-        if let Some(dir) = target.vendor_dir.as_ref().filter(|d| d.is_dir()) {
-            push_dir_leftover(
+        let around = target
+            .vendor_dir
+            .as_ref()
+            .or(target.vendor_dir_asked.as_ref());
+        if let Some(dir) = around.filter(|d| d.is_dir()) {
+            let sure =
+                "the vendor's folder around the install folder, nothing else of theirs is installed";
+            push_vendor_folder(
+                dir,
+                target,
+                other_installs,
+                name_shared,
+                sure,
                 &mut out,
-                dir.clone(),
-                Confidence::High,
-                "the vendor's folder around the install folder, nothing else of theirs is installed"
-                    .to_string(),
                 roots,
             );
         }
@@ -2805,6 +3038,7 @@ fn scan_filesystem(target: &ScanTarget, snap: &Snapshot) -> Vec<Leftover> {
     }
     let mut out: Vec<Leftover> = run_all(jobs).into_iter().flatten().collect();
     demote_vendor_folders_in_use(&mut out, snap);
+    lower_what_is_asked_about(&mut out);
 
     dedupe_by_path(&mut out);
     let mut out = dedupe_nested_fs(out);
@@ -3131,14 +3365,16 @@ fn take_vendor_key(
                 && !holds_others(hive, &sub, target)
                 && subkey_goes_with_program(hive, &sub, name, target).is_some()
         });
-    if whole && target.foldless_kin {
+    let doubt = if target.foldless_kin {
+        Some("the vendor's key; an installer entry of theirs that records no folder is installed")
+    } else if !brand_proves_name(vendor, target) {
+        Some("a key named with the first word of the publisher's name")
+    } else {
+        None
+    };
+    if let Some(why) = doubt.filter(|_| whole) {
         // Each subkey still goes on its own proof, as when another program has the name.
-        out.push(Leftover::reg_key(
-            hive,
-            path,
-            Confidence::Medium,
-            "the vendor's key; an installer entry of theirs that records no folder is installed",
-        ));
+        out.push(Leftover::reg_key(hive, path, Confidence::Medium, why));
         take_own_subkeys(hive, path, vendor, target, 1, out);
         return;
     }
@@ -3815,6 +4051,9 @@ pub fn scan(target: &ScanTarget, installed: bool) -> ScanReport {
 
 /// `scan` reading the system through `snap`.
 pub fn scan_with(target: &ScanTarget, installed: bool, snap: &Snapshot) -> ScanReport {
+    let mut target = target.clone();
+    as_it_is_now(&mut target);
+    let target = &target;
     // The phases only read, so they run at the same time. Their findings are
     // joined in this order, whichever finishes first.
     let mut handlers = Vec::new();
@@ -3847,6 +4086,7 @@ pub fn scan_with(target: &ScanTarget, installed: bool, snap: &Snapshot) -> ScanR
         .cloned()
         .collect();
     no_proof_inside_others(&mut items, target, &installs);
+    lower_what_is_asked_about(&mut items);
 
     // Link types and shortcuts that lead into a folder this scan removes
     // lead nowhere once it is gone, whatever product they were made for.
@@ -4495,11 +4735,16 @@ mod tests {
     /// What a target reads from the system, with `programs` installed and
     /// no Store app, service or scheduled task.
     fn installed(programs: Vec<Program>) -> Snapshot {
+        installed_under(standard_roots(), programs)
+    }
+
+    /// The same with the folders whose children are inspected.
+    fn installed_under(roots: Vec<PathBuf>, programs: Vec<Program>) -> Snapshot {
         Snapshot::with_programs(programs)
             .with_store_apps(Vec::new())
             .with_services(Vec::new())
             .with_tasks(Vec::new())
-            .with_roots(standard_roots())
+            .with_roots(roots)
     }
 
     /// A target by name, with no program installed.
@@ -5436,7 +5681,7 @@ mod tests {
         let entry = registered("Lumen", Some(&lumen.to_string_lossy()), None, None);
         // Each round is a scan of its own in the same process.
         let offered = || {
-            let snap = installed(vec![entry.clone()]).with_roots(Vec::new());
+            let snap = installed_under(Vec::new(), vec![entry.clone()]);
             let target = build_target_with(&entry, &snap);
             scan_filesystem(&target, &snap)
                 .iter()
@@ -5857,6 +6102,224 @@ mod tests {
         fs::create_dir_all(vendor.join("Brightway Studio")).unwrap();
         let t = build_target_from(&player, Some(loc), &[], &[], &snap);
         assert_eq!(t.vendor_dir, None);
+    }
+
+    /// The scan of a folder `Corvane` that holds `entries` (a folder ends in `\`) for the program "Corvane Glide", with every folder it lists and how sure.
+    fn vendor_folder_with(
+        entries: &[&str],
+        change: impl Fn(&Path, &mut ScanTarget),
+    ) -> Vec<(String, Confidence, String)> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = crate::backup::TestDir::new(&format!("oxidize_vendor_folder_test_{n}"));
+        fs::create_dir_all(base.join("Corvane")).unwrap();
+        for entry in entries {
+            let path = entry
+                .split('\\')
+                .filter(|part| !part.is_empty())
+                .fold(base.join("Corvane"), |p, part| p.join(part));
+            if entry.ends_with('\\') {
+                fs::create_dir_all(&path).unwrap();
+            } else {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, "x").unwrap();
+            }
+        }
+        let mut t = target();
+        t.brand = Some("corvane".to_string());
+        t.brand_alone = true;
+        change(&base, &mut t);
+        as_it_is_now(&mut t);
+        let snap = installed_under(vec![base.to_path_buf()], Vec::new());
+        let whole = norm_path_key(&base);
+        let mut found: Vec<_> = scan_filesystem(&t, &snap)
+            .into_iter()
+            .map(|l| {
+                let key = norm_path_key(Path::new(&l.path));
+                (key[whole.len() + 1..].to_string(), l.confidence, l.reason)
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    }
+
+    fn graded(found: &[(String, Confidence, String)]) -> Vec<(&str, Confidence)> {
+        found.iter().map(|(p, c, _)| (p.as_str(), *c)).collect()
+    }
+
+    const BOTH: [(&str, Confidence); 2] = [
+        ("corvane", Confidence::Medium),
+        (r"corvane\glide", Confidence::High),
+    ];
+
+    #[test]
+    fn a_vendor_folder_with_anything_unknown_in_it_is_asked_about() {
+        for other in [
+            "Quill\\",
+            "R\\",
+            "Data\\",
+            "Shared\\",
+            "Projects\\",
+            "Downloads\\",
+            "Player\\",
+            "Studio\\",
+            "letter.odt",
+            "notes.txt",
+        ] {
+            let found = vendor_folder_with(&["Glide\\", "Logs\\", other], |_, _| ());
+            assert_eq!(graded(&found), BOTH, "{other}");
+            let name = other.trim_end_matches('\\');
+            assert!(found[0].2.contains(name), "{}", found[0].2);
+        }
+        let found = vendor_folder_with(&["Glide\\", "Quill\\", "Data\\", "a.txt"], |_, _| ());
+        assert!(found[0].2.contains("Data and 2 more"), "{}", found[0].2);
+    }
+
+    #[test]
+    fn a_vendor_folder_with_only_what_is_known_goes_whole() {
+        for known in [
+            &["Glide\\", "Logs\\"][..],
+            &["Glide\\", "glide.log", "glide.exe", "Crash Reports\\"][..],
+            &["Corvane Glide\\", "CorvaneGlideInstaller\\"][..],
+            &[][..],
+        ] {
+            let found = vendor_folder_with(known, |_, _| ());
+            assert_eq!(graded(&found), [("corvane", Confidence::High)], "{known:?}");
+        }
+    }
+
+    #[test]
+    fn the_install_folder_in_the_vendors_folder_does_not_make_the_rest_known() {
+        let installed_below = |base: &Path, t: &mut ScanTarget| {
+            t.install_location = Some(base.join("Corvane").join("Glide"));
+            t.install_vouched = true;
+            t.vendor_dir = Some(base.join("Corvane"));
+        };
+        let found = vendor_folder_with(&["Glide\\bin\\", "Quill\\"], installed_below);
+        assert_eq!(graded(&found), BOTH);
+        let found = vendor_folder_with(&["Glide\\bin\\", "Logs\\"], installed_below);
+        assert_eq!(graded(&found), [("corvane", Confidence::High)]);
+        // The vendor's folder itself is recorded as the install folder.
+        let recorded = |base: &Path, t: &mut ScanTarget| {
+            t.install_location = Some(base.join("Corvane"));
+            t.install_vouched = true;
+        };
+        let found = vendor_folder_with(&["Glide\\", "Quill\\"], recorded);
+        assert_eq!(graded(&found), BOTH);
+        // A folder on the way to the install folder is known by what is in it.
+        let deep = |base: &Path, t: &mut ScanTarget| {
+            t.install_location = Some(base.join("Corvane").join("Versions").join("v-3f2a"));
+            t.install_vouched = true;
+        };
+        let found = vendor_folder_with(&["Versions\\v-3f2a\\"], deep);
+        assert_eq!(found[0].1, Confidence::High);
+        let found = vendor_folder_with(&["Versions\\v-3f2a\\", "Versions\\Quill\\"], deep);
+        assert_eq!(
+            (found[0].0.as_str(), found[0].1),
+            ("corvane", Confidence::Medium)
+        );
+        assert!(found[0].2.contains(r"Versions\Quill"), "{}", found[0].2);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_is_not_known() {
+        let dir = crate::backup::TestDir::new("oxidize_vendor_unreadable_test");
+        // Listing a file as a folder fails with another word than "not there".
+        fs::create_dir_all(&*dir).unwrap();
+        fs::write(dir.join("Corvane"), "x").unwrap();
+        let mut t = target();
+        t.brand = Some("corvane".to_string());
+        t.brand_alone = true;
+        assert!(!vendor_folder_strangers(&dir.join("Corvane"), &t).is_empty());
+        assert!(vendor_folder_strangers(&dir.join("Gone"), &t).is_empty());
+    }
+
+    #[test]
+    fn one_word_of_the_programs_name_is_another_name() {
+        let studio = |_: &Path, t: &mut ScanTarget| {
+            let named = name_target("Corvane Glide Studio", Some("Corvane LLC"));
+            t.display_name = named.display_name;
+            t.name_tokens = named.name_tokens;
+        };
+        for (folder, conf) in [
+            ("Studio", Confidence::Medium),
+            ("Glide", Confidence::Medium),
+            ("Glide Studio", Confidence::High),
+        ] {
+            let found = vendor_folder_with(&[&format!("{folder}\\")], studio);
+            assert_eq!(
+                (found[0].0.as_str(), found[0].1),
+                ("corvane", conf),
+                "{folder}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_word_of_the_publishers_name_proves_no_folder_by_itself() {
+        let longer = |t: &mut ScanTarget| t.publisher = Some("Corvane Tree Software".to_string());
+        let found = vendor_folder_with(&["Glide\\"], |_, t| longer(t));
+        assert_eq!(found[0].1, Confidence::Medium, "{found:?}");
+        // The install folder lies in it: the second proof.
+        let found = vendor_folder_with(&["Glide\\"], |base, t| {
+            longer(t);
+            t.install_location = Some(base.join("Corvane").join("Glide"));
+        });
+        assert_eq!(graded(&found), [("corvane", Confidence::High)]);
+        let mut t = target();
+        t.brand = Some("corvane".to_string());
+        t.brand_alone = true;
+        assert!(brand_proves_name("corvane", &t));
+        longer(&mut t);
+        assert!(!brand_proves_name("corvane", &t));
+        t.install_location = Some(Path::new("Corvane").join("Glide"));
+        assert!(brand_proves_name("Corvane", &t));
+    }
+
+    #[test]
+    fn a_folder_of_the_vendors_that_came_after_the_first_look_is_seen() {
+        let base = crate::backup::TestDir::new("oxidize_vendor_late_test");
+        let dir = base.join("Corvane");
+        fs::create_dir_all(dir.join("Glide")).unwrap();
+        let mut t = target();
+        t.vendor_dir = Some(dir.clone());
+        as_it_is_now(&mut t);
+        assert_eq!(t.vendor_dir.as_deref(), Some(dir.as_path()));
+        fs::create_dir_all(dir.join("Quill")).unwrap();
+        let late = dir.join("Quill").join("quill.exe");
+        as_it_is_now(&mut t);
+        // It is asked about, and what lies in it proves nothing any more.
+        assert_eq!((&t.vendor_dir, &t.vendor_dir_asked), (&None, &Some(dir)));
+        assert!(!owned_folders(&t)
+            .iter()
+            .any(|d| system::path_under(&late, d)));
+    }
+
+    #[test]
+    fn the_answer_about_a_folder_holds_for_every_find_of_it() {
+        let folder = |path: &str, conf, names: &[&str]| {
+            let mut l = Leftover::fs(
+                LeftoverKind::Directory,
+                PathBuf::from(path),
+                conf,
+                "folder",
+                None,
+                false,
+            );
+            let names = names.iter().map(|n| n.to_string()).collect();
+            l.held = Some(Arc::new(Held { names }));
+            l
+        };
+        let mut items = vec![
+            folder(r"D:\Apps\Corvane", Confidence::High, &[]),
+            folder(r"D:\Apps\Corvane", Confidence::Medium, &["Quill"]),
+            folder(r"D:\Apps", Confidence::High, &[]),
+            folder(r"D:\Apps\Corvane\Glide", Confidence::High, &[]),
+        ];
+        lower_what_is_asked_about(&mut items);
+        let conf: Vec<_> = items.iter().map(|l| l.confidence).collect();
+        use Confidence::{High, Medium};
+        assert_eq!(conf, [Medium, Medium, Medium, High]);
     }
 
     /// A test's own folder right below `%LOCALAPPDATA%`, where programs keep
@@ -6629,7 +7092,7 @@ mod tests {
         // `AppData\Local\Brightway` holds a longer namesake; that does not
         // make it a family folder when nothing else carries the name.
         for dir in [
-            r"Brightway\Downloads\brightway-player",
+            r"Brightway\Crash Reports\brightway-player",
             r"Brightway\logs",
             r"Brightway\BrightwayPlayerInstaller",
             r"Other Vendor\Brightway",

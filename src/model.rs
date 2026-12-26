@@ -1,7 +1,9 @@
 //! Shared data model. Nothing here touches Windows, so the matching and
 //! formatting logic can be unit-tested without a real registry.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -261,6 +263,20 @@ impl LeftoverKind {
     }
 }
 
+/// What a folder held, when it was looked into, that may not be the program's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Held {
+    /// The names, below the folder, of what nobody vouches for. Empty when everything in it is known.
+    pub names: BTreeSet<String>,
+}
+
+impl Held {
+    /// Is there anything in it a person has to be asked about?
+    pub fn asks(&self) -> bool {
+        !self.names.is_empty()
+    }
+}
+
 /// One leftover discovered by the scanner.
 #[derive(Debug, Clone, Serialize)]
 pub struct Leftover {
@@ -287,6 +303,9 @@ pub struct Leftover {
     /// one sentence. Such an item is shown, never removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protected: Option<String>,
+    /// Set for a folder whose content decides whether it goes whole: what the scan saw in it.
+    #[serde(skip)]
+    pub held: Option<Arc<Held>>,
 }
 
 impl Leftover {
@@ -308,6 +327,7 @@ impl Leftover {
             value_name: None,
             name: None,
             protected: None,
+            held: None,
         }
     }
 
@@ -540,6 +560,8 @@ pub struct ScanTarget {
     /// The vendor's folder the install folder sits in, when nothing else
     /// installed is in it and nothing else of the vendor's is installed.
     pub vendor_dir: Option<PathBuf>,
+    /// The vendor's folder the install folder sits in, when something in it is not known to be the program's: it is asked about.
+    pub vendor_dir_asked: Option<PathBuf>,
     /// The names of other installed programs made of only some of this
     /// program's words, sorted: the stable build's when this is its Beta. A
     /// folder or key named exactly so is theirs.

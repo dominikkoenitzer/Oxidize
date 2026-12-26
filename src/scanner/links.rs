@@ -7,11 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
-    carries_brand, dir_contains, env_dir, exe_missing, fs_denied, holds_other_product,
-    is_brand_name, is_exact_product, is_product_name, locate_exe, matches_publisher,
-    named_path_confidence, norm_path_key, other_program_install_dirs, own_install_folder,
-    owned_folders, path_names_product, path_within_shared_dir, push_dir_leftover, score_product,
-    Snapshot,
+    carries_brand, dir_contains, env_dir, exe_missing, fs_denied, is_brand_name, is_exact_product,
+    is_product_name, locate_exe, matches_publisher, named_path_confidence, norm_path_key,
+    other_program_install_dirs, own_install_folder, owned_folders, path_names_product,
+    path_within_shared_dir, push_dir_leftover, score_product, Snapshot,
 };
 use crate::model::{Confidence, Hive, Leftover, LeftoverKind, Program, ScanTarget};
 use crate::{lnk, registry, system, util};
@@ -266,7 +265,9 @@ struct Allowed {
 /// with nothing else of theirs installed is High, the product's name alone
 /// Medium. The word has to name the publisher (see `proving_brand`).
 fn scheme_names_program(scheme: &str, target: &ScanTarget) -> Option<Confidence> {
-    let brand = super::proving_brand(target).is_some_and(|brand| carries_brand(scheme, brand));
+    let brand = super::proving_brand(target).is_some_and(|brand| {
+        carries_brand(scheme, brand) && super::brand_proves_name(brand, target)
+    });
     if brand {
         Some(Confidence::High)
     } else {
@@ -585,18 +586,13 @@ fn scan_temp_dir(root: &Path, target: &ScanTarget, snap: &Snapshot) -> Vec<Lefto
         }
         // The vendor's own temp folder, with nothing else of theirs installed.
         if is_brand_name(&name, target) {
-            // One that holds a folder of another of their products is not
-            // the program's as a whole.
-            let conf = if holds_other_product(&path, target) {
-                Confidence::Medium
-            } else {
-                Confidence::High
-            };
-            push_dir_leftover(
+            super::push_vendor_folder(
+                &path,
+                target,
+                &others,
+                target.name_in_use,
+                "the vendor's temp folder, nothing else of theirs is installed",
                 &mut out,
-                path,
-                conf,
-                "the vendor's temp folder, nothing else of theirs is installed".to_string(),
                 snap.roots(),
             );
             continue;
@@ -896,7 +892,7 @@ mod tests {
     #[test]
     fn the_vendors_temp_folder_goes_only_when_nothing_else_of_theirs_is_installed() {
         let root = crate::backup::TestDir::new("oxidize_brand_temp_test");
-        fs::create_dir_all(root.join(r"Brightway\http")).unwrap();
+        fs::create_dir_all(root.join(r"Brightway\Logs")).unwrap();
         fs::create_dir_all(root.join("Other Tool")).unwrap();
         let snap = Snapshot::with_programs(Vec::new());
 
@@ -904,6 +900,11 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(Path::new(&found[0].path), root.join("Brightway"));
         assert_eq!(found[0].confidence, Confidence::High);
+
+        // A folder nobody vouches for in it: it is asked about.
+        fs::create_dir_all(root.join(r"Brightway\http")).unwrap();
+        let asked = scan_temp_dir(&root, &brightway(true), &snap);
+        assert_eq!(asked[0].confidence, Confidence::Medium, "{asked:?}");
 
         // Another product of theirs is installed: the vendor's folder stays.
         assert!(scan_temp_dir(&root, &brightway(false), &snap).is_empty());
