@@ -62,7 +62,7 @@ impl Claims {
                 .into_iter()
                 .flatten()
             {
-                if let Some(exe) = system::command_exe(cmd) {
+                for exe in system::command_programs(cmd) {
                     if let Some(dir) = exe.parent() {
                         push_dir(&dir.to_string_lossy());
                     }

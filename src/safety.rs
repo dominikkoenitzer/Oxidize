@@ -1074,19 +1074,23 @@ mod tests {
     #[test]
     fn a_key_whose_removal_is_refused_leaves_no_backup() {
         let _cleanup = crate::backup::TestCleanup(vec![crate::backup::backups_base().unwrap()]);
-        // A shared key every profile has: the delete refuses it, so nothing goes.
-        let item = Leftover::reg_key(
-            Hive::CurrentUser,
-            r"SOFTWARE\Policies",
-            Confidence::High,
-            "test",
-        );
+        // A shared key every profile has is refused by the rule; the removal runs on a stand-in.
+        assert!(registry::is_shared_root_key(r"SOFTWARE\Policies"));
+        struct Shared(String);
+        impl Drop for Shared {
+            fn drop(&mut self) {
+                let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+                let _ = hkcu.delete_subkey_all(&self.0);
+            }
+        }
+        let shared = Shared(registry::test_shared_key());
+        assert!(registry::is_shared_root_key(&shared.0));
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        hkcu.create_subkey(&shared.0).unwrap();
+        let item = Leftover::reg_key(Hive::CurrentUser, &shared.0, Confidence::High, "test");
         let outcome = remove_leftovers(&[item], "Example Refused", &with_backups()).unwrap();
         assert_eq!(outcome.failed, 1);
-        assert!(!registry::key_absent(
-            Hive::CurrentUser,
-            r"SOFTWARE\Policies"
-        ));
+        assert!(!registry::key_absent(Hive::CurrentUser, &shared.0));
         assert!(outcome.backup_name.is_none() && outcome.backup_dir.is_none());
         assert!(no_backup_folder_left());
     }

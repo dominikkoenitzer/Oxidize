@@ -272,6 +272,10 @@ pub fn is_shared_root_key(subpath: &str) -> bool {
         r"SYSTEM\ControlSet001",
         r"SYSTEM\ControlSet001\Services",
     ];
+    #[cfg(test)]
+    if subpath.eq_ignore_ascii_case(&test_shared_key()) {
+        return true;
+    }
     let parts: Vec<&str> = subpath.split('\\').collect();
     // The 32-bit view of a shared key is shared too.
     let native = parts
@@ -285,6 +289,12 @@ pub fn is_shared_root_key(subpath: &str) -> bool {
         || SHARED
             .iter()
             .any(|k| k.eq_ignore_ascii_case(subpath) || k.eq_ignore_ascii_case(&native))
+}
+
+/// A key of this test run's own that is refused like a shared one, so no test reaches a real shared key.
+#[cfg(test)]
+pub(crate) fn test_shared_key() -> String {
+    format!(r"Software\OxidizeSharedKeyTest{}", std::process::id())
 }
 
 /// True only when the key is genuinely not there. A key we may not open is
@@ -471,7 +481,9 @@ mod tests {
         // Windows would read the empty last part as "everything in here".
         let err = delete_key_tree(Hive::CurrentUser, &format!(r"{test}\")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(delete_key_tree(Hive::CurrentUser, "").is_err());
+        // The whole hive is refused by the rule, asked by itself: a slip there would empty the user's HKCU.
+        assert!(is_shared_root_key(""));
+        assert!(check_deletable(Hive::CurrentUser, "").is_err());
         assert!(!key_absent(Hive::CurrentUser, &child));
 
         delete_key_tree(Hive::CurrentUser, &test).unwrap();

@@ -268,16 +268,9 @@ pub fn command_exe(command: &str) -> Option<PathBuf> {
     let mut s = if expanded.starts_with('"') {
         util::split_command_line(&expanded).into_iter().next()?
     } else {
-        // Unquoted: Windows tries ever longer prefixes, so the program is
-        // the prefix that names a file on disk, and an `.exe` in its
-        // arguments is not part of it. With nothing on disk, a path with
-        // spaces runs up to and including the first `.exe` that ends a token.
-        // The scan runs over the original bytes, not a lower-cased copy, whose
-        // length can differ and shift the index.
-        match util::program_prefix_end(&expanded).or_else(|| util::exe_token_end(&expanded)) {
-            Some(i) => expanded[..i].to_string(),
-            None => unquoted_program(&expanded)?,
-        }
+        // The same split as the launch: unknown where the program ends is no program.
+        let i = util::program_prefix_end(&expanded)?;
+        expanded[..i].to_string()
     };
     s = s.trim_matches('"').to_string();
     if s.is_empty() {
@@ -309,21 +302,18 @@ pub fn command_exe(command: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// The program of an unquoted command line that names nothing on disk and
-/// has no `.exe` in it. With no space there is only the one token. With a
-/// space after a first token that has an extension, `C:\Gone\tool.cmd /x`,
-/// that token is the program. Otherwise the line could be a path with
-/// spaces in it, `C:\Program Files\Vendor\start.bat`, and cutting it at
-/// the first space would name `C:\Program`, which is missing for every such
-/// line: where the program ends is unknown, and unknown is not missing.
-fn unquoted_program(line: &str) -> Option<String> {
-    let line = line.trim();
-    let Some((first, _)) = line.split_once([' ', '\t']) else {
-        return (!line.is_empty()).then(|| line.to_string());
-    };
-    let has_extension = Path::new(first).extension().is_some();
-    let names_a_folder = first.contains(['\\', '/']);
-    (has_extension || !names_a_folder).then(|| first.to_string())
+/// `command_exe`, or where that is unknown every prefix that names a file: for claims that only ever protect.
+pub fn command_programs(command: &str) -> Vec<PathBuf> {
+    if let Some(exe) = command_exe(command) {
+        return vec![exe];
+    }
+    let expanded = util::expand_env_vars(command.trim());
+    expanded
+        .char_indices()
+        .filter(|&(_, c)| c == ' ' || c == '\t')
+        .filter_map(|(i, _)| command_exe(&expanded[..i]))
+        .filter(|p| p.is_file())
+        .collect()
 }
 
 const APP_PATHS_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";

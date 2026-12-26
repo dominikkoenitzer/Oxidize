@@ -5147,9 +5147,10 @@ mod tests {
                 None,
                 false,
             ),
+            // A key of the test's own, not the user's Run key, in case the dry run ever removed.
             Leftover::reg_value(
                 Hive::CurrentUser,
-                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                format!(r"SOFTWARE\OxidizeDryRunTest{}\Run", std::process::id()),
                 "Example Player",
                 Confidence::Medium,
                 "autostart",

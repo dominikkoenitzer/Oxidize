@@ -270,7 +270,11 @@ pub fn save_to(list: &Protected, path: &Path) -> Result<()> {
 /// was, and a protected folder reached through a junction has to cover it
 /// by either name.
 pub fn key_of(path: &Path) -> String {
-    let real = real_name(path);
+    // This machine's own admin share is read as the local folder before anything looks it up.
+    let computer = std::env::var("COMPUTERNAME").ok();
+    let written = path.to_string_lossy().to_lowercase().replace('/', "\\");
+    let local = local_admin_share(&written, computer.as_deref()).map(PathBuf::from);
+    let real = real_name(local.as_deref().unwrap_or(path));
     let s = real.to_string_lossy().to_lowercase().replace('/', "\\");
     let s = s
         .strip_prefix("\\\\?\\unc\\")
@@ -278,7 +282,6 @@ pub fn key_of(path: &Path) -> String {
         .unwrap_or_else(|| s.strip_prefix("\\\\?\\").unwrap_or(&s).to_string());
     // An entry written through this machine's own admin share names a local
     // folder; scanned paths never come that way, so it would cover nothing.
-    let computer = std::env::var("COMPUTERNAME").ok();
     let s = local_admin_share(&s, computer.as_deref()).unwrap_or(s);
     s.split('\\')
         .map(|part| part.trim_end_matches(['.', ' ']))

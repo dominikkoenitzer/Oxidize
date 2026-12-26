@@ -678,13 +678,19 @@ fn other_program_paths(
         .flat_map(|p| {
             [
                 p.install_location.as_deref().map(as_path),
-                p.uninstall_string.as_deref().and_then(system::command_exe),
                 p.display_icon
                     .as_deref()
                     .map(|i| as_path(i.split(',').next().unwrap_or(i))),
             ]
+            .into_iter()
+            .flatten()
+            .chain(
+                p.uninstall_string
+                    .as_deref()
+                    .map(system::command_programs)
+                    .unwrap_or_default(),
+            )
         })
-        .flatten()
         .filter(|p| p.is_absolute() && !system::in_windows_dir(p))
         .collect()
 }
@@ -1864,7 +1870,12 @@ fn resolve_for_guard(p: &Path) -> String {
             }
         })
         .unwrap_or_else(|_| p.to_path_buf());
-    let s = real.to_string_lossy().to_lowercase().replace('/', "\\");
+    guard_form(&real)
+}
+
+/// The text part of `resolve_for_guard`, with nothing looked up: `p` as it is written.
+fn guard_form(p: &Path) -> String {
+    let s = p.to_string_lossy().to_lowercase().replace('/', "\\");
     drop_long_prefix(&s)
         .split('\\')
         .map(|part| part.trim_end_matches(['.', ' ']))
@@ -1897,13 +1908,23 @@ pub fn is_protected_path(p: &Path) -> bool {
 
 /// `is_protected_path` with the scan roots already read.
 fn is_protected_path_in(p: &Path, roots: &[PathBuf]) -> bool {
-    let s = resolve_for_guard(p);
-    let s = s.as_str();
+    // A share root is known from how it is written, before a lookup reaches the network for it.
+    if share_root(&guard_form(p)) {
+        return true;
+    }
+    protected_form(&resolve_for_guard(p), roots)
+}
+
+/// Is `s`, in the form `resolve_for_guard` gives, a share root `\\server\share`?
+fn share_root(s: &str) -> bool {
+    s.strip_prefix("\\\\")
+        .is_some_and(|r| r.split('\\').filter(|part| !part.is_empty()).count() <= 2)
+}
+
+/// `is_protected_path_in` for a path already resolved by `resolve_for_guard`.
+fn protected_form(s: &str, roots: &[PathBuf]) -> bool {
     // A drive root, or a share root `\\server\share`.
-    let share_root = s
-        .strip_prefix("\\\\")
-        .is_some_and(|r| r.split('\\').filter(|part| !part.is_empty()).count() <= 2);
-    if s.len() <= 3 || share_root {
+    if s.len() <= 3 || share_root(s) {
         return true;
     }
     let guards = guard_paths();
@@ -3020,10 +3041,20 @@ fn scan_app_paths(hive: Hive, base: &str, target: &ScanTarget, out: &mut Vec<Lef
             let key = format!("{base}\\{child}");
             // The entry names the file it starts. One that starts a file of
             // the same name in someone else's folder is theirs, not ours.
-            let exe = registry::read_string(hive, &key, "")
-                .and_then(|data| system::command_exe(&data))
+            let data = registry::read_string(hive, &key, "");
+            let exe = data
+                .as_deref()
+                .and_then(system::command_exe)
                 .filter(|exe| exe.is_absolute());
-            if exe.as_deref().is_some_and(|e| in_others_folder(e, target)) {
+            // A line whose program cannot be told is still theirs when a file in it lies in their folder.
+            let starts = data
+                .as_deref()
+                .map(system::command_programs)
+                .unwrap_or_default();
+            if starts
+                .iter()
+                .any(|e| e.is_absolute() && in_others_folder(e, target))
+            {
                 continue;
             }
             let conf = exe
@@ -3042,7 +3073,11 @@ fn scan_app_paths(hive: Hive, base: &str, target: &ScanTarget, out: &mut Vec<Lef
 /// Match an autostart (`Run`) value by its name, its executable or its path.
 fn match_run_value(name: &str, data: &str, target: &ScanTarget) -> Option<(Confidence, String)> {
     let exe = system::command_exe(data).map(|e| locate_exe(&e));
-    if exe.as_deref().is_some_and(|e| in_others_folder(e, target)) {
+    // A line whose program cannot be told is still theirs when a file in it lies in their folder.
+    if system::command_programs(data)
+        .iter()
+        .any(|e| in_others_folder(&locate_exe(e), target))
+    {
         return None;
     }
     if let Some((conf, reason)) = score_product(name, target) {
@@ -4860,9 +4895,11 @@ mod tests {
         ] {
             assert!(is_protected_path(Path::new(root)), "{root}");
         }
-        assert!(!is_protected_path(Path::new(
-            r"\\fileserver.invalid\apps\Foo Editor"
-        )));
+        // Below a share root the guard looks the path up, so the rule is asked for the form it then reads.
+        assert!(!protected_form(
+            &guard_form(Path::new(r"\\fileserver.invalid\apps\Foo Editor")),
+            &[]
+        ));
         let mut p = player();
         p.install_location = Some(r"\\fileserver.invalid\apps\".to_string());
         assert!(built(&p).install_location.is_none());
@@ -5040,7 +5077,8 @@ mod tests {
             desktop: true,
         };
         let mut out = Vec::new();
-        scan_children(&desk, &t, &[], place, &fs_roots(), &mut out);
+        // The stand-in desktop is the scan root, as the real one is among `fs_roots`.
+        scan_children(&desk, &t, &[], place, std::slice::from_ref(&desk), &mut out);
         assert!(!out.iter().any(|l| Path::new(&l.path) == file), "{out:?}");
     }
 
@@ -6420,7 +6458,9 @@ mod tests {
 
     #[test]
     fn a_file_on_a_drive_that_is_not_there_is_not_missing() {
-        let Some(letter) = ('M'..='Z').find(|l| !Path::new(&format!("{l}:\\")).exists()) else {
+        // A letter Windows has no drive for, told without a probe that would reconnect a mapped drive.
+        let used = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+        let Some(letter) = ('M'..='Z').find(|l| used & (1 << (*l as u8 - b'A')) == 0) else {
             return;
         };
         let t = name_target("Quillmark", Some("Example Studio"));
@@ -6900,7 +6940,9 @@ mod tests {
 
     #[test]
     fn a_program_on_a_drive_that_is_not_there_keeps_what_points_into_its_folder() {
-        let Some(letter) = ('M'..='Z').find(|l| !Path::new(&format!("{l}:\\")).exists()) else {
+        // A letter Windows has no drive for, told without a probe that would reconnect a mapped drive.
+        let used = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+        let Some(letter) = ('M'..='Z').find(|l| used & (1 << (*l as u8 - b'A')) == 0) else {
             return;
         };
         let loc = PathBuf::from(format!(r"{letter}:\Apps\Quillmark"));

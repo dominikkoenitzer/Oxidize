@@ -1134,9 +1134,11 @@ mod tests {
 
     #[test]
     fn an_uninstaller_on_a_drive_that_is_not_there_is_not_gone() {
+        // A letter Windows has no drive for, told without a probe that would reconnect a mapped drive.
+        let used = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
         let Some(drive) = ('D'..='Z')
             .rev()
-            .find(|c| !Path::new(&format!(r"{c}:\")).exists())
+            .find(|c| used & (1 << (*c as u8 - b'A')) == 0)
         else {
             return;
         };

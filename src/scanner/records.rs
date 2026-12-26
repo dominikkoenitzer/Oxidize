@@ -1157,7 +1157,9 @@ mod tests {
             vendor_file(&gone, Some(&*downloads)),
             Some(VendorFile::Removed)
         ));
-        let Some(letter) = ('M'..='Z').find(|l| !Path::new(&format!("{l}:\\")).exists()) else {
+        // A letter Windows has no drive for, told without a probe that would reconnect a mapped drive.
+        let used = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+        let Some(letter) = ('M'..='Z').find(|l| used & (1 << (*l as u8 - b'A')) == 0) else {
             return;
         };
         let away = PathBuf::from(format!(r"{letter}:\Setup\QuillmarkSetup.exe"));

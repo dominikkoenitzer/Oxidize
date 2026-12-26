@@ -176,6 +176,9 @@ pub fn run(plan: &UninstallPlan) -> Result<ExitStatus> {
 /// passes `Stdio::null()` for both: its own are the protocol stream.
 pub fn run_with(plan: &UninstallPlan, stdin: Stdio, stdout: Stdio) -> Result<ExitStatus> {
     let (exe, args) = plan.argv.split_first().expect("plan argv is never empty");
+    if let Some(missing) = missing_program(plan) {
+        bail!(missing);
+    }
 
     Command::new(exe)
         .args(args)
@@ -192,8 +195,9 @@ pub fn missing_program(plan: &UninstallPlan) -> Option<String> {
     let gone = |p: &Path| matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     // Windows adds .exe to a program path that has no extension.
     let gone = path.is_absolute()
-        && gone(path)
-        && (path.extension().is_some() || gone(Path::new(&format!("{exe}.exe"))));
+        && ((gone(path) && (path.extension().is_some() || gone(Path::new(&format!("{exe}.exe")))))
+            // A line whose program cannot be told is never started, so it is missing too.
+            || util::program_prefix_end(exe) != Some(exe.len()));
     gone.then(|| format!("{UNINSTALLER_MISSING}: {exe}"))
 }
 
@@ -216,6 +220,9 @@ pub fn run_for(
     max: Duration,
 ) -> Result<Option<ExitStatus>> {
     let (exe, args) = plan.argv.split_first().expect("plan argv is never empty");
+    if let Some(missing) = missing_program(plan) {
+        bail!(missing);
+    }
     let mut child = Command::new(exe)
         .args(args)
         .stdin(stdin)
@@ -442,6 +449,44 @@ mod tests {
         assert_eq!(
             missing_program(&plan_for(&gone)),
             Some(format!("{UNINSTALLER_MISSING}: {gone}"))
+        );
+    }
+
+    #[test]
+    fn a_planted_file_is_never_planned_checked_or_named_as_the_uninstaller() {
+        let root = crate::backup::TestDir::new("oxidize_plan_planted_test");
+        std::fs::create_dir_all(&*root).unwrap();
+        let plant = root.join("Vendor.exe");
+        std::fs::write(&plant, b"MZ").unwrap();
+        let line = format!(
+            "{} /S",
+            root.join("Vendor App").join("uninst.exe").display()
+        );
+        for silent in [false, true] {
+            let planned = plan(&program(&line, None), silent).unwrap();
+            assert_ne!(Path::new(&planned.argv[0]), plant.as_path());
+            assert_eq!(
+                missing_program(&planned),
+                Some(format!("{UNINSTALLER_MISSING}: {}", planned.argv[0]))
+            );
+        }
+        // The scan sees the same: no program, so neither the planted file nor a folder of it.
+        assert_eq!(system::command_exe(&line), None);
+        // A quoted line is read as it always was.
+        let quoted = format!(
+            "\"{}\" /S",
+            root.join("Vendor App").join("uninst.exe").display()
+        );
+        let planned = plan(&program(&quoted, None), false).unwrap();
+        assert_eq!(
+            planned.argv,
+            [
+                root.join("Vendor App")
+                    .join("uninst.exe")
+                    .display()
+                    .to_string(),
+                "/S".to_string()
+            ]
         );
     }
 
