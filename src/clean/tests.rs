@@ -176,14 +176,15 @@ impl Pc {
         let w = self.places.windows_temp.as_deref().unwrap();
         file_aged(&w.join("system.log"), 200, 30);
         let l = self.local();
-        file_aged(&l.join(r"CrashDumps\app.exe.1234.dmp"), 400, 2);
-        file_aged(&l.join(r"CrashDumps\notes.txt"), 9, 2);
+        file_aged(&l.join(r"CrashDumps\app.exe.1234.dmp"), 400, 20);
+        file_aged(&l.join(r"CrashDumps\app.exe.77.dmp"), 11, 2);
+        file_aged(&l.join(r"CrashDumps\notes.txt"), 9, 20);
         file_aged(
             &l.join(r"Microsoft\Windows\WER\ReportQueue\AppCrash_x\Report.wer"),
             60,
-            2,
+            20,
         );
-        file_aged(&self.root.join(r"Windows\Minidump\101626-1.dmp"), 300, 2);
+        file_aged(&self.root.join(r"Windows\Minidump\101626-1.dmp"), 300, 20);
         let profile = l.join(r"Google\Chrome\User Data\Default");
         file_aged(&profile.join("Preferences"), 10, 0);
         file_aged(&profile.join("Cookies"), 10, 0);
@@ -328,6 +329,8 @@ fn the_analysis_counts_every_category_and_changes_nothing() {
 
     let dumps = a.finding(Category::CrashDumps).unwrap();
     assert_eq!((dumps.count, dumps.bytes), (2, 460));
+    // One from this week stays, as a temporary file would.
+    assert_eq!(kept(&dumps.kept, &KeptReason::Recent(7)), (1, 11));
     assert_eq!(kept(&dumps.kept, &KeptReason::NeedsAdmin), (1, 300));
 
     let bin = a.finding(Category::RecycleBin).unwrap();
@@ -1086,11 +1089,11 @@ fn dumps_of_two_programs(pc: &Pc) -> [PathBuf; 4] {
     let app_late = l.join(r"CrashDumps\app.exe.999.dmp");
     let tool = l.join(r"CrashDumps\tool.exe.77.dmp");
     let report = l.join(r"Microsoft\Windows\WER\ReportQueue\AppCrash_tool.exe_5e1_9a2");
-    file_aged(&app, 400, 2);
-    file_aged(&app_late, 50, 2);
-    file_aged(&tool, 100, 2);
-    file_aged(&report.join("Report.wer"), 60, 2);
-    file_aged(&report.join("memory.hdmp"), 40, 2);
+    file_aged(&app, 400, 8);
+    file_aged(&app_late, 50, 8);
+    file_aged(&tool, 100, 8);
+    file_aged(&report.join("Report.wer"), 60, 8);
+    file_aged(&report.join("memory.hdmp"), 40, 8);
     [app, app_late, tool, report]
 }
 
@@ -1124,7 +1127,7 @@ fn the_dumps_of_one_program_can_be_left_out() {
     let [app, app_late, tool, report] = dumps_of_two_programs(&pc);
     let tools = FakeTools::default();
     let mut a = analyse_with(&pc, &Protected::default(), false, &[], &tools, &no_orphans);
-    a.narrow_dumps(&[], &["TOOL".to_string(), "nothing.exe".to_string()]);
+    a.narrow_dumps(&[], &["TOOL".to_string()]);
     let f = a.finding(Category::CrashDumps).unwrap();
     assert_eq!((f.count, f.bytes), (2, 450));
     assert_eq!(kept(&f.kept, &KeptReason::LeftOut), (3, 200));
@@ -1132,7 +1135,7 @@ fn the_dumps_of_one_program_can_be_left_out() {
         .dumps
         .iter()
         .all(|d| d.program.as_deref() == Some("app.exe")));
-    assert_eq!(f.notes, ["no dumps of nothing.exe were found"]);
+    assert!(f.notes.is_empty());
     let choice = a.choice(&[Category::CrashDumps], Confidence::High);
     assert_eq!(a.chosen_bytes(&choice), 450);
 
@@ -1141,6 +1144,103 @@ fn the_dumps_of_one_program_can_be_left_out() {
     assert_eq!(kept(&done[0].kept, &KeptReason::LeftOut), (3, 200));
     assert!(!app.exists() && !app_late.exists());
     assert!(tool.exists() && report.join("memory.hdmp").exists());
+}
+
+#[test]
+fn a_program_to_leave_out_that_matches_no_dump_stops_the_dumps() {
+    let pc = Pc::new("dumps_skip_unknown");
+    let dumps = dumps_of_two_programs(&pc);
+    let tools = FakeTools::default();
+    let mut a = analyse_with(&pc, &Protected::default(), false, &[], &tools, &no_orphans);
+    a.narrow_dumps(&[], &["tool.exe".to_string(), "nothing.exe".to_string()]);
+    let f = a.finding(Category::CrashDumps).unwrap();
+    assert_eq!((f.count, f.bytes, f.dumps.len()), (0, 0, 0));
+    assert!(!f.actionable());
+    assert_eq!(kept(&f.kept, &KeptReason::LeftOut), (5, 650));
+    assert_eq!(
+        f.notes,
+        ["none of the dumps that would go is of nothing.exe, so all of them stay"]
+    );
+    let all = Choice {
+        categories: vec![Category::CrashDumps],
+        ..Choice::default()
+    };
+    clean_with(&pc, &a, &all, &Protected::default(), false, &tools);
+    assert!(dumps.iter().all(|d| d.exists()));
+}
+
+#[test]
+fn a_folder_in_temp_a_program_runs_from_stays_whole() {
+    let pc = Pc::new("temp_running");
+    let windows_temp = pc.places.windows_temp.clone().unwrap();
+    for temp in [pc.temp(), windows_temp.as_path()] {
+        file_aged(&temp.join(r"setup\bin\setup.exe"), 10, 20);
+        file_aged(&temp.join(r"setup\data\part.cab"), 90, 20);
+        file_aged(&temp.join(r"other\part.cab"), 7, 20);
+    }
+    let running = vec![
+        pc.temp().join(r"setup\bin\setup.exe"),
+        windows_temp.join(r"setup\bin\setup.exe"),
+        pc.temp().join("loose.exe"),
+    ];
+    let whole = |a: &Analysis| {
+        let f = a.finding(Category::Temp).unwrap();
+        (f.count, f.bytes, kept(&f.kept, &KeptReason::InUse))
+    };
+    let tools = FakeTools::default();
+    let look = |running: &[PathBuf]| {
+        analyse_with(
+            &pc,
+            &Protected::default(),
+            true,
+            running,
+            &tools,
+            &no_orphans,
+        )
+    };
+    assert_eq!(whole(&look(&running)), (2, 14, (2, 200)));
+
+    // One started after the analysis keeps its folder too.
+    let a = look(&[]);
+    assert_eq!(whole(&a).0, 6);
+    *tools.running.lock().unwrap() = running;
+    let choice = a.choice(&[Category::Temp], Confidence::High);
+    let done = clean_with(&pc, &a, &choice, &Protected::default(), true, &tools);
+    assert_eq!((done[0].removed, done[0].freed), (2, 14));
+    assert_eq!(kept(&done[0].kept, &KeptReason::InUse), (4, 200));
+    assert!(windows_temp.join(r"setup\data\part.cab").exists());
+    assert!(pc.temp().join(r"setup\data\part.cab").exists());
+    assert!(!pc.temp().join(r"other\part.cab").exists());
+}
+
+#[test]
+fn an_old_windows_says_what_it_may_hold_wherever_it_is_offered() {
+    let pc = Pc::new("old_windows");
+    pc.fill();
+    let old = pc.root.join("Windows.old");
+    let tools = FakeTools::default();
+    let notes = |elevated| {
+        let a = analyse_with(
+            &pc,
+            &Protected::default(),
+            elevated,
+            &[],
+            &tools,
+            &no_orphans,
+        );
+        let f = a.finding(Category::WindowsOld).unwrap();
+        assert!(!f.preselected);
+        f.notes.join("; ")
+    };
+    for elevated in [false, true] {
+        assert!(notes(elevated).contains(old_windows::MAY_HOLD));
+        assert!(!notes(elevated).contains("Users in it"));
+    }
+    file_aged(&old.join(r"Users\mara\Desktop\plan.docx"), 100, 400);
+    for elevated in [false, true] {
+        assert!(notes(elevated).contains("Users in it holds 1 file ("));
+    }
+    assert!(Category::WindowsOld.about().contains("only copy"));
 }
 
 #[test]

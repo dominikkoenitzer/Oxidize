@@ -16,6 +16,7 @@ pub mod dead;
 pub mod dumps;
 pub mod files;
 pub mod jumplist;
+pub mod old_windows;
 pub mod protect;
 pub mod recycle;
 pub mod temp_root;
@@ -120,7 +121,9 @@ impl Category {
     pub fn about(self) -> &'static str {
         match self {
             Category::Temp => "files in your temp folder and Windows' own not changed for 7 days",
-            Category::CrashDumps => "memory dumps of programs that crashed, and queued error reports",
+            Category::CrashDumps => {
+                "memory dumps of programs that crashed and queued error reports, not changed for 7 days"
+            }
             Category::RecycleBin => "items you deleted, on every drive",
             Category::BrowserCache => {
                 "cached pages, scripts and shaders; never cookies, history, sessions or logins"
@@ -132,7 +135,7 @@ impl Category {
                 "update files kept to share with other PCs, removed by Windows' own cmdlet"
             }
             Category::WindowsOld => {
-                "the Windows from before the last upgrade; once it is gone there is no going back to it"
+                "the Windows from before the last upgrade; once it is gone there is no going back to it, and it can hold the only copy of a person's documents"
             }
             Category::Orphans => "folders no installed program claims",
             Category::BuildOutput => {
@@ -337,6 +340,9 @@ pub struct Finding {
     /// whether they run right before anything goes.
     #[serde(skip)]
     browsers: Vec<browsers::Browser>,
+    /// Temp only: the temp folders walked, to ask again which of their folders a program runs from.
+    #[serde(skip)]
+    temp_roots: Vec<PathBuf>,
 }
 
 impl Finding {
@@ -356,6 +362,7 @@ impl Finding {
             build_folders: Vec::new(),
             work: Work::None,
             browsers: Vec::new(),
+            temp_roots: Vec::new(),
         }
     }
 
@@ -424,13 +431,19 @@ impl Finding {
                     .push(format!("{} is not among the dumps found", p.display()));
             }
         }
+        // A name that matches nothing may be misspelt, and the dumps it was meant for would go.
+        let mut unmatched = false;
         for name in skip {
             if !self.dumps.iter().any(|d| of(d, name)) {
-                self.notes.push(format!("no dumps of {name} were found"));
+                unmatched = true;
+                self.notes.push(format!(
+                    "none of the dumps that would go is of {name}, so all of them stay"
+                ));
             }
         }
         let leave = |d: &dumps::Dump| {
-            (!only.is_empty() && !only.iter().any(|p| same(p, &d.path)))
+            unmatched
+                || (!only.is_empty() && !only.iter().any(|p| same(p, &d.path)))
                 || skip.iter().any(|name| of(d, name))
         };
         let (left, staying): (Vec<_>, Vec<_>) =
@@ -856,7 +869,7 @@ fn temp(places: &Places, opts: &Options) -> Finding {
     let mut f = Finding::new(Category::Temp);
     f.preselected = true;
     let rule = Rule {
-        min_age: Some(Duration::from_secs(TEMP_DAYS * DAY)),
+        min_age: Some(days_ago(TEMP_DAYS)),
         extensions: None,
         probe_in_use: true,
     };
@@ -880,8 +893,10 @@ fn temp(places: &Places, opts: &Options) -> Finding {
         .as_ref()
         .filter(|root| fit(root, &mut f, " (TMP and TEMP name the temp folder)"));
     if let Some(root) = user_temp {
-        let walk = files::walk(root, &rule, opts.protected, opts.now);
+        let busy = busy_folders(std::slice::from_ref(root), opts.running);
+        let walk = files::walk_except(root, &rule, opts.protected, opts.now, None, &busy);
         f.take_walk(walk, rule);
+        f.temp_roots.push(root.clone());
     }
     if let Some(root) = &places.windows_temp {
         // The user's own temp folder can be Windows' one or sit inside it on
@@ -893,16 +908,39 @@ fn temp(places: &Places, opts: &Options) -> Finding {
         let inside = user.filter(|u| protect::under(u, &windows));
         if !counted && root.is_dir() && fit(root, &mut f, "") {
             admin_walk(&mut f, root, rule, opts, inside.as_deref());
+            f.temp_roots.push(root.clone());
         }
     }
     f
 }
 
+/// The folders right in one of the temp folders `roots` from which one of `running` runs, by their keys.
+fn busy_folders(roots: &[PathBuf], running: &[PathBuf]) -> Vec<String> {
+    let running: Vec<String> = running.iter().map(|exe| protect::key_of(exe)).collect();
+    let mut busy = Vec::new();
+    for root in roots.iter().map(|r| protect::key_of(r)) {
+        for exe in running.iter().filter(|exe| protect::under(exe, &root)) {
+            let below = exe[root.len()..].trim_start_matches('\\');
+            if let Some((folder, _)) = below.split_once('\\') {
+                busy.push(protect::child_key(&root, std::ffi::OsStr::new(folder)));
+            }
+        }
+    }
+    busy.sort();
+    busy.dedup();
+    busy
+}
+
 /// Walk a machine-wide folder, all but `skip`. Without administrator rights
 /// it is only counted, as what would need them.
 fn admin_walk(f: &mut Finding, root: &Path, rule: Rule, opts: &Options, skip: Option<&str>) {
+    // Of the machine's folders only Temp holds folders of programs.
+    let busy = match f.category {
+        Category::Temp => busy_folders(&[root.to_path_buf()], opts.running),
+        _ => Vec::new(),
+    };
     if opts.elevated {
-        let walk = files::walk_except(root, &rule, opts.protected, opts.now, skip);
+        let walk = files::walk_except(root, &rule, opts.protected, opts.now, skip, &busy);
         f.take_walk(walk, rule);
         return;
     }
@@ -910,7 +948,7 @@ fn admin_walk(f: &mut Finding, root: &Path, rule: Rule, opts: &Options, skip: Op
         probe_in_use: false,
         ..rule
     };
-    let walk = files::walk_except(root, &looked, opts.protected, opts.now, skip);
+    let walk = files::walk_except(root, &looked, opts.protected, opts.now, skip, &busy);
     let (count, bytes) = (walk.files(), walk.bytes());
     for k in walk.kept {
         f.keep(k.reason, k.count, k.bytes);
@@ -926,7 +964,7 @@ fn crash_dumps(places: &Places, opts: &Options) -> Finding {
     f.preselected = true;
     for spot in &places.user_dumps {
         let rule = Rule {
-            min_age: None,
+            min_age: Some(days_ago(TEMP_DAYS)),
             extensions: spot.extensions,
             probe_in_use: true,
         };
@@ -937,7 +975,7 @@ fn crash_dumps(places: &Places, opts: &Options) -> Finding {
     }
     for spot in &places.machine_dumps {
         let rule = Rule {
-            min_age: None,
+            min_age: Some(days_ago(TEMP_DAYS)),
             extensions: spot.extensions,
             probe_in_use: true,
         };
@@ -1091,6 +1129,8 @@ fn windows_old(places: &Places, opts: &Options) -> Finding {
         "removing it ends the way back to the Windows you upgraded from; choose it only on purpose"
             .into(),
     );
+    f.notes.push(old_windows::MAY_HOLD.into());
+    f.notes.extend(old_windows::persons(dir).note());
     if opts.elevated {
         f.bytes = bytes;
         f.count = 1;
@@ -1429,9 +1469,22 @@ pub fn clean(analysis: &Analysis, choice: &Choice, opts: &CleanOptions) -> Vec<C
                         .filter(|b| browsers::is_running(b, &running))
                         .collect()
                 };
+                // The same for a program started from a folder in Temp.
+                let busy = if f.temp_roots.is_empty() {
+                    Vec::new()
+                } else {
+                    busy_folders(&f.temp_roots, &opts.tools.running_exes())
+                };
                 for (candidates, rule) in groups {
                     let mut left = Vec::new();
                     for cand in candidates {
+                        let in_use = |b: &String| cand.key == *b || protect::under(&cand.key, b);
+                        if busy.iter().any(in_use) {
+                            if !cand.dir {
+                                c.keep(KeptReason::InUse, 1, cand.bytes);
+                            }
+                            continue;
+                        }
                         match started
                             .iter()
                             .find(|b| crate::system::path_under(&cand.path, &b.data))

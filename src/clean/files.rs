@@ -179,17 +179,19 @@ fn classify(e: &std::io::Error) -> Probe {
 /// Walk `root`, a folder or a single file, under `rule`. `root` itself is
 /// never a candidate: the folder stays, only what is in it goes.
 pub fn walk(root: &Path, rule: &Rule, protected: &Protected, now: SystemTime) -> Walk {
-    walk_except(root, rule, protected, now, None)
+    walk_except(root, rule, protected, now, None, &[])
 }
 
 /// [`walk`], passing over the folder whose key is `skip` and all it holds,
-/// as if it were not there.
+/// as if it were not there. The folders whose keys are in `busy` stay whole:
+/// a program runs from them, and it needs its old files too.
 pub fn walk_except(
     root: &Path,
     rule: &Rule,
     protected: &Protected,
     now: SystemTime,
     skip: Option<&str>,
+    busy: &[String],
 ) -> Walk {
     let mut out = Walk::default();
     let Ok(meta) = fs::symlink_metadata(root) else {
@@ -249,6 +251,11 @@ pub fn walk_except(
             }
             if protected.covers_key(&child) {
                 add(&mut out.kept, KeptReason::Protected, 1, 0);
+                continue;
+            }
+            if busy.contains(&child) {
+                let bytes = crate::scanner::dir_size(&path);
+                add(&mut out.kept, KeptReason::InUse, 1, bytes);
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else {

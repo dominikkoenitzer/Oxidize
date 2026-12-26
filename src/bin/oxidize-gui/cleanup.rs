@@ -441,6 +441,7 @@ pub fn confirm_text(analysis: &Analysis, choice: &Choice, make_backups: bool) ->
         text.push_str(
             " The previous Windows installation is removed too; after that there is no going back to it.",
         );
+        text.push_str(&format!(" {}.", sentence(clean::old_windows::MAY_HOLD)));
     }
     if choice.categories.contains(&Category::ComponentStore) {
         text.push_str(" DISM can take several minutes.");
@@ -1781,6 +1782,7 @@ pub(crate) mod tests {
         assert!(confirm_text(&a, &choice, false).contains("deleted for good"));
         choice.categories.push(Category::WindowsOld);
         assert!(confirm_text(&a, &choice, true).contains("no going back"));
+        assert!(confirm_text(&a, &choice, true).contains("only copy of a person's documents"));
         let build = "Build output is deleted for good, without a backup.";
         assert!(!confirm_text(&a, &choice, true).contains(build));
         choice.categories.push(Category::BuildOutput);
