@@ -1320,6 +1320,7 @@ impl ProgramRun {
                 if o.failed > 0 {
                     parts.push(format!("{} failed", o.failed));
                 }
+                parts.extend(kept_part(o.kept));
                 parts.join(", ")
             }
             None if self.found == 0 => "no leftovers".to_string(),
@@ -1391,7 +1392,12 @@ fn run_uninstall(
         found: out.report.total(),
         removal: out.removal.clone(),
         error: out.error.clone(),
-        left: v.remaining.len(),
+        // What changed since it was shown stays on purpose, and is named.
+        left: v
+            .remaining
+            .iter()
+            .filter(|l| !out.removal.as_ref().is_some_and(|o| o.stayed(l)))
+            .count(),
         end: out.end,
     })
 }
@@ -1504,6 +1510,9 @@ fn print_complete(name: &str, out: &complete::Outcome, dry_run: bool) {
         term::warn(&format!(
             "{name} is still registered. The uninstaller may have been cancelled or is still running."
         ));
+    }
+    if let Some(kept) = out.removal.as_ref().and_then(|o| kept_part(o.kept)) {
+        println!("{kept}");
     }
     if !v.remaining.is_empty() {
         println!("{}", term::bold("Still there"));
@@ -1641,7 +1650,7 @@ impl complete::Pc for CliPc<'_> {
                 println!(
                     "{}",
                     term::dim(&would_remove_line(
-                        &plural(items.len() + emptied, "item", "items"),
+                        &plural(outcome.attempted + emptied, "item", "items"),
                         self.g.backup
                     ))
                 );
@@ -3402,7 +3411,7 @@ fn would_remove_line(what: &str, backup: bool) -> String {
 
 /// Items were selected and none was tried: the question was answered no.
 fn declined(selected: usize, o: &DeletionOutcome, dry_run: bool) -> bool {
-    !dry_run && selected > 0 && o.attempted == 0
+    !dry_run && selected > 0 && o.attempted == 0 && o.kept == 0
 }
 
 fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<DeletionOutcome> {
@@ -3426,7 +3435,7 @@ fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<Deleti
             println!(
                 "{}",
                 term::dim(&would_remove_line(
-                    &plural(selected.len() + emptied, "item", "items"),
+                    &plural(outcome.attempted + emptied, "item", "items"),
                     g.backup
                 ))
             );
@@ -3480,6 +3489,11 @@ fn print_emptied(folders: &[PathBuf], keys: &[String]) -> usize {
     folders.len() + keys.len()
 }
 
+/// How many items stayed since they changed, for a line that counts what became of the rest.
+fn kept_part(kept: usize) -> Option<String> {
+    (kept > 0).then(|| format!("{kept} kept, {}", safety::CHANGED))
+}
+
 /// One item of a removal as a line of output.
 fn item_line(item: &ItemOutcome) -> String {
     match &item.status {
@@ -3498,6 +3512,12 @@ fn item_line(item: &ItemOutcome) -> String {
             term::dim(e)
         ),
         ItemStatus::WouldRemove => format!("  {}  {}", term::dim("would remove"), item.path),
+        ItemStatus::Changed => format!(
+            "  {}  {}  {}",
+            term::dim("kept   "),
+            item.path,
+            term::dim(safety::CHANGED)
+        ),
     }
 }
 
@@ -3535,6 +3555,7 @@ fn print_outcome(outcome: &DeletionOutcome) {
     if outcome.failed > 0 {
         parts.push(format!("{} failed", outcome.failed));
     }
+    parts.extend(kept_part(outcome.kept));
     println!("{}", parts.join(", "));
     if outcome.failed > 0 && !safety::is_elevated() {
         println!(
@@ -3558,6 +3579,7 @@ pub(crate) fn removal_json(outcome: &Option<DeletionOutcome>) -> serde_json::Val
             "removed": o.deleted,
             "already_gone": o.skipped,
             "failed": o.failed,
+            "changed": o.kept,
             "backup": o.backup_name,
             "permanent": o.permanent,
             "emptied_folders": o.emptied_parents.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
@@ -3570,6 +3592,7 @@ pub(crate) fn removal_json(outcome: &Option<DeletionOutcome>) -> serde_json::Val
                     ItemStatus::AlreadyGone => "gone",
                     ItemStatus::Failed(_) => "failed",
                     ItemStatus::WouldRemove => "would_remove",
+                    ItemStatus::Changed => "changed",
                 },
                 "error": match &i.status { ItemStatus::Failed(e) => Some(e.as_str()), _ => None },
             })).collect::<Vec<_>>(),

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::model::{Confidence, Hive, Leftover, LeftoverKind, Program};
+use crate::model::{Confidence, Hive, Leftover, LeftoverKind, Package, Program};
 use crate::scanner;
 use crate::system;
 use crate::util::{self, normalize, significant_tokens};
@@ -43,6 +43,20 @@ struct Claims {
 
 impl Claims {
     fn build(programs: &[Program]) -> Self {
+        let mut claims = Self::of(programs);
+        // Running processes own their folders too.
+        for exe in system::running_exes() {
+            if let Some(dir) = exe.parent() {
+                if !scanner::is_kept_folder(dir) {
+                    claims.dirs.push(dir.to_path_buf());
+                }
+            }
+        }
+        claims
+    }
+
+    /// What `programs` own by their entries.
+    fn of(programs: &[Program]) -> Self {
         let mut dirs = Vec::new();
         let mut words = HashSet::new();
         let mut names = HashSet::new();
@@ -91,14 +105,6 @@ impl Claims {
                 );
             }
         }
-        // Running processes own their folders too.
-        for exe in system::running_exes() {
-            if let Some(dir) = exe.parent() {
-                if !scanner::is_kept_folder(dir) {
-                    dirs.push(dir.to_path_buf());
-                }
-            }
-        }
         Claims { dirs, words, names }
     }
 
@@ -131,6 +137,22 @@ impl Claims {
             .iter()
             .any(|t| self.words.contains(t))
     }
+}
+
+/// Does one of these programs or Store apps claim the folder?
+pub fn claimed_by(folder: &Path, programs: &[Program], apps: &[Package]) -> bool {
+    let mut claims = Claims::of(programs);
+    for app in apps {
+        for name in [Some(&app.display_name), app.publisher.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            claims.names.insert(normalize(name));
+            let words = significant_tokens(name).into_iter();
+            claims.words.extend(words.filter(|t| t.len() >= 4));
+        }
+    }
+    claims.owns(folder)
 }
 
 fn orphan_roots() -> Vec<PathBuf> {

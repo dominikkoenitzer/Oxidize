@@ -1218,6 +1218,7 @@ pub(crate) mod tests {
             reason: "test".into(),
             needs_admin: false,
             proven_dead: false,
+            seen: None,
         }
     }
 

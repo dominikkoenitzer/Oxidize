@@ -20,6 +20,7 @@ use anyhow::{bail, Context, Result};
 use crate::backup::BackupSession;
 use crate::model::{Leftover, LeftoverKind};
 use crate::scanner;
+use crate::scanner::again::{Again, Installed};
 use crate::{clean, registry, system};
 
 #[derive(Debug, Clone, Copy)]
@@ -41,7 +42,12 @@ pub enum ItemStatus {
     Failed(String),
     /// A dry run: the item would be removed.
     WouldRemove,
+    /// It stays, as it is no longer what the list showed.
+    Changed,
 }
+
+/// Why an item with [`ItemStatus::Changed`] stays.
+pub const CHANGED: &str = "changed since it was shown";
 
 #[derive(Debug, Clone)]
 pub struct ItemOutcome {
@@ -56,6 +62,8 @@ pub struct DeletionOutcome {
     pub deleted: usize,
     pub skipped: usize,
     pub failed: usize,
+    /// Items that stay because they changed since they were shown. No failure.
+    pub kept: usize,
     pub backup_dir: Option<PathBuf>,
     pub backup_name: Option<String>,
     pub items: Vec<ItemOutcome>,
@@ -70,6 +78,15 @@ pub struct DeletionOutcome {
 }
 
 impl DeletionOutcome {
+    /// Did this item stay because it changed since it was shown?
+    pub fn stayed(&self, item: &Leftover) -> bool {
+        self.items.iter().any(|i| {
+            matches!(i.status, ItemStatus::Changed)
+                && i.kind == item.kind
+                && i.path.eq_ignore_ascii_case(&item.path)
+        })
+    }
+
     /// Count a later removal in with this one. The backup stays this one's
     /// unless only the later one made one.
     pub fn absorb(&mut self, later: DeletionOutcome) {
@@ -77,6 +94,7 @@ impl DeletionOutcome {
         self.deleted += later.deleted;
         self.skipped += later.skipped;
         self.failed += later.failed;
+        self.kept += later.kept;
         self.items.extend(later.items);
         self.emptied_parents.extend(later.emptied_parents);
         self.emptied_keys.extend(later.emptied_keys);
@@ -434,6 +452,17 @@ pub fn remove_leftovers_into(
     ctx: &SafetyContext,
     backup: Option<&Path>,
 ) -> Result<DeletionOutcome> {
+    remove_as_shown(items, program_label, ctx, backup, &Installed::now)
+}
+
+/// The removal itself. `installed` reads what is installed now, once, to ask each item again whose it is.
+pub(crate) fn remove_as_shown(
+    items: &[Leftover],
+    program_label: &str,
+    ctx: &SafetyContext,
+    backup: Option<&Path>,
+    installed: &dyn Fn() -> Result<Installed>,
+) -> Result<DeletionOutcome> {
     let mut outcome = DeletionOutcome {
         permanent: !ctx.make_backups,
         ..DeletionOutcome::default()
@@ -442,10 +471,10 @@ pub fn remove_leftovers_into(
         return Ok(outcome);
     }
     scanner::forget_guards();
+    let again = Again::new(items, installed)?;
 
     if ctx.dry_run {
         outcome.dry_run = true;
-        outcome.attempted = items.len();
         // What the protected list keeps is shown as kept, never as going.
         outcome.items = items
             .iter()
@@ -454,10 +483,14 @@ pub fn remove_leftovers_into(
                 kind: l.kind,
                 status: match kept_reason(l) {
                     Some(why) => ItemStatus::Failed(why),
+                    None if again.changed(l) => ItemStatus::Changed,
                     None => ItemStatus::WouldRemove,
                 },
             })
             .collect();
+        let changed = |i: &&ItemOutcome| matches!(i.status, ItemStatus::Changed);
+        outcome.kept = outcome.items.iter().filter(changed).count();
+        outcome.attempted = items.len() - outcome.kept;
         (outcome.emptied_parents, outcome.emptied_keys) =
             would_empty(items, ctx.keep_emptied_parents);
         return Ok(outcome);
@@ -493,6 +526,16 @@ pub fn remove_leftovers_into(
     let mut removed_fs: Vec<PathBuf> = Vec::new();
     let mut removed_keys: Vec<(crate::model::Hive, String)> = Vec::new();
     for item in items {
+        // Asked for each item when its turn comes: a long batch takes minutes.
+        if again.changed(item) {
+            outcome.kept += 1;
+            outcome.items.push(ItemOutcome {
+                path: item.path.clone(),
+                kind: item.kind,
+                status: ItemStatus::Changed,
+            });
+            continue;
+        }
         outcome.attempted += 1;
         let status = match remove_one(item, session.as_mut(), &tasks) {
             Ok(ItemStatus::AlreadyGone) => {
@@ -1286,6 +1329,77 @@ mod tests {
         assert!(may_remove_emptied_beside(&vendor, &[]));
     }
 
+    /// Two folders of a removed program, shown while nothing else was installed.
+    fn shown_folders(base: &Path) -> Vec<Leftover> {
+        let then = Installed {
+            programs: Vec::new(),
+            apps: Some(Vec::new()),
+        };
+        let target = scanner::name_target("Corvane Glide", Some("Corvane"));
+        let seen = std::sync::Arc::new(crate::scanner::again::Seen::of_scan(&target, then));
+        ["Corvane", "Glide"]
+            .iter()
+            .map(|name| {
+                let path = base.join(name);
+                std::fs::create_dir_all(path.join("Logs")).unwrap();
+                let kind = LeftoverKind::Directory;
+                let mut item = Leftover::fs(kind, path, Confidence::High, "test", None, false);
+                item.seen = Some(seen.clone());
+                item
+            })
+            .collect()
+    }
+
+    fn for_good() -> SafetyContext {
+        SafetyContext {
+            dry_run: false,
+            make_backups: false,
+            keep_emptied_parents: true,
+        }
+    }
+
+    #[test]
+    fn what_changed_since_it_was_shown_stays_and_is_no_failure() {
+        let base = crate::backup::TestDir::new("oxidize_changed_since_shown");
+        let items = shown_folders(&base);
+        let mut other = crate::packages::fake::package("Corvane.Quill", "Quill");
+        other.publisher = Some("Corvane".to_string());
+        let now = || {
+            Ok(Installed {
+                programs: Vec::new(),
+                apps: Some(vec![other.clone()]),
+            })
+        };
+        let preview = SafetyContext {
+            dry_run: true,
+            ..for_good()
+        };
+        let dry = remove_as_shown(&items, "Corvane Glide", &preview, None, &now).unwrap();
+        assert_eq!((dry.attempted, dry.kept, dry.failed), (1, 1, 0));
+        let done = remove_as_shown(&items, "Corvane Glide", &for_good(), None, &now).unwrap();
+        assert_eq!(
+            (done.attempted, done.deleted, done.kept, done.failed),
+            (1, 1, 1, 0)
+        );
+        assert!(done.stayed(&items[0]) && !done.stayed(&items[1]));
+        assert!(base.join("Corvane").join("Logs").is_dir());
+        assert!(!base.join("Glide").exists());
+    }
+
+    #[test]
+    fn a_list_of_programs_that_cannot_be_read_stops_the_removal() {
+        let base = crate::backup::TestDir::new("oxidize_unreadable_list");
+        let items = shown_folders(&base);
+        let unread = || bail!("the installed programs could not be read");
+        assert!(remove_as_shown(&items, "Corvane Glide", &for_good(), None, &unread).is_err());
+        assert!(base.join("Corvane").is_dir() && base.join("Glide").is_dir());
+        // Build output has no owner, so its removal reads no list.
+        let mut plain = items[1].clone();
+        plain.seen = None;
+        let done = remove_as_shown(&[plain], "Build output", &for_good(), None, &unread).unwrap();
+        assert_eq!(done.deleted, 1);
+    }
+
     #[test]
     fn a_later_removal_adds_up_with_the_first_field_by_field() {
         let item = |path: &str| ItemOutcome {
@@ -1298,6 +1412,7 @@ mod tests {
             deleted: 2,
             skipped: 1,
             failed: 0,
+            kept: 1,
             backup_dir: Some(PathBuf::from("first backup")),
             backup_name: Some("first".to_string()),
             items: vec![item("a"), item("b")],
@@ -1311,6 +1426,7 @@ mod tests {
             deleted: 10,
             skipped: 4,
             failed: 6,
+            kept: 5,
             backup_dir: Some(PathBuf::from("later backup")),
             backup_name: Some("later".to_string()),
             items: vec![item("c")],
@@ -1320,6 +1436,7 @@ mod tests {
             permanent: true,
         };
         first.absorb(later.clone());
+        assert_eq!(first.kept, 6);
         let counts = (first.attempted, first.deleted, first.skipped, first.failed);
         assert_eq!(counts, (23, 12, 5, 6));
         let paths: Vec<&str> = first.items.iter().map(|i| i.path.as_str()).collect();

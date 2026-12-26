@@ -20,6 +20,7 @@ use crate::registry;
 use crate::system;
 use crate::util::{self, normalize, significant_tokens};
 
+pub mod again;
 pub(crate) mod content;
 pub(crate) mod guards;
 mod links;
@@ -244,6 +245,14 @@ impl Snapshot {
     /// folders and keys, so with no list no vendor counts as alone.
     pub fn store_apps(&self) -> Option<&[Package]> {
         self.store_apps.get_or_init(read_store_apps).as_deref()
+    }
+
+    /// The programs and Store apps this snapshot goes by.
+    pub fn installed(&self) -> again::Installed {
+        again::Installed {
+            programs: self.programs().to_vec(),
+            apps: self.store_apps().map(<[Package]>::to_vec),
+        }
     }
 
     /// Read the programs and Store apps, and the services and tasks if
@@ -917,7 +926,12 @@ fn vendor_folder_grade(
         let why = "a folder named with the first word of the publisher's name";
         (Confidence::Medium, why.to_string())
     };
-    (conf, reason, Arc::new(Held { names }))
+    let held = Held {
+        names,
+        vendor_dirs: vec![dir.to_path_buf()],
+        install: false,
+    };
+    (conf, reason, Arc::new(held))
 }
 
 /// Why a vendor's folder that holds `names` is asked about.
@@ -1094,14 +1108,12 @@ fn ask_about_install_folder(items: &mut [Leftover], target: &ScanTarget) {
         return;
     }
     let look = install_look(target);
-    let mut names = look.persons.clone();
-    names.extend(look.stays_open.clone());
     for (key, item) in around {
         let asked = item.held.as_ref().is_some_and(|h| h.asks());
-        let known = item.held.iter().flat_map(|h| h.names.iter().cloned());
-        item.held = Some(Arc::new(Held {
-            names: known.chain(names.iter().cloned()).collect(),
-        }));
+        let mut held = item.held.as_deref().cloned().unwrap_or_default();
+        held.names.extend(look.names());
+        held.install = true;
+        item.held = Some(Arc::new(held));
         let Some(why) = look.reason() else { continue };
         if item.confidence == Confidence::High || (key == loc && !asked) {
             item.confidence = item.confidence.max(Confidence::Medium);
@@ -4313,6 +4325,10 @@ pub fn scan_with(target: &ScanTarget, installed: bool, snap: &Snapshot) -> ScanR
     let allowed = links::scan_allowed_link_types(&items, target);
     items.extend(allowed);
     mark_protected(&mut items);
+    let seen = Arc::new(again::Seen::of_scan(target, snap.installed()));
+    for item in &mut items {
+        item.seen = Some(seen.clone());
+    }
     ScanReport {
         program_name: target.display_name.clone(),
         installed,
@@ -6489,7 +6505,10 @@ mod tests {
                 false,
             );
             let names = names.iter().map(|n| n.to_string()).collect();
-            l.held = Some(Arc::new(Held { names }));
+            l.held = Some(Arc::new(Held {
+                names,
+                ..Held::default()
+            }));
             l
         };
         let mut items = vec![
@@ -6566,6 +6585,15 @@ mod tests {
         assert!(why.contains(r"My Projects\plan.odt"), "{why}");
         q.write("drawing.qmk", 1);
         assert!(q.install_folder().1.contains("and 1 more"));
+    }
+
+    #[test]
+    fn every_find_of_a_scan_carries_what_was_installed_then() {
+        let q = Quillmark::new("seen", &[]);
+        let snap = installed_under(vec![q.base.to_path_buf()], Vec::new());
+        let items = scan_with(&q.target, false, &snap).items;
+        assert!(!items.is_empty());
+        assert!(items.iter().all(|l| l.seen.is_some()), "{items:?}");
     }
 
     #[test]

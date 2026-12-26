@@ -24,6 +24,7 @@ pub mod windows;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::ser::SerializeStruct;
@@ -32,6 +33,7 @@ use serde::Serialize;
 use crate::model::{Confidence, Leftover, LeftoverKind, Program};
 use crate::orphans::OrphanFolder;
 use crate::safety::{self, ItemStatus, SafetyContext};
+use crate::scanner::again::Seen;
 use crate::{scanner, util};
 
 use files::{Candidate, Rule};
@@ -169,6 +171,8 @@ pub enum KeptReason {
     Uncommitted,
     /// In a git checkout git could not be asked about.
     CheckoutUnknown,
+    /// Claimed by a program that was installed after the folder was shown.
+    Changed,
     Failed(String),
     /// Not deleted, as the backup folder could not be made.
     NoBackup(safety::BackupRefused),
@@ -191,6 +195,7 @@ impl KeptReason {
             KeptReason::LeftOut => "left_out",
             KeptReason::Uncommitted => "uncommitted",
             KeptReason::CheckoutUnknown => "checkout_unknown",
+            KeptReason::Changed => "changed",
             // Scripts read a backup refusal as the failure it always was.
             KeptReason::Failed(_) | KeptReason::NoBackup(_) => "failed",
         }
@@ -211,6 +216,7 @@ impl KeptReason {
             KeptReason::LeftOut => "left out as asked".to_string(),
             KeptReason::Uncommitted => "in a git checkout with uncommitted work".to_string(),
             KeptReason::CheckoutUnknown => "in a git checkout git could not check".to_string(),
+            KeptReason::Changed => safety::CHANGED.to_string(),
             KeptReason::Failed(e) => e.clone(),
             // Each front end says why and what to do in its own words.
             KeptReason::NoBackup(_) => "not deleted without a backup".to_string(),
@@ -288,6 +294,9 @@ pub struct OrphanItem {
     /// Proven dead by the analysis, as `dead` tells it, and so free to be
     /// deleted outright.
     pub proven_dead: bool,
+    /// What was installed when it was found unclaimed, to ask once more right before it goes.
+    #[serde(skip)]
+    pub seen: Option<Arc<Seen>>,
 }
 
 /// What the analysis found in one category.
@@ -1161,6 +1170,12 @@ pub fn score_orphans(
         .iter()
         .map(|(name, publisher)| scanner::name_only_target_with(name, publisher.as_deref(), snap))
         .collect();
+    let then = snap.installed();
+    let seen_for: Vec<Arc<Seen>> = targets
+        .iter()
+        .map(|t| Arc::new(Seen::of_unclaimed(Some(t), then.clone())))
+        .collect();
+    let seen_alone = Arc::new(Seen::of_unclaimed(None, then));
     folders
         .iter()
         .map(|f| {
@@ -1171,14 +1186,16 @@ pub fn score_orphans(
                 .unwrap_or_default();
             let best = targets
                 .iter()
-                .filter_map(|t| {
-                    scanner::folder_score(&name, t)
-                        .map(|(c, why)| (c, format!("{why}, a program that was removed")))
+                .zip(&seen_for)
+                .filter_map(|(t, seen)| {
+                    let (c, why) = scanner::folder_score(&name, t)?;
+                    Some((c, format!("{why}, a program that was removed"), seen))
                 })
-                .min_by_key(|(c, _)| *c);
-            let (confidence, reason) = best.unwrap_or((
+                .min_by_key(|(c, ..)| *c);
+            let (confidence, reason, seen) = best.unwrap_or((
                 Confidence::Low,
                 "no installed program claims it".to_string(),
+                &seen_alone,
             ));
             OrphanItem {
                 needs_admin: safety::needs_elevation(&[folder_leftover(&f.path, f.size_bytes)]),
@@ -1188,9 +1205,24 @@ pub fn score_orphans(
                 confidence,
                 reason,
                 proven_dead: false,
+                seen: Some(seen.clone()),
             }
         })
         .collect()
+}
+
+/// The folder as the removal takes it, with what was installed when it was found.
+fn orphan_leftover(o: &OrphanItem) -> Leftover {
+    let mut item = Leftover::fs(
+        LeftoverKind::Directory,
+        o.path.clone(),
+        o.confidence,
+        o.reason.clone(),
+        Some(o.bytes),
+        o.bytes == 0,
+    );
+    item.seen = o.seen.clone();
+    item
 }
 
 fn folder_leftover(path: &Path, bytes: u64) -> Leftover {
@@ -1516,14 +1548,7 @@ fn clean_folders(f: &Finding, choice: &Choice, c: &mut Cleaned, opts: &CleanOpti
             c.keep(KeptReason::Protected, 1, o.bytes);
             continue;
         }
-        let item = Leftover::fs(
-            LeftoverKind::Directory,
-            o.path.clone(),
-            o.confidence,
-            o.reason.clone(),
-            Some(o.bytes),
-            o.bytes == 0,
-        );
+        let item = orphan_leftover(o);
         if choice.outright.contains(&o.path) {
             if o.confidence == Confidence::High && dead::proven_dead(&o.path, opts.now, &running) {
                 gone += remove_dirs(&[(item, o.bytes)], false, false, c);
@@ -1613,6 +1638,7 @@ fn remove_dirs(
                         removed += 1;
                     }
                     ItemStatus::Failed(e) => c.keep(KeptReason::Failed(e.clone()), 1, *bytes),
+                    ItemStatus::Changed => c.keep(KeptReason::Changed, 1, *bytes),
                     ItemStatus::AlreadyGone | ItemStatus::WouldRemove => {}
                 }
             }

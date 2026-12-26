@@ -1431,6 +1431,7 @@ fn only_a_high_confidence_folder_is_ever_deleted_outright() {
             reason: "a plausible match".to_string(),
             needs_admin: false,
             proven_dead: false,
+            seen: None,
         })
         .collect();
     let source = move || items.clone();
@@ -1819,5 +1820,23 @@ fn a_windows_tool_that_fails_reads_as_the_words_of_windows() {
     for c in all {
         let d = done.iter().find(|d| d.category == c).unwrap();
         plain(&d.kept, &format!("cleaning {c:?}"));
+    }
+}
+
+#[test]
+fn a_dead_folder_goes_to_the_removal_with_what_was_installed_when_it_was_found() {
+    let folder = |name: &str| OrphanFolder {
+        path: PathBuf::from(format!(r"C:\Users\me\AppData\Roaming\{name}")),
+        size_bytes: 1,
+        modified: None,
+    };
+    let folders = [folder("Oldmark"), folder("Unknown Thing")];
+    let snap = scanner::Snapshot::with_programs(Vec::new()).with_store_apps(Vec::new());
+    let found = score_orphans(&folders, &[("Oldmark".to_string(), None)], &snap);
+    assert_eq!(found.len(), 2);
+    for item in &found {
+        let taken = orphan_leftover(item);
+        let (seen, shown) = (taken.seen.unwrap(), item.seen.as_ref().unwrap());
+        assert!(Arc::ptr_eq(&seen, shown));
     }
 }

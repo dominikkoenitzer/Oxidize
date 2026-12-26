@@ -417,7 +417,10 @@ impl Outcome {
     pub fn complete(&self) -> bool {
         self.error.is_none()
             && self.verdict.nothing_left
-            && self.removal.as_ref().is_none_or(|o| o.failed == 0)
+            && self
+                .removal
+                .as_ref()
+                .is_none_or(|o| o.failed == 0 && o.kept == 0)
     }
 
     /// The vendor's uninstaller ran without error and the program is still registered.
@@ -2094,6 +2097,7 @@ mod tests {
         let mut item = dir(path, Confidence::Medium);
         item.held = Some(std::sync::Arc::new(crate::model::Held {
             names: ["plan.odt".to_string()].into(),
+            ..crate::model::Held::default()
         }));
         item
     }
@@ -2113,6 +2117,17 @@ mod tests {
         assert!(step(asked(&own.to_string_lossy())).runs());
         // Also when only the vendor's folder around it is listed.
         assert!(step(asked(&base.to_string_lossy())).runs());
+    }
+
+    #[test]
+    fn a_removal_that_left_something_out_is_not_complete() {
+        let pc = FakePc::new(per_user_footprint());
+        let p = program(Hive::CurrentUser);
+        let high = opts(Confidence::High);
+        let mut out = remove_completely(&pc, &p, &target(), &plan(false), &high);
+        assert!(out.complete());
+        out.removal.as_mut().unwrap().kept = 1;
+        assert!(!out.complete());
     }
 
     #[test]

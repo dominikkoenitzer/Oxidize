@@ -844,8 +844,10 @@ fn apply_step(
     }
 
     let planned = step.leftovers();
+    let mut kept = 0;
     let mut failed = match r.remove_items(planned, &name, plan.backup) {
         Ok(outcome) => {
+            kept = outcome.kept;
             let failed = outcome.failed > 0;
             let failed_items: Vec<Leftover> = planned
                 .iter()
@@ -905,7 +907,8 @@ fn apply_step(
     };
     let verdict = complete::verdict(installed, &after, level.confidence());
     out["remaining"] = json!(after.items);
-    out["nothing_left"] = json!(verdict.nothing_left);
+    // What changed since the plan was shown stays, and the second scan may not list it any more.
+    out["nothing_left"] = json!(verdict.nothing_left && kept == 0);
     out["failed"] = json!(failed);
     (out, crate::uninstall::End::Ran)
 }
@@ -1320,6 +1323,8 @@ mod tests {
         never_ends: bool,
         /// Processes that stay when they are asked to close.
         stays: Vec<u32>,
+        /// What is installed when a removal starts. Set, the removal is the real one.
+        now: Option<crate::scanner::again::Installed>,
     }
 
     impl Recorder {
@@ -1387,6 +1392,16 @@ mod tests {
         ) -> Result<DeletionOutcome> {
             for l in items {
                 self.log(format!("remove {}", l.path));
+            }
+            if let Some(now) = &self.now {
+                let ctx = crate::safety::SafetyContext {
+                    dry_run: false,
+                    make_backups: backup,
+                    keep_emptied_parents: true,
+                };
+                return crate::safety::remove_as_shown(items, label, &ctx, None, &|| {
+                    Ok(now.clone())
+                });
             }
             let denied = |l: &Leftover| l.hive == Some(Hive::LocalMachine);
             let failed = items.iter().filter(|l| denied(l)).count();
@@ -1972,6 +1987,45 @@ mod tests {
             done["structuredContent"]["steps"][0]["closed"][0]["pid"], 500,
             "{done}"
         );
+    }
+
+    #[test]
+    fn a_program_installed_between_plan_and_removal_keeps_the_vendors_folder() {
+        use crate::scanner::again::{Installed, Seen};
+        let base = crate::backup::TestDir::new("oxidize_mcp_changed");
+        let vendor = base.join("Corvane");
+        std::fs::create_dir_all(vendor.join("Glide")).unwrap();
+        let then = Installed {
+            programs: Vec::new(),
+            apps: Some(Vec::new()),
+        };
+        let target = scanner::name_target("Corvane Glide", Some("Corvane"));
+        let mut item = folder(&vendor.to_string_lossy(), Confidence::High, 10);
+        item.seen = Some(Arc::new(Seen::of_scan(&target, then.clone())));
+        for (moved_in, stays) in [(true, true), (false, false)] {
+            let mut machine = pc();
+            machine
+                .found
+                .insert("Corvane Glide".to_string(), vec![item.clone()]);
+            let mut quill = program("Quill", "quill");
+            quill.install_location = Some(vendor.join("Quill").to_string_lossy().into_owned());
+            let mut now = then.clone();
+            now.programs.extend(moved_in.then_some(quill));
+            let recorder = Arc::new(Recorder {
+                now: Some(now),
+                ..Recorder::default()
+            });
+            machine.seen = Some(Arc::clone(&recorder));
+            let asked = json!({ "programs": ["Corvane Glide"] });
+            let plan = make_plan(&machine, &serde_json::from_value(asked).unwrap()).unwrap();
+            let done = apply(&machine, &*recorder, "plan-1", &plan, Vec::new());
+            let step = &done["steps"][0];
+            assert_eq!(vendor.is_dir(), stays, "{done}");
+            let status = if stays { "changed" } else { "removed" };
+            assert_eq!(step["removal"]["items"][0]["status"], status, "{step}");
+            assert_eq!(step["failed"], false, "{step}");
+            assert_eq!(step["nothing_left"], !stays, "{step}");
+        }
     }
 
     #[tokio::test]

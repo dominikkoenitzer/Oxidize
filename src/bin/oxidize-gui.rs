@@ -1040,8 +1040,8 @@ impl OxidizeApp {
                         if let Some(program) = program {
                             let program = program.clone();
                             self.start_scan(ctx, program);
-                            if outcome.failed > 0 {
-                                // What failed stays in view through the re-scan.
+                            if outcome.failed + outcome.kept > 0 {
+                                // What failed or was kept stays in view through the re-scan.
                                 self.status = line;
                                 self.keep_status_for = self.selected.clone();
                             }
@@ -1352,6 +1352,7 @@ fn removal_log(outcome: &DeletionOutcome, dry_run: bool) -> Vec<String> {
             ItemStatus::AlreadyGone => lines.push(format!("already gone {}", item.path)),
             ItemStatus::Failed(e) => lines.push(format!("failed {}: {e}", item.path)),
             ItemStatus::WouldRemove => lines.push(format!("would remove {}", item.path)),
+            ItemStatus::Changed => lines.push(format!("kept {}: {}", item.path, safety::CHANGED)),
         }
     }
     // A dry run names the emptied folders and keys the real run removes.
@@ -1375,6 +1376,9 @@ fn removal_log(outcome: &DeletionOutcome, dry_run: bool) -> Vec<String> {
         }
         if outcome.failed > 0 {
             parts.push(format!("{} failed", outcome.failed));
+        }
+        if outcome.kept > 0 {
+            parts.push(format!("{} kept, {}", outcome.kept, safety::CHANGED));
         }
         parts.join(", ")
     });
@@ -1499,6 +1503,8 @@ fn complete_status(name: &str, out: &Outcome, dry_run: bool) -> String {
             "{name}: {} still there.",
             count(out.verdict.remaining.len(), "item is", "items are")
         )
+    } else if out.removal.as_ref().is_some_and(|o| o.failed == 0 && o.kept > 0) {
+        format!("{name}: some items stay, as they changed since they were shown.")
     } else {
         format!("{name}: some items could not be removed.")
     }

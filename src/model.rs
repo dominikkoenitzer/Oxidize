@@ -7,10 +7,11 @@ use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::scanner::again::Seen;
 use crate::scanner::content::InstallLook;
 
 /// Which registry hive an entry came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Hive {
     /// `HKEY_LOCAL_MACHINE`, machine-wide. Needs admin to modify.
     LocalMachine,
@@ -40,7 +41,7 @@ impl Hive {
 /// register under `SOFTWARE\...`, 32-bit ones physically under
 /// `SOFTWARE\WOW6432Node\...`. Keys are always addressed by their physical
 /// path so backup, export and delete land on the same key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RegistryView {
     Native64,
     Wow6432,
@@ -66,7 +67,7 @@ impl RegistryView {
 }
 
 /// Where (hive + view) a program's uninstall entry was found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RegistrySource {
     pub hive: Hive,
     pub view: RegistryView,
@@ -270,6 +271,10 @@ impl LeftoverKind {
 pub struct Held {
     /// The names, below the folder, of what nobody vouches for. Empty when everything in it is known.
     pub names: BTreeSet<String>,
+    /// The vendor's folders that were looked into.
+    pub vendor_dirs: Vec<PathBuf>,
+    /// Was the install folder looked into for a person's files?
+    pub install: bool,
 }
 
 impl Held {
@@ -308,6 +313,9 @@ pub struct Leftover {
     /// Set for a folder whose content decides whether it goes whole: what the scan saw in it.
     #[serde(skip)]
     pub held: Option<Arc<Held>>,
+    /// What the list this item is on was made from, to ask once more right before it goes.
+    #[serde(skip)]
+    pub seen: Option<Arc<Seen>>,
 }
 
 impl Leftover {
@@ -330,6 +338,7 @@ impl Leftover {
             name: None,
             protected: None,
             held: None,
+            seen: None,
         }
     }
 

@@ -207,6 +207,27 @@ pub fn enumerate_installed_programs(include_system: bool) -> Vec<Program> {
     programs
 }
 
+/// Every installed program, system components included, or an error when one of the three places cannot be read through. An entry that is gone again, or that this account may not open, is left out as in the list a person sees.
+pub fn read_installed_programs() -> io::Result<Vec<Program>> {
+    let mut programs = Vec::new();
+    for source in SOURCES {
+        let base = source.view.uninstall_base();
+        let root =
+            match predef(source.hive).open_subkey_with_flags(base, KEY_READ | KEY_WOW64_64KEY) {
+                Ok(root) => root,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+        for key_name in root.enum_keys() {
+            let key_name = key_name?;
+            if let Ok(sub) = root.open_subkey_with_flags(&key_name, KEY_READ | KEY_WOW64_64KEY) {
+                programs.extend(read_program(source, key_name, &sub));
+            }
+        }
+    }
+    Ok(programs)
+}
+
 /// Delete a key and everything beneath it. HKLM keys need elevation. The
 /// parent is opened in the 64-bit view first, so the key that goes is the key
 /// that was read: `RegDeleteTree` on its own follows the process's own view,

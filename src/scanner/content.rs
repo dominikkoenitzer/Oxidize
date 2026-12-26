@@ -151,6 +151,11 @@ impl InstallLook {
         })
     }
 
+    /// All that speaks against taking the folder whole.
+    pub fn names(&self) -> impl Iterator<Item = String> + '_ {
+        self.persons.iter().chain(&self.stays_open).cloned()
+    }
+
     /// This look and an earlier one, the more careful answer of the two.
     pub fn with_earlier(mut self, earlier: &InstallLook) -> InstallLook {
         self.persons.extend(earlier.persons.iter().cloned());
