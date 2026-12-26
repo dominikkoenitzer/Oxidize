@@ -228,7 +228,13 @@ pub fn vendor_step(
         None => high_dirs.next().is_some(),
     };
     if !has_folder {
-        return run("no folder of its own is known");
+        let asked = scanner::own_install_folder(target)
+            .is_some_and(|own| scanner::is_asked_about(own, footprint));
+        return run(if asked {
+            "its folder is asked about and may stay"
+        } else {
+            "no folder of its own is known"
+        });
     }
     let machine_wide = footprint.iter().any(|l| match l.kind {
         LeftoverKind::Service | LeftoverKind::FirewallRule => true,
@@ -2369,6 +2375,10 @@ mod tests {
         };
         assert!(!step(dir(&own.to_string_lossy(), Confidence::High)).runs());
         assert!(step(asked(&own.to_string_lossy())).runs());
+        assert!(matches!(
+            step(asked(&own.to_string_lossy())),
+            VendorStep::Run { reason, .. } if reason.contains("asked about")
+        ));
         // Also when only the vendor's folder around it is listed.
         assert!(step(asked(&base.to_string_lossy())).runs());
     }

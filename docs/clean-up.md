@@ -27,11 +27,12 @@ tab does the same: Analyse, tick, clean. Build output is looked for there
 only once its row is ticked.
 
 Temporary files go only when they were neither written nor created for 7
-days, in your temp folder and in Windows' own. A git repository stays
+days, in your temp folder and in Windows' own. A folder there that a program
+runs from stays whole, however old its files are. A git repository stays
 whole, however old: a folder with a `.git` folder or file, or a bare
 repository, is never entered. Crash dumps are the `.dmp`
 files Windows and programs write, and the error reports Windows keeps
-queued. Windows' own temp folder and dumps need administrator rights; without
+queued; they too go only once they have not changed for 7 days. Windows' own temp folder and dumps need administrator rights; without
 them they are counted and listed as such, and `--elevate` includes them.
 Browser caches are only the cache folders of Chrome, Edge, Brave,
 Vivaldi, Chromium and Firefox profiles: cookies, history, sessions, saved
@@ -43,20 +44,17 @@ still be removed), and the Delivery Optimization cache by Windows' own
 cmdlet; both need administrator rights. A previous Windows installation
 (`Windows.old`) is shown with its size and removed only when you name it,
 through Disk Cleanup: after that there is no going back to the Windows you
-upgraded from. Folders of removed programs are the folders no installed
+upgraded from. It can hold the only copy of a person's documents, and they
+cannot be brought back, so the plan counts the files it finds there in
+Documents, Desktop, Pictures and mail folders. Folders of removed programs are the folders no installed
 program claims, scored against the programs Oxidize and Windows Installer
-removed: only high-confidence ones are chosen by default, and as a removed
-program leaves only its name to match by, they are Medium and `--medium` takes
-them. With `--backup` they
+removed. A removed program leaves only its name to match by, so they are
+Medium, none is chosen by default and `--medium` takes them. With `--backup` they
 go into a backup like any other leftover, so `oxidize restore` puts them back;
 without it they are deleted for good. A backup
-on the same drive frees nothing until it is deleted, so `--delete-dead`
-deletes the chosen folders that are proven dead outright: no file in them
-changed for 30 days or held open, nothing running from them, no git
-repository in or above them and no cloud placeholder in them. Each is
-checked again right before it goes and goes whole or not at all, and one
-that came alive goes into the backup instead, when there is one. Without `--delete-dead` no
-folder is proven dead, so none of their files are opened. Stale build output is
+on the same drive frees nothing until it is deleted. Right before one goes,
+Oxidize looks again whether its program was installed meanwhile, and then keeps
+it. Stale build output is
 only ever looked for and cleaned when you name it: folders a build or package tool marked
 as its cache with a `CACHEDIR.TAG` file, beside a project file such as
 `Cargo.toml` or `package.json` or ignored by git, in your profile but outside the
@@ -69,7 +67,11 @@ come back.
 
 `--dump <path>` cleans only the dumps named, as the plan lists them, and
 `--skip-dumps-of <program>` leaves one program's dumps; both go with
-`--crash-dumps`, and what they leave is counted as left out.
+`--crash-dumps`, and what they leave is counted as left out. When no dump that
+would go is of the program named, all dumps stay and the plan says so.
+
+Run as administrator with another account's password, a clean covers only what
+belongs to the whole PC and says so.
 
 Folders you list in `%LOCALAPPDATA%\Oxidize\protected.txt`, one per line,
 are never cleaned, with everything in them, temp folders included. `%TEMP%`

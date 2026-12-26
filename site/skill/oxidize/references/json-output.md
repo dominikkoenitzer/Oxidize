@@ -102,6 +102,7 @@ Enum values, exactly as printed:
   "removed": 0,
   "already_gone": 0,
   "failed": 0,
+  "changed": 0,
   "backup": "2026-01-01 120000 Example Player",
   "permanent": false,
   "emptied_folders": [],
@@ -112,7 +113,8 @@ Enum values, exactly as printed:
 }
 ```
 
-- `status` is `"removed"`, `"removed_after_restart"` for a service Windows only marked for deletion, `"gone"`, `"failed"`, or `"would_remove"` in a dry run; `error` is set when it failed. `removed` counts both kinds of removal.
+- `status` is `"removed"`, `"removed_after_restart"` for a service Windows only marked for deletion, `"gone"`, `"failed"`, `"changed"` for an item that stayed because it is not what the list showed any more, or `"would_remove"` in a dry run; `error` is set when it failed. `removed` counts both kinds of removal.
+- `changed` counts the items that stayed as changed; they are in none of the other counts.
 - `backup` is the backup name for `oxidize restore`, or null without `--backup`.
 - `permanent` is true when no backup was kept, so nothing can be restored.
 - `emptied_folders` and `emptied_keys` name a vendor folder or registry key that held nothing but the removed items and was removed with them; they are not in `items` or `removed`. A dry run names the same ones the real run would remove.
@@ -137,7 +139,7 @@ An object:
 | `kind` | `"program"` |
 | `program` | Program |
 | `command` | string, the uninstall command line |
-| `uninstaller_step` | whether the uninstaller runs: `{ "action": "run", "silent": bool, "reason" }` or `{ "action": "skip", "reason" }`. Reasons to run: `"Windows Installer product"`, `"installed for all users"`, `"no folder of its own is known"`, `"owns something machine-wide"`, `"asked for"` (with `--use-uninstaller`). Reasons to skip: `"installed for this user only; Oxidize removes all of it"`, `"no longer registered"`. |
+| `uninstaller_step` | whether the uninstaller runs: `{ "action": "run", "silent": bool, "reason" }` or `{ "action": "skip", "reason" }`. Reasons to run: `"Windows Installer product"`, `"installed for all users"`, `"no folder of its own is known"`, `"its folder is asked about and may stay"`, `"owns something machine-wide"`, `"asked for"` (with `--use-uninstaller`). Reasons to skip: `"installed for this user only; Oxidize removes all of it"`, `"no longer registered"`. |
 | `level` | the lowest confidence removed, see above |
 | `report` | ScanReport, what the removal works from. In a dry run, everything a scan finds as if the program were gone. |
 | `seconds` | number, how long the run took |
@@ -153,6 +155,8 @@ An object:
 | `remaining` | `[Leftover]`, missing in a dry run: the items at the chosen level that the second scan still found |
 | `below_level` | number, missing in a dry run: the items found below the chosen level |
 | `kept` | `[Leftover]`, missing in a dry run: those items, with their reasons |
+| `unseen` | `[Leftover]`, missing in a dry run: what was on no list before the removal began, so it stayed; also among `remaining` |
+| `machine_only` | bool: true when the run was under another account than the one signed in, so it covered only what belongs to the whole PC |
 | `nothing_left` | bool, missing in a dry run: the program is gone, every item went and nothing at the chosen level is left |
 | `removal` | Removal. In a real run, missing when nothing reached the level or the run stopped before the removal. |
 | `error` | string, sometimes missing: why the run stopped early |
@@ -219,7 +223,7 @@ Without `--yes`, or with `--dry-run`:
   "chosen": [category], "chosen_folders": [path], "chosen_outright": [path], "chosen_bytes": number }
 ```
 
-`category` is one of `"temp"`, `"crash-dumps"`, `"recycle-bin"`, `"browser-cache"`, `"component-store"`, `"delivery-optimization"`, `"windows-old"`, `"orphans"`, `"build-output"`. A Finding is `{ "category", "bytes", "count", "size_known", "kept": [Kept], "notes": [string], "needs_admin", "preselected" }`, plus `"folders"` for `orphans`: each `{ "path", "bytes", "modified", "confidence", "reason", "needs_admin", "proven_dead" }`, `"dumps"` for `crash-dumps`: each `{ "path", "bytes", "files", "program" }`, with `program` null where the name does not say it, and `"build_folders"` for `build-output`: each `{ "path", "bytes", "unchanged_days", "checkout" }`, with `checkout` the git checkout it lies in or null. Each of the three is left out when empty. `"skipped": true` marks a category that was not looked into as it was not asked for: `build-output` without `--build-output`; such a finding is empty, and `skipped` is left out otherwise. `proven_dead` is true only with `--delete-dead`. `chosen_outright` holds the chosen folders that go without a backup, filled only with `--delete-dead`. `backup` is true with `--backup`; when false, every chosen folder of a removed program is deleted for good. `size_known` is false for the component store, whose cleanup only DISM can size. A Kept is `{ "code", "reason", "count", "bytes" }`, with `code` one of `"recent"`, `"recently_deleted"`, `"in_use"`, `"protected"`, `"repository"`, `"access_denied"`, `"unreadable"`, `"needs_admin"`, `"running"`, `"pinned"`, `"left_out"`, `"uncommitted"`, `"checkout_unknown"`, `"failed"`.
+`category` is one of `"temp"`, `"crash-dumps"`, `"recycle-bin"`, `"browser-cache"`, `"component-store"`, `"delivery-optimization"`, `"windows-old"`, `"orphans"`, `"build-output"`. A Finding is `{ "category", "bytes", "count", "size_known", "kept": [Kept], "notes": [string], "needs_admin", "preselected" }`, plus `"folders"` for `orphans`: each `{ "path", "bytes", "modified", "confidence", "reason", "needs_admin", "proven_dead" }`, `"dumps"` for `crash-dumps`: each `{ "path", "bytes", "files", "program" }`, with `program` null where the name does not say it, and `"build_folders"` for `build-output`: each `{ "path", "bytes", "unchanged_days", "checkout" }`, with `checkout` the git checkout it lies in or null. Each of the three is left out when empty. `"skipped": true` marks a category that was not looked into as it was not asked for: `build-output` without `--build-output`; such a finding is empty, and `skipped` is left out otherwise. `proven_dead` is always false and `chosen_outright` always empty; both are kept for scripts that read them. `backup` is true with `--backup`; when false, every chosen folder of a removed program is deleted for good. `size_known` is false for the component store, whose cleanup only DISM can size. A Kept is `{ "code", "reason", "count", "bytes" }`, with `code` one of `"recent"`, `"recently_deleted"`, `"in_use"`, `"changed"`, `"protected"`, `"repository"`, `"access_denied"`, `"unreadable"`, `"needs_admin"`, `"running"`, `"pinned"`, `"left_out"`, `"uncommitted"`, `"checkout_unknown"`, `"failed"`.
 
 With `--yes`:
 
@@ -233,7 +237,7 @@ With `--yes`:
 
 ```
 { "backup": Backup,
-  "items": [ { "path", "ok", "error" } ] }
+  "items": [ { "path", "ok", "differs", "error" } ] }
 ```
 
-In a dry run, `ok` means the item's saved copy is still there, and the exit code is 0. Otherwise an item with `"ok": false` makes the exit code 4. With `--json` and without `-y` or `--dry-run`, nothing is restored and the run prints an error with the code `cancelled`, exit code 5.
+`differs` is true for an item that stayed because something else is there now; `ok` is then false and `error` says what. In a dry run, `ok` means the item's saved copy is still there, and the exit code is 0. Otherwise an item with `"ok": false` makes the exit code 4. With `--json` and without `-y` or `--dry-run`, nothing is restored and the run prints an error with the code `cancelled`, exit code 5.

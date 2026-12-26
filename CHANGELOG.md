@@ -14,6 +14,67 @@
 - A dry run now also names a listed entry that cannot be read.
 - A list where Windows keeps the local app data counts beside the usual one,
   and one of another account on a network path stops a removal.
+- The protected list now holds for every removal: an uninstall, its leftovers,
+  `scan --remove`, `orphans --remove` and an assistant's plan. Before, it held
+  for cleaning only. A program's own uninstaller does not start when one of
+  its folders holds a listed entry or a link into one, or cannot be looked
+  through. For a game that means the whole folder of its launcher.
+- A list that cannot be read, or a line in it that names no folder, now stops
+  every removal and every cleaning and is named. Before, such a line was
+  passed over.
+- Oxidize run from a remote shell, as SYSTEM or without a desktop cannot tell
+  whose list holds, so it removes and cleans nothing there.
+- Only a name and a second proof make an item High. What is found by its name
+  alone is Medium and waits for you. Folders of removed programs are found
+  that way, so `oxidize clean --yes` no longer takes them; `--orphans --medium`
+  does.
+- **For scripts:** an uninstaller still running when the wait runs out ends
+  with exit code 1, no longer 3, and nothing more is removed.
+- **For scripts:** `clean --delete-dead` is still accepted but deletes nothing
+  by itself any more, and says so.
+- In a batch, a listed folder that is gone or an uninstaller that is still
+  running stops the rest. `untouched` in the JSON names what was not started.
+- Two entries that share an id, one per user and one per machine, are no
+  longer mixed up: `HKCU\ID`, `HKLM\ID` and `HKLM\WOW6432Node\ID` pick one,
+  `list --json` has it as `qualified_id`, and the window keeps to the row you
+  chose.
+- A dry run and the question before a removal also name the folders and keys
+  that go because they end up empty (`would_empty_folders`,
+  `would_empty_keys`, afterwards `emptied_folders`, `emptied_keys`), and a dry
+  run names what the protected list would stop (`would_stop`).
+- An uninstall command whose program cannot be told for certain, or that names
+  a file other than an .exe, .com, .bat or .cmd, is not started.
+- A file or folder that may not be read no longer counts as missing.
+- Restore refuses more spellings of a path that lead into this PC's own
+  protected folders through a share.
+- A folder that holds Documents, another account's profile or the backups is
+  never removed.
+- An install folder that may hold files of your own is Medium, with the first
+  of them named, and the program's own uninstaller runs for it. A folder in
+  your profile that carries only the program's name and may hold your files is
+  Low.
+- A vendor's folder goes whole only when everything in it is known to be the
+  program's. What other accounts of the PC have installed counts too, and when
+  that cannot be read, a place all accounts share waits for you.
+- A word that only the install folder's name has no longer finds anything.
+- Only what was on the list before goes. What shows up after the program's own
+  uninstaller stays and is named, with the command that removes it (`unseen`).
+  In the window, Remove completely shows the list in its question.
+- Right before an item goes, Oxidize looks once more whose it is. One that
+  another program has moved into since stays, as changed since it was shown.
+- Run as administrator with another account's password, Oxidize covers only
+  what belongs to the whole PC and says so (`machine_only`).
+- A restore leaves a value, key or task that is different now as it is and
+  names it. In a terminal it asks for each one; `--yes` replaces none. A folder
+  that was only partly removed no longer loses the backup of a file that was
+  made anew.
+- Crash dumps and error reports go only after 7 days without a change, as
+  temporary files do, and a folder in Temp that a program runs from stays
+  whole. `--skip-dumps-of` with a name that fits no dump keeps them all.
+- `Windows.old` now says that it can hold the only copy of a person's
+  documents, and how many files it found there.
+- `orphans` leaves an entry of the whole PC alone when it names a folder that
+  each account has for itself.
 
 ## 0.2.23, 2026-12-09
 

@@ -18,7 +18,7 @@ already gone; while it is still installed, use `oxidize uninstall`.
 category flag it takes the safe set, with one or more it takes exactly those.
 `--orphans` takes high-confidence folders, `--medium` and `--all` widen it as
 for leftovers; a removed program's folder is found by its name alone, so it is
-Medium, and `--delete-dead` deletes the proven dead ones outright. `--elevate` brings back the elevated run's output, because
+Medium. `--elevate` brings back the elevated run's output, because
 `clean` never asks a question.
 
 `oxidize uninstall <program> --yes` removes a program completely in one go.
@@ -31,10 +31,14 @@ and the error names it. Nothing that runs from
 anywhere else is touched. A program installed for your user alone,
 with no service, firewall rule or machine-wide file or key, is then removed by
 Oxidize itself, uninstall entry included, without starting its own
-uninstaller. Any other program runs its uninstaller first, silently where it
-supports that. Every high-confidence leftover goes next, backed up first with
+uninstaller, unless its folder may hold files of your own. Any other program
+runs its uninstaller first, silently where it supports that. Every
+high-confidence leftover that was on the list before goes next, backed up first with
 `--backup` (`--medium` adds the plausible ones), and a second scan ends the run with
-`Nothing left.` or a list of what is still there and why. `--use-uninstaller`
+`Nothing left.` or a list of what is still there and why. What only showed up
+after the uninstaller ran stays and is named, with the command that removes it.
+Right before each item goes, Oxidize looks once more whose it is: one that
+another program has moved into since stays, as "changed since it was shown". `--use-uninstaller`
 always runs the program's own uninstaller, `--keep` removes no leftovers, and
 `--dry-run` lists every process it would close and every item it would remove.
 
@@ -75,6 +79,20 @@ Every leftover has a confidence. High needs the program's name and a second
 proof: it is in or points into the install folder, sits under the publisher's
 folder or key with the exact name, names a file of the program, or is a path of
 its uninstall entry. Found by its name alone it is Medium, listed for a look.
+Medium too, with the reason beside it:
+
+- an install folder that may hold files of your own: documents, pictures, films
+  or sound, or anything that neither came with the program nor is of a kind
+  programs write for themselves. One among your own files, such as in Documents,
+  is never High.
+- a vendor's folder with something in it that is not known to be the program's.
+- a place all accounts share, when what another person installed on this PC
+  cannot be read. Windows shows that only while they are signed in, and only to
+  an administrator.
+
+A folder in your profile that carries only the program's name and may hold files
+of your own is Low. A folder that holds Documents, another account's profile or
+the backups is never removed.
 `--remove` takes the high-confidence ones;
 `--medium` adds the plausible ones, `--all` takes everything listed. The same as
 one flag: `--level high`, `--level medium` or `--level low`.
@@ -95,6 +113,11 @@ Without `--backup` a removal is permanent, and a dry run says so.
 elevated run and exits with its code. It also prints that run's output for
 `list`, `protect` and `clean`, which never ask a question, and for any command
 with `--json` or `-y`; otherwise the run keeps its own window for its questions.
+
+When another account's password was typed for the elevated run, the run covers
+only what belongs to the whole PC and says so. Nothing in an account's folders
+or registry is touched, neither yours nor the other one's; for your part, run
+the same command again without `--elevate`.
 
 ## Exit codes
 
@@ -123,7 +146,8 @@ needs `-y` as well; without it the answer is no.
 `oxidize uninstall <program> --yes --json` prints `nothing_left`,
 `still_installed`, `remaining` (what the second scan still found, with
 reasons), `below_level` and `kept` (the items below the chosen level, with
-reasons), `closed` (the processes it closed), `uninstaller`,
+reasons), `unseen` (what was on no list before the removal began, so it
+stayed), `machine_only` (true when the run covered only the whole PC), `closed` (the processes it closed), `uninstaller`,
 `uninstaller_step`, `removal` (with the `backup` name, and `permanent`, true
 when no backup was kept) and `seconds`; a run that stopped early has
 `error`, the plain sentence, and `error_chain` with every cause when that
@@ -152,7 +176,7 @@ programs would go into one), `analysis` (each category in `findings` with
 `bytes`, `count`, `kept`, `notes`, `needs_admin` and `preselected`, and the
 `folders` of removed programs with their confidence), `chosen`,
 `chosen_folders` and `chosen_bytes`. Each `kept` entry has a `code`
-(`recent`, `recently_deleted`, `in_use`, `protected`, `repository`,
+(`recent`, `recently_deleted`, `in_use`, `changed`, `protected`, `repository`,
 `access_denied`, `unreadable`, `needs_admin`, `running`, `left_out`,
 `uncommitted`, `checkout_unknown`, `failed`), the
 `reason` in words, a

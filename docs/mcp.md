@@ -4,10 +4,14 @@
 only read. To remove a program the assistant first calls `plan_removal`, which
 changes nothing either: it returns the uninstaller and whether it runs at all,
 every leftover that would go with its path, size, confidence and reason,
-whether administrator rights are needed, and whether a backup is kept.
+whether administrator rights are needed, whether a backup is kept, and in
+`would_stop` why the protected list would keep an uninstaller from starting.
 `apply_removal_plan` carries out a plan made in the same session, exactly as
 shown and only once, after closing copies of the program still running from
-its folders. Your assistant asks you before it calls a tool, unless you told it
+its folders. It takes nothing the plan did not list. What another program has
+moved into since stays, with the status `changed`, and so does what only showed
+up later. A listed entry that is gone, or an uninstaller still running when the
+wait ran out, stops the plan, and the result names the programs it did not start. Your assistant asks you before it calls a tool, unless you told it
 to stop asking for this one, so nothing is removed until you agree to that
 step.
 

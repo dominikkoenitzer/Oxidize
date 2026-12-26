@@ -555,9 +555,10 @@ pub(crate) const HOW_IT_RUNS: &str = "Running copies of each program are closed 
     installed for this user only, with nothing machine-wide, is removed by Oxidize alone, its \
     uninstall entry included; any other uninstaller runs in turn, and Oxidize waits for it to \
     finish, up to 30 minutes, then up to two minutes for its entry to go. An uninstaller still \
-    running after that keeps its leftovers. Then exactly the leftovers listed are removed: each one \
-    backed up first when the plan keeps a backup, and permanently when it does not. Nothing else is \
-    touched, except a vendor folder or key the removal leaves empty.";
+    running after that keeps its leftovers. Then the leftovers listed are removed: each one \
+    backed up first when the plan keeps a backup, and permanently when it does not. One that is no \
+    longer what the list showed stays, with the status changed. Nothing else is touched, except a \
+    vendor folder or key the removal leaves empty.";
 
 fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
     let reach = crate::reach::Reach::now();
