@@ -1574,11 +1574,7 @@ impl OxidizeApp {
 
 /// The sentence above the list a failed or missing uninstaller leads to.
 fn lead_text(name: &str, lead: &Lead) -> String {
-    let stands = if lead.program_gone {
-        format!("The files of {name} are gone. What is left of it is listed here.")
-    } else {
-        format!("{name} is still installed. What it has on this PC is listed here.")
-    };
+    let stands = lead.stands(name);
     format!(
         "{} {stands} Oxidize has removed nothing of it.",
         lead.why.why
@@ -5567,6 +5563,7 @@ mod tests {
                 ..stand_in_scan(&example_program())
             },
             program_gone,
+            place_known: true,
         }
     }
 

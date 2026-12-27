@@ -415,6 +415,25 @@ pub struct Lead {
     pub report: ScanReport,
     /// Its files are gone; what is left is its entry and what it left behind.
     pub program_gone: bool,
+    /// Its entry names a folder it is in, so whether it still stands can be told.
+    pub place_known: bool,
+}
+
+impl Lead {
+    /// How the program stands, for the line above its list.
+    pub fn stands(&self, name: &str) -> String {
+        if self.program_gone {
+            format!("The files of {name} are gone. What is left of it is listed here.")
+        } else if self.place_known {
+            format!("{name} is still installed. What it has on this PC is listed here.")
+        } else {
+            format!(
+                "Where {name} is installed is not recorded, so its entry in the list of installed \
+                 programs can go even if the program is still there. What it has on this PC is \
+                 listed here."
+            )
+        }
+    }
 }
 
 /// What one complete removal did.
@@ -572,8 +591,13 @@ pub fn remove_completely(
 
     // The list was shown because the file was gone; a program that was installed again since is not taken by it, nor one whose drive went since.
     let changed = match opts.without_uninstaller.filter(|_| registered) {
-        Some(FailureKind::Missing) if pc.uninstaller_missing(plan).is_none() => Some(THERE_AGAIN),
-        Some(_) if is_away(pc, program, plan) => Some(DRIVE_AWAY),
+        // A bare name is only looked up at the start, so nothing can be said of it here.
+        Some(FailureKind::Missing)
+            if !names_bare(plan) && pc.uninstaller_missing(plan).is_none() =>
+        {
+            Some(THERE_AGAIN)
+        }
+        Some(_) if is_away(pc, program, target, plan) => Some(DRIVE_AWAY),
         _ => None,
     };
     if let Some(why) = changed {
@@ -589,7 +613,7 @@ pub fn remove_completely(
     {
         out.lead = Failure::missing(&e)
             .and_then(|why| lead_on(pc, program, target, plan, why, Some(whole)));
-        let away = out.lead.is_none() && is_away(pc, program, plan);
+        let away = out.lead.is_none() && is_away(pc, program, target, plan);
         out.error = Some(if away { DRIVE_AWAY.to_string() } else { e });
         out.verdict.still_installed = pc.still_installed(program);
         out.seconds = start.elapsed().as_secs_f64();
@@ -638,7 +662,7 @@ pub fn remove_completely(
     {
         out.lead = Failure::missing(&e)
             .and_then(|why| lead_on(pc, program, target, plan, why, Some(whole)));
-        let away = out.lead.is_none() && is_away(pc, program, plan);
+        let away = out.lead.is_none() && is_away(pc, program, target, plan);
         out.error = Some(if away { DRIVE_AWAY.to_string() } else { e });
         out.verdict.still_installed = pc.still_installed(program);
         out.seconds = start.elapsed().as_secs_f64();
@@ -800,11 +824,11 @@ pub fn lead_on(
     let wants_rights = why.kind == FailureKind::Failed
         && program.source.hive == Hive::LocalMachine
         && !pc.elevated();
-    if wants_rights || !pc.still_installed(program) || is_away(pc, program, plan) {
+    if wants_rights || !pc.still_installed(program) || is_away(pc, program, target, plan) {
         return None;
     }
     let footprint = before.unwrap_or_else(|| pc.scan(target, true));
-    let homes = homes(program, plan);
+    let homes = homes(program, target, plan);
     let program_gone = why.kind == FailureKind::Missing
         && !homes.is_empty()
         && !homes.iter().any(|dir| pc.there(dir))
@@ -815,6 +839,7 @@ pub fn lead_on(
         why,
         report,
         program_gone,
+        place_known: !homes.is_empty(),
     })
 }
 
@@ -832,18 +857,39 @@ pub fn lead_after(
     Some(lead)
 }
 
+/// The folder of the program's icon, where its entry names no install folder; never one of Windows or of another program.
+fn icon_folder(program: &Program, target: &ScanTarget) -> Option<PathBuf> {
+    let icon = program.display_icon.as_deref()?;
+    let file = crate::util::expand_env_vars(icon.split(',').next().unwrap_or(icon));
+    let dir = Path::new(file.trim().trim_matches('"')).parent()?;
+    let foreign = system::in_windows_dir(dir)
+        || target
+            .other_installs
+            .iter()
+            .any(|other| system::path_under(dir, other));
+    (!foreign).then(|| dir.to_path_buf())
+}
+
 /// The folders the program itself is in, as its entry and its uninstall command name them; never one that holds other programs.
-fn homes(program: &Program, plan: &UninstallPlan) -> Vec<PathBuf> {
+fn homes(program: &Program, target: &ScanTarget, plan: &UninstallPlan) -> Vec<PathBuf> {
     scanner::recorded_install_folder(program)
+        .or_else(|| icon_folder(program, target))
         .into_iter()
         .chain(crate::uninstall::command_folders(plan))
         .filter(|dir| dir.is_absolute() && !scanner::is_kept_folder(dir))
         .collect()
 }
 
+/// Does the command name its program without a folder?
+fn names_bare(plan: &UninstallPlan) -> bool {
+    plan.argv
+        .first()
+        .is_some_and(|exe| !Path::new(exe).is_absolute())
+}
+
 /// Is a folder of the program on a drive that is not there? Then nobody can say whether it still stands.
-fn is_away(pc: &dyn Pc, program: &Program, plan: &UninstallPlan) -> bool {
-    homes(program, plan).iter().any(|dir| pc.away(dir))
+fn is_away(pc: &dyn Pc, program: &Program, target: &ScanTarget, plan: &UninstallPlan) -> bool {
+    homes(program, target, plan).iter().any(|dir| pc.away(dir))
 }
 
 /// Does the list still hold the program's own folder? Where none is known, any folder that is likely its own counts.
@@ -877,7 +923,7 @@ fn stands(
         .removal
         .as_ref()
         .is_some_and(|o| o.attempted == 0 && o.items.is_empty());
-    let homes = homes(program, plan);
+    let homes = homes(program, target, plan);
     // The scan may know a folder of the program only as a guess, or not at all, so the disk is asked too.
     stayed
         || declined
@@ -1706,6 +1752,64 @@ mod tests {
             remove_completely(&pc, &p, &target(), &none, &opts);
             assert_eq!(*pc.installed.borrow(), stays);
         }
+    }
+
+    /// A Windows Installer product that only its icon tells the folder of.
+    fn known_by_its_icon() -> (Program, UninstallPlan) {
+        let mut p = program(Hive::CurrentUser);
+        p.install_location = None;
+        p.display_icon = Some(r#""D:\Apps\Example Player\player.exe",0"#.to_string());
+        let mut msi = plan(true);
+        msi.argv = vec!["msiexec.exe".to_string(), "/x{1}".to_string()];
+        (p, msi)
+    }
+
+    #[test]
+    fn a_program_only_its_icon_tells_the_folder_of_stays_registered_while_it_stands() {
+        let (p, msi) = known_by_its_icon();
+        for (stands, away) in [(true, false), (false, true), (false, false)] {
+            let mut pc = FakePc::new(vec![entry(), dir(DATA, Confidence::High)]);
+            pc.exits = Some(1612);
+            pc.folder_unlisted = stands;
+            pc.away = away;
+            let first = remove_completely(&pc, &p, &target(), &msi, &opts(Confidence::High));
+            nothing_went(&pc);
+            assert_eq!(first.lead.is_none(), away, "{first:?}");
+            assert!(first.lead.is_none_or(|l| l.place_known));
+            let opts = Options {
+                shown: Some(vec![entry(), dir(DATA, Confidence::High)]),
+                without_uninstaller: Some(FailureKind::InstallerCache),
+                ..opts(Confidence::High)
+            };
+            remove_completely(&pc, &p, &target(), &msi, &opts);
+            assert_eq!(*pc.installed.borrow(), stands || away);
+            assert_eq!(paths(&pc.items.borrow()).contains(&DATA), away);
+        }
+    }
+
+    #[test]
+    fn an_icon_in_the_folder_of_another_program_says_nothing_of_this_one() {
+        let (p, msi) = known_by_its_icon();
+        let mut t = target();
+        assert_eq!(homes(&p, &t, &msi), [Path::new(r"D:\Apps\Example Player")]);
+        t.other_installs = vec![PathBuf::from(r"D:\Apps\Example Player")];
+        assert!(homes(&p, &t, &msi).is_empty());
+    }
+
+    #[test]
+    fn an_uninstaller_named_without_a_folder_is_not_said_to_be_there_again() {
+        let pc = FakePc::new(vec![entry()]);
+        let mut p = program(Hive::CurrentUser);
+        p.install_location = None;
+        let mut bare = plan(false);
+        bare.argv = vec!["uninst.exe".to_string()];
+        let opts = Options {
+            shown: Some(vec![entry()]),
+            without_uninstaller: Some(FailureKind::Missing),
+            ..opts(Confidence::High)
+        };
+        let out = remove_completely(&pc, &p, &target(), &bare, &opts);
+        assert!(out.error.is_none() && out.complete(), "{out:?}");
     }
 
     #[test]

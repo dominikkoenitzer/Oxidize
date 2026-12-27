@@ -1454,12 +1454,7 @@ fn run_uninstall(
 
 /// What a failed or missing uninstaller leaves to do: why, and how the program stands.
 fn lead_lines(name: &str, lead: &complete::Lead) -> [String; 2] {
-    let stands = if lead.program_gone {
-        format!("The files of {name} are gone. What is left of it is listed here.")
-    } else {
-        format!("{name} is still installed. What it has on this PC is listed here.")
-    };
-    [lead.why.why.clone(), stands]
+    [lead.why.why.clone(), lead.stands(name)]
 }
 
 /// The question that is only about removing the list of a failed uninstaller.
@@ -5115,6 +5110,7 @@ mod tests {
             why: uninstall::Failure::missing(uninstall::NO_COMMAND).unwrap(),
             report: outcome(false).report,
             program_gone,
+            place_known: true,
         }
     }
 
@@ -5144,6 +5140,15 @@ mod tests {
         assert!(stands.contains("is still installed"), "{stands}");
         let [_, stands] = lead_lines("Example Player", &lead(true));
         assert!(stands.contains("are gone"), "{stands}");
+        let nowhere = complete::Lead {
+            place_known: false,
+            ..lead(false)
+        };
+        let [_, stands] = lead_lines("Example Player", &nowhere);
+        assert!(
+            stands.contains("can go even if the program is still there"),
+            "{stands}"
+        );
 
         let ask = |gone, backup| lead_question("Example Player", 2, &lead(gone), backup);
         assert_eq!(
