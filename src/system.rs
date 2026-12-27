@@ -370,26 +370,32 @@ fn company_of(file: &Path) -> Option<String> {
     let mut block = vec![0u32; (size as usize).div_ceil(4)];
     // SAFETY: `block` holds at least `size` bytes.
     unsafe { GetFileVersionInfoW(&name, None, size, block.as_mut_ptr().cast()) }.ok()?;
-    let ask = |sub: PCWSTR| -> Option<(*const u16, usize)> {
+    // What was asked for, its length, and how many words are left from there to the end of `block`: the length is only what the file claims.
+    let ask = |sub: PCWSTR| -> Option<(*const u16, usize, usize)> {
         let mut at = std::ptr::null_mut();
         let mut len = 0u32;
         // SAFETY: `block` was filled above and outlives what is read from it.
         let found = unsafe { VerQueryValueW(block.as_ptr().cast(), sub, &mut at, &mut len) };
-        (found.as_bool() && !at.is_null() && len > 0)
-            .then_some((at.cast_const().cast(), len as usize))
+        let room = (block.as_ptr_range().end as usize).saturating_sub(at as usize) / 2;
+        (found.as_bool() && !at.is_null() && len > 0).then_some((
+            at.cast_const().cast(),
+            len as usize,
+            room,
+        ))
     };
     // Each language and code page is a pair of words; the length is in bytes.
-    let (pairs, bytes) = ask(w!("\\VarFileInfo\\Translation"))?;
-    // SAFETY: Windows gave `bytes` bytes at `pairs`, inside `block`.
-    let pairs = unsafe { std::slice::from_raw_parts(pairs, bytes / 2) };
+    let (pairs, bytes, room) = ask(w!("\\VarFileInfo\\Translation"))?;
+    // SAFETY: Windows gave `pairs` inside `block`, and no more is read than is left there.
+    let pairs = unsafe { std::slice::from_raw_parts(pairs, (bytes / 2).min(room)) };
     pairs.as_chunks::<2>().0.iter().find_map(|p| {
         let sub = HSTRING::from(format!(
             "\\StringFileInfo\\{:04x}{:04x}\\CompanyName",
             p[0], p[1]
         ));
-        let (text, len) = ask(PCWSTR(sub.as_ptr()))?;
-        // SAFETY: Windows gave `len` characters at `text`, inside `block`.
-        let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+        let (text, len, room) = ask(PCWSTR(sub.as_ptr()))?;
+        // SAFETY: Windows gave `text` inside `block`, and no more is read than is left there.
+        let text =
+            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len.min(room)) });
         let text = text.trim_end_matches('\0').trim();
         (!text.is_empty()).then(|| text.to_string())
     })

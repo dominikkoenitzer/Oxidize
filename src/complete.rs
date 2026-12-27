@@ -291,7 +291,9 @@ pub fn not_there(
         return None;
     }
     let homes = homes(program, target, plan);
-    if homes.iter().any(|dir| there(dir)) {
+    // The icon can show that it stands elsewhere, in an entry that is out of date.
+    let icon = icon_folder(program, target).filter(|dir| !in_installer_cache(dir));
+    if homes.iter().chain(&icon).any(|dir| there(dir)) {
         return None;
     }
     homes.into_iter().next()
@@ -1938,6 +1940,12 @@ mod tests {
             line.contains(HOME) && line.contains("is not there"),
             "{line}"
         );
+        // The icon shows that it stands elsewhere.
+        p.display_icon = Some(r"E:\Example Player\player.exe,0".to_string());
+        let moved = |dir: &Path| dir == Path::new(r"E:\Example Player");
+        assert_eq!(super::not_there(&p, &t, &how, &moved), None);
+        assert!(super::not_there(&p, &t, &how, &|_| false).is_some());
+        p.display_icon = None;
         // One whose folder is not recorded has none to name.
         p.install_location = None;
         how.argv = vec!["uninstall.exe".to_string()];

@@ -792,10 +792,13 @@ fn apply_step(
                 && (would_stop.is_some() || on_absent_drive(m, program, target, uninstaller));
             let there = |dir: &Path| m.there(dir);
             let why = if away {
-                Some(complete::DRIVE_AWAY)
+                Some(complete::DRIVE_AWAY.to_string())
             } else if skipped && complete::unplaced(program, target, uninstaller, &there).is_some()
             {
-                Some(complete::PLACE_CHANGED)
+                Some(complete::PLACE_CHANGED.to_string())
+            } else if vendor.runs() && registered(m, program) {
+                // Nothing is closed for an uninstaller that cannot start.
+                m.uninstaller_missing(uninstaller)
             } else {
                 None
             };
@@ -2300,6 +2303,19 @@ mod tests {
         let runs = step(None);
         assert_eq!(runs["would_stop"], Value::Null);
         assert_ne!(runs["leftovers"], json!([]));
+    }
+
+    #[test]
+    fn a_program_whose_uninstaller_cannot_start_is_not_closed() {
+        let asked = serde_json::from_value(json!({ "programs": ["Game Service"] })).unwrap();
+        let plan = make_plan(&pc(), &asked).unwrap();
+        let recorder = Recorder::default();
+        let mut now = pc();
+        now.missing = Some("its file is gone".to_string());
+        let done = apply(&now, &recorder, "1", &plan, Vec::new());
+        assert!(recorder.calls().is_empty(), "{:?}", recorder.calls());
+        assert_eq!(done["steps"][0]["error"], "its file is gone");
+        assert_eq!(done["steps"][0]["still_installed"], true);
     }
 
     #[test]

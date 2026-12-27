@@ -4399,6 +4399,18 @@ fn match_exe_item(
     score_product(name, target).map(|hit| graded(hit, stands_alone(name, target), target))
 }
 
+/// Is this file of Windows there to run something else: a shell, a script host, the wrapper that makes a service of any program, or a file told of one outside the Windows folder?
+fn runs_another(file: &Path, command: &str) -> bool {
+    let base = util::file_basename_lower(&file.to_string_lossy()).unwrap_or_default();
+    host_exe(&base)
+        || base == "srvany.exe"
+        || util::split_command_line(&util::expand_env_vars(command))
+            .iter()
+            .skip(1)
+            .map(Path::new)
+            .any(|arg| arg.is_absolute() && !system::in_windows_dir(arg))
+}
+
 /// The service as a leftover, when it is the program's.
 fn match_service(svc: &system::ServiceInfo, target: &ScanTarget) -> Option<Leftover> {
     let exe = svc.exe.as_deref();
@@ -4413,8 +4425,8 @@ fn match_service(svc: &system::ServiceInfo, target: &ScanTarget) -> Option<Lefto
             .flatten()
     })?;
     if let Some(file) = exe.filter(|e| system::in_windows_dir(e)) {
-        // Windows' own, whatever it is called.
-        if system::made_by_microsoft(file) {
+        // Windows' own, whatever it is called, unless it only runs what it is given.
+        if !runs_another(file, &svc.image_path) && system::made_by_microsoft(file) {
             return None;
         }
         reason.push_str("; its file stays, as nothing in the Windows folder is removed");
@@ -5953,6 +5965,44 @@ mod tests {
             .join("System32")
             .join("examplespooler.exe");
         assert!(match_service(&svc(theirs), &t).is_some());
+    }
+
+    #[test]
+    fn a_programs_service_that_windows_runs_for_it_is_listed() {
+        let t = name_target("Example Player", Some("Example Studio"));
+        let system32 = system::windows_dir().join("System32");
+        let svc = |file: &str, rest: &str| {
+            let exe = system32.join(file);
+            system::ServiceInfo {
+                name: "Example Player".to_string(),
+                display_name: None,
+                image_path: format!(r#""{}" {rest}"#, exe.display()),
+                exe: Some(exe),
+            }
+        };
+        for (file, rest) in [
+            (
+                "cmd.exe",
+                r#"/c "C:\Program Files\Example Player\helper.cmd""#,
+            ),
+            (r"WindowsPowerShell\v1.0\powershell.exe", "-File helper.ps1"),
+            ("wscript.exe", "helper.vbs"),
+            // Not a host by name, but told to run a file of the program.
+            (
+                "spoolsv.exe",
+                r#""C:\Program Files\Example Player\helper.exe""#,
+            ),
+        ] {
+            let found = match_service(&svc(file, rest), &t);
+            assert!(found.is_some(), "{file} {rest}");
+        }
+        let own = format!("-f {}", system32.join("helper.dll").display());
+        for rest in ["", "-k group", own.as_str()] {
+            assert!(
+                match_service(&svc("spoolsv.exe", rest), &t).is_none(),
+                "{rest}"
+            );
+        }
     }
 
     #[test]
