@@ -83,6 +83,10 @@ impl Inspect for ThisPc {
         system::out_of_reach(dir)
     }
 
+    fn there(&self, dir: &Path) -> bool {
+        !system::is_missing(dir)
+    }
+
     fn package_stop(&self, app: &Package) -> Option<String> {
         let local = scanner::env_dir("LOCALAPPDATA");
         commands::package_stop(app, local.as_deref())

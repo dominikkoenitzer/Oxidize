@@ -192,13 +192,15 @@ impl VendorStep {
 /// no service, firewall rule, machine key or file under Program Files or
 /// ProgramData. A program with no command to uninstall it leads on to a
 /// question of its own instead. An MSI product always goes through Windows Installer, which
-/// keeps its own records of it. `machine_dirs` are the machine-wide roots.
+/// keeps its own records of it. `machine_dirs` are the machine-wide roots, and
+/// `there` says whether a folder is there, or cannot be told to be gone.
 pub fn vendor_step(
     program: &Program,
     plan: &UninstallPlan,
     target: &ScanTarget,
     footprint: &[Leftover],
     machine_dirs: &[PathBuf],
+    there: &dyn Fn(&Path) -> bool,
 ) -> VendorStep {
     let silent = runs_silently(program, plan);
     let run = |reason: &str| VendorStep::Run {
@@ -254,9 +256,28 @@ pub fn vendor_step(
     if machine_wide {
         return run("owns something machine-wide");
     }
+    if let Some(why) = unplaced(program, target, plan, there) {
+        return run(why);
+    }
     VendorStep::Skip {
         reason: "installed for this user only; Oxidize removes all of it".to_string(),
     }
+}
+
+/// Why nobody can say where the program stands, or None where that is known. Then it counts as standing: only its own uninstaller takes it, or a yes to a question of its own.
+pub fn unplaced(
+    program: &Program,
+    target: &ScanTarget,
+    plan: &UninstallPlan,
+    there: &dyn Fn(&Path) -> bool,
+) -> Option<&'static str> {
+    let homes = homes(program, target, plan);
+    if homes.is_empty() {
+        return Some("where it is installed is not recorded");
+    }
+    // Its launcher may have moved it.
+    (crate::uninstall::hands_over(plan) && !homes.iter().any(|dir| there(dir)))
+        .then_some("it is not in the folder its entry records")
 }
 
 /// An uninstaller that runs without asking: the plan carries the unattended
@@ -511,6 +532,9 @@ const THERE_AGAIN: &str =
 /// Why nothing is offered or removed while the program's own drive is not there.
 pub const DRIVE_AWAY: &str = "The folder of this program cannot be reached, as its drive may not be connected. Nothing was removed.";
 
+/// Why a plan to remove a launcher's game without the launcher no longer holds.
+pub const PLACE_CHANGED: &str = "This program is no longer in the folder its entry records, so it counts as still installed. Nothing was removed. Plan its removal again.";
+
 /// Why a list is not taken when the entry names no folder of the program.
 const PLACE_UNKNOWN: &str = "Where this program is installed is not recorded, so it counts as still installed. Nothing was removed.";
 
@@ -567,7 +591,15 @@ pub fn remove_completely(
         }
     } else {
         // By all that is there now, not only by what the list had.
-        vendor_step(program, plan, target, &whole.items, &pc.machine_dirs())
+        let there = |dir: &Path| pc.there(dir);
+        vendor_step(
+            program,
+            plan,
+            target,
+            &whole.items,
+            &pc.machine_dirs(),
+            &there,
+        )
     };
     // Without its uninstaller nobody else would notice that its drive is not there.
     let away = registered && !vendor.runs() && is_away(pc, program, target, plan);
@@ -1799,6 +1831,74 @@ mod tests {
             assert_eq!(out.error, None);
             assert_eq!(out.selected.len(), 2);
         }
+    }
+
+    /// Programs of this user that nobody can say the place of: a bundle whose files are in the installer's cache, a launcher's game with no folder recorded, and one that is not in its folder.
+    fn unplaced_programs() -> [(&'static str, Program, UninstallPlan); 3] {
+        let mut bundle = program(Hive::CurrentUser);
+        let cached = r"C:\Users\me\AppData\Local\Package Cache\{1}\setup.exe";
+        bundle.install_location = None;
+        bundle.display_icon = Some(format!("{cached},0"));
+        let mut setup = plan(false);
+        setup.argv = vec![cached.to_string(), "/uninstall".to_string()];
+        let (mut moved, link) = game();
+        moved.source.hive = Hive::CurrentUser;
+        moved.install_location = Some(r"D:\Games\Example Player".to_string());
+        let mut unrecorded = moved.clone();
+        unrecorded.install_location = None;
+        [
+            ("bundle", bundle, setup),
+            ("game without a folder", unrecorded, link.clone()),
+            ("moved game", moved, link),
+        ]
+    }
+
+    #[test]
+    fn a_program_of_this_user_nobody_can_place_goes_only_by_its_uninstaller() {
+        let list = || vec![entry(), dir(DATA, Confidence::High)];
+        for (name, p, plan) in unplaced_programs() {
+            let mut t = target();
+            t.install_location = scanner::recorded_install_folder(&p);
+            for dry_run in [false, true] {
+                let opts = Options {
+                    dry_run,
+                    ..opts(Confidence::High)
+                };
+                let mut pc = FakePc::new(list());
+                pc.dry_run = dry_run;
+                let out = remove_completely(&pc, &p, &t, &plan, &opts);
+                assert!(out.vendor.runs(), "{name}: {out:?}");
+                let ran = pc.calls().contains(&"uninstall".to_string());
+                assert_eq!(ran, !dry_run, "{name}");
+
+                // One that is missing leaves the program and its data, and says so.
+                let mut pc = FakePc::new(list());
+                pc.dry_run = dry_run;
+                pc.uninstaller_gone = true;
+                let out = remove_completely(&pc, &p, &t, &plan, &opts);
+                assert!(out.error.is_some() && !out.complete(), "{name}: {out:?}");
+                assert!(out.lead.is_some() && out.selected.is_empty(), "{name}");
+                assert!(out.verdict.still_installed, "{name}");
+                assert_eq!(pc.items.borrow().len(), 2, "{name}");
+                nothing_went(&pc);
+            }
+        }
+    }
+
+    #[test]
+    fn a_game_of_this_user_that_is_in_its_folder_goes_as_before() {
+        let [_, _, (_, p, link)] = unplaced_programs();
+        let mut t = target();
+        t.install_location = scanner::recorded_install_folder(&p);
+        let items = vec![entry(), dir(DATA, Confidence::High)];
+        let step = |there: bool| {
+            super::vendor_step(&p, &link, &t, &items, &machine(), &|dir| {
+                assert_eq!(dir, Path::new(r"D:\Games\Example Player"));
+                there
+            })
+        };
+        assert!(step(false).runs());
+        assert!(!step(true).runs());
     }
 
     #[test]
@@ -3130,6 +3230,17 @@ mod tests {
             None,
             false,
         )
+    }
+
+    /// [`super::vendor_step`] with every folder there.
+    fn vendor_step(
+        program: &Program,
+        plan: &UninstallPlan,
+        target: &ScanTarget,
+        footprint: &[Leftover],
+        machine_dirs: &[PathBuf],
+    ) -> VendorStep {
+        super::vendor_step(program, plan, target, footprint, machine_dirs, &|_| true)
     }
 
     fn machine() -> Vec<PathBuf> {

@@ -166,7 +166,10 @@ entry goes last, and only when its folder is gone. Where its entry names no
 folder at all, the program counts as still installed: the list is shown, and
 nothing of it can go. While the drive of the program is not connected, the run
 ends with an error and lists nothing, also for a program Oxidize would remove
-without its uninstaller. A program with no uninstall command never
+without its uninstaller. A program installed for you alone runs its uninstaller
+where its entry records no folder, or where it is a launcher's game that is not
+in its folder: nobody can say then where it is. A program with no uninstall
+command never
 goes without this question; one that Oxidize removes without its uninstaller
 (see `uninstaller_step`) does not, as nothing is run for it. A program
 installed for all users whose uninstaller ended with an error needs an elevated

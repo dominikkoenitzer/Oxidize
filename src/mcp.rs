@@ -63,6 +63,8 @@ pub trait Inspect: Send + Sync {
     fn uninstaller_stop(&self, plan: &UninstallPlan, starts: bool) -> Option<String>;
     /// Is the folder on a drive that is not there now?
     fn away(&self, dir: &Path) -> bool;
+    /// Is the folder there? One that cannot be read or reached counts as there.
+    fn there(&self, dir: &Path) -> bool;
     /// Why the protected list or a person's documents would keep the Store app from being removed, read now as its removal reads it.
     fn package_stop(&self, app: &Package) -> Option<String>;
 }
@@ -360,7 +362,6 @@ fn make_plan(m: &dyn Inspect, p: &PlanParams) -> Result<RemovalPlan> {
 
     let mut steps = Vec::new();
     if !installed.is_empty() {
-        let machine_dirs = m.machine_dirs();
         for step in commands::plan_batch(&programs, &packages, &installed, p.silent)? {
             steps.push(match step {
                 Step::Program(Planned { program, plan }) => {
@@ -368,14 +369,8 @@ fn make_plan(m: &dyn Inspect, p: &PlanParams) -> Result<RemovalPlan> {
                     // Scanned as if gone, so its own uninstall entry is listed.
                     let report = m.scan(&target, false);
                     let leftovers = commands::selected_leftovers(&report, &levels);
-                    let vendor = vendor_step(
-                        &program,
-                        &plan,
-                        &target,
-                        &report.items,
-                        &leftovers,
-                        &machine_dirs,
-                    );
+                    let vendor =
+                        vendor_step(m, &program, &plan, &target, &report.items, &leftovers);
                     let away = !vendor.runs() && on_absent_drive(m, &program, &target, &plan);
                     // Nothing goes then, so nothing is listed to go.
                     let (leftovers, would_stop) = if away {
@@ -445,14 +440,15 @@ fn own_entry(program: &Program) -> Leftover {
 /// Whether the program's uninstaller runs. Skipping it needs the program's
 /// own uninstall entry among the leftovers, or it would stay registered.
 fn vendor_step(
+    m: &dyn Inspect,
     program: &Program,
     plan: &UninstallPlan,
     target: &ScanTarget,
     footprint: &[Leftover],
     leftovers: &[Leftover],
-    machine_dirs: &[PathBuf],
 ) -> VendorStep {
-    let step = complete::vendor_step(program, plan, target, footprint, machine_dirs);
+    let there = |dir: &Path| m.there(dir);
+    let step = complete::vendor_step(program, plan, target, footprint, &m.machine_dirs(), &there);
     let entry = own_entry(program).path;
     if step.runs()
         || leftovers
@@ -773,19 +769,28 @@ fn apply_step(
             would_stop,
         } => {
             out["kind"] = json!("program");
-            // Without its uninstaller nobody else would notice that its drive is not there, then or now.
-            let away = !vendor.runs()
-                && registered(m, program)
+            // Without its uninstaller nobody else would notice that its drive is not there, then or now, or that it is in no known place any more.
+            let skipped = !vendor.runs() && registered(m, program);
+            let away = skipped
                 && (would_stop.is_some() || on_absent_drive(m, program, target, uninstaller));
-            let closed = if away {
+            let there = |dir: &Path| m.there(dir);
+            let why = if away {
+                Some(complete::DRIVE_AWAY)
+            } else if skipped && complete::unplaced(program, target, uninstaller, &there).is_some()
+            {
+                Some(complete::PLACE_CHANGED)
+            } else {
+                None
+            };
+            let closed = if why.is_some() {
                 Vec::new()
             } else {
                 close_running(m, r, target, leftovers)
             };
             out["closed"] = json!(closed);
-            if away {
+            if let Some(why) = why {
                 out["still_installed"] = json!(true);
-                Err(anyhow!(complete::DRIVE_AWAY))
+                Err(anyhow!(why))
             } else if let Some(e) = complete::still_running(&closed) {
                 Err(anyhow!(e))
             } else if !registered(m, program) {
@@ -1183,6 +1188,8 @@ mod tests {
         stop: Option<String>,
         /// The drive that is not there.
         away: Option<PathBuf>,
+        /// The folder that is gone.
+        gone: Option<PathBuf>,
     }
 
     impl FakePc {
@@ -1248,6 +1255,7 @@ mod tests {
             seen: None,
             stop: None,
             away: None,
+            gone: None,
         }
     }
 
@@ -1357,6 +1365,9 @@ mod tests {
                 .as_ref()
                 .is_some_and(|drive| dir.starts_with(drive))
         }
+        fn there(&self, dir: &Path) -> bool {
+            self.gone.as_deref() != Some(dir)
+        }
         fn package_stop(&self, _app: &Package) -> Option<String> {
             self.stop.clone()
         }
@@ -1369,6 +1380,8 @@ mod tests {
         calls: Mutex<Vec<String>>,
         /// The uninstaller is still running when the wait ends.
         never_ends: bool,
+        /// The uninstaller's file is not there.
+        missing: bool,
         /// Processes that stay when they are asked to close.
         stays: Vec<u32>,
         /// What is installed when a removal starts. Set, the removal is the real one.
@@ -1386,6 +1399,9 @@ mod tests {
 
     impl Remove for Recorder {
         fn uninstall(&self, plan: &UninstallPlan) -> Result<Ran> {
+            if self.missing {
+                bail!("{}: setup.exe", crate::uninstall::UNINSTALLER_MISSING);
+            }
             self.log(format!("uninstall {}", plan.display()));
             if self.never_ends {
                 return Ok(Ran::noted(
@@ -2203,6 +2219,66 @@ mod tests {
                 assert_eq!(step["still_installed"], false, "{step}");
             }
         }
+    }
+
+    #[test]
+    fn a_program_nobody_can_place_goes_only_by_its_uninstaller() {
+        const GAME: &str = r"D:\Games\Example Player";
+        let bundle = r#""C:\Users\me\AppData\Local\Package Cache\{1}\setup.exe" /uninstall"#;
+        let link = r"C:\Launcher\launcher.exe launcher://uninstall/1";
+        for (command, folder) in [(bundle, None), (link, None), (link, Some(GAME))] {
+            let machine = |gone: bool| {
+                let mut pc = pc();
+                let p = &mut pc.programs[0];
+                p.uninstall_string = Some(command.to_string());
+                p.quiet_uninstall_string = None;
+                p.install_location = folder.map(str::to_string);
+                pc.gone = gone.then(|| PathBuf::from(GAME));
+                pc
+            };
+            let asked = serde_json::from_value(json!({ "programs": ["Example Player"] })).unwrap();
+            let plan = make_plan(&machine(true), &asked).unwrap();
+            let shown = plan_json("1", &plan, &machine(true));
+            let step = &shown["steps"][0]["uninstaller_step"];
+            assert_eq!(step["action"], "run", "{command} {folder:?}: {step}");
+
+            // Its uninstaller is missing, so nothing goes.
+            let recorder = Arc::new(Recorder {
+                missing: true,
+                ..Recorder::default()
+            });
+            let mut now = machine(true);
+            now.seen = Some(recorder.clone());
+            let done = apply(&now, recorder.as_ref(), "1", &plan, Vec::new());
+            let went = |c: &String| c.starts_with("remove");
+            assert!(!recorder.calls().iter().any(went), "{done}");
+            assert_eq!(done["steps"][0]["failed"], true, "{done}");
+        }
+    }
+
+    #[test]
+    fn a_game_that_left_its_folder_after_the_plan_loses_nothing() {
+        const GAME: &str = r"D:\Games\Example Player";
+        let machine = |gone: bool| {
+            let mut pc = pc();
+            let p = &mut pc.programs[0];
+            p.uninstall_string = Some(r"C:\Launcher\launcher.exe launcher://uninstall/1".into());
+            p.quiet_uninstall_string = None;
+            p.install_location = Some(GAME.to_string());
+            pc.gone = gone.then(|| PathBuf::from(GAME));
+            pc
+        };
+        let asked = serde_json::from_value(json!({ "programs": ["Example Player"] })).unwrap();
+        let plan = make_plan(&machine(false), &asked).unwrap();
+        let shown = plan_json("1", &plan, &machine(false));
+        assert_eq!(shown["steps"][0]["uninstaller_step"]["action"], "skip");
+        let recorder = Arc::new(Recorder::default());
+        let mut now = machine(true);
+        now.seen = Some(recorder.clone());
+        let done = apply(&now, recorder.as_ref(), "1", &plan, Vec::new());
+        assert!(recorder.calls().is_empty(), "{:?}", recorder.calls());
+        assert_eq!(done["steps"][0]["error"], complete::PLACE_CHANGED);
+        assert_eq!(done["steps"][0]["still_installed"], true);
     }
 
     #[tokio::test]

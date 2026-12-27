@@ -18,6 +18,10 @@
 - A program installed for you alone whose folder is on a drive that is not
   connected keeps its entry and its settings. The run, its dry run, the window
   and the assistant server say so and remove nothing.
+- A program installed for you alone runs its own uninstaller when its entry
+  records no folder, or when it is a launcher's game that is not in its folder.
+  Oxidize cannot tell where such a program is, so it counts as still there: if
+  the uninstaller cannot start, neither its entry nor its data goes unasked.
 - A package that only gives a program its place in Windows, as for an entry in
   the right-click menu, can be removed once that program is gone: its folder is
   not there and no installed program claims the package. Where that cannot be
