@@ -13,6 +13,7 @@
 pub mod browsers;
 pub mod build;
 pub mod dead;
+pub mod delivery;
 pub mod dumps;
 pub mod files;
 pub mod jumplist;
@@ -712,7 +713,7 @@ pub struct Places {
     pub windows_old: Option<PathBuf>,
     /// The folders the component store and Delivery Optimization cleanups work in.
     pub component_store: Option<PathBuf>,
-    pub delivery_cache: Option<PathBuf>,
+    pub delivery_cache: Vec<PathBuf>,
     /// The drive Windows is on, for measuring what a Windows tool freed.
     pub system_drive: Option<PathBuf>,
     /// Where stale build output is looked for: the user's profile.
@@ -804,9 +805,9 @@ impl Places {
             roaming_appdata: env("APPDATA"),
             windows_old: windows::windows_old(),
             component_store: Some(windir.join("WinSxS")),
-            delivery_cache: Some(windir.join(
+            delivery_cache: vec![windir.join(
                 r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization",
-            )),
+            )],
             system_drive: windir.ancestors().last().map(Path::to_path_buf),
             build_roots: env("USERPROFILE").into_iter().collect(),
             machine_only: false,
@@ -1121,8 +1122,8 @@ fn delivery_optimization(places: &Places, opts: &Options) -> Finding {
         Ok((count, bytes)) => {
             if places
                 .delivery_cache
-                .as_ref()
-                .is_some_and(|d| opts.protected.touches(d))
+                .iter()
+                .any(|d| opts.protected.touches(d))
             {
                 f.keep(KeptReason::Protected, count, bytes);
             } else if opts.elevated {
@@ -1472,7 +1473,7 @@ pub struct CleanOptions<'a> {
     pub system_drive: Option<PathBuf>,
     /// The folders Windows' own tools clear, asked about again right before.
     pub component_store: Option<PathBuf>,
-    pub delivery_cache: Option<PathBuf>,
+    pub delivery_cache: Vec<PathBuf>,
 }
 
 /// Clean what was chosen, from the analysis. Every file is checked again
@@ -1579,13 +1580,13 @@ fn run_tool(f: &Finding, dir: Option<&Path>, c: &mut Cleaned, opts: &CleanOption
         c.keep(KeptReason::NeedsAdmin, f.count, f.bytes);
         return;
     }
-    let cleared = match f.category {
-        Category::ComponentStore => opts.component_store.as_deref(),
-        Category::DeliveryOptimization => opts.delivery_cache.as_deref(),
-        _ => dir,
+    let cleared: Vec<&Path> = match f.category {
+        Category::ComponentStore => opts.component_store.as_deref().into_iter().collect(),
+        Category::DeliveryOptimization => opts.delivery_cache.iter().map(|d| &**d).collect(),
+        _ => dir.into_iter().collect(),
     };
     // The list as it was, then read again now; one that cannot be used keeps the folder.
-    if let Some(d) = cleared {
+    for d in cleared {
         let why = protect::refusal(d, false);
         if why.is_some() || opts.protected.touches(d) {
             c.keep(KeptReason::Protected, f.count, f.bytes);

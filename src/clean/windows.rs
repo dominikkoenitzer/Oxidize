@@ -8,6 +8,7 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
+use super::delivery::{self, Moved};
 use crate::system;
 
 /// DISM's analysis of the component store. Read-only.
@@ -61,6 +62,8 @@ pub trait Tools: Send + Sync {
     /// Files in the Delivery Optimization cache, and their bytes.
     fn delivery_cache(&self) -> Result<(usize, u64)>;
     fn delete_delivery_cache(&self) -> Result<()>;
+    /// Where a policy puts the Delivery Optimization cache.
+    fn delivery_moved(&self) -> Moved;
     fn remove_windows_old(&self) -> Result<()>;
     /// Free bytes on the drive `path` is on.
     fn free_bytes(&self, path: &Path) -> Option<u64>;
@@ -113,6 +116,10 @@ impl Tools for WindowsTools {
 
     fn delete_delivery_cache(&self) -> Result<()> {
         run(powershell(), &powershell_args(DO_DELETE)).map(|_| ())
+    }
+
+    fn delivery_moved(&self) -> Moved {
+        delivery::moved()
     }
 
     fn remove_windows_old(&self) -> Result<()> {
