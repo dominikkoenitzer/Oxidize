@@ -135,8 +135,11 @@ impl BackupSession {
     /// Go on writing into the backup at `root`, so one restore puts back
     /// what both removals took.
     pub fn resume(root: &Path, program_label: &str) -> Result<BackupSession> {
-        let made = !root.exists();
-        let manifest = if root.join(MANIFEST).exists() {
+        let there = |p: &Path| {
+            system::entry_there(p).with_context(|| format!("looking at {}", p.display()))
+        };
+        let made = !there(root)?;
+        let manifest = if there(&root.join(MANIFEST))? {
             read_manifest(root)?
         } else {
             fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
@@ -928,12 +931,28 @@ pub(crate) fn still_whole(original: &Path, copy: &Path) -> bool {
     })
 }
 
+/// Delete `p`, of a link only the link, also when what it leads to is gone.
 pub fn remove_path(p: &Path) -> std::io::Result<()> {
-    if p.is_dir() {
+    let kind = fs::symlink_metadata(p)?.file_type();
+    if kind.is_dir() {
         fs::remove_dir_all(p)
+    } else if is_folder_link(&kind) {
+        fs::remove_dir(p)
     } else {
         fs::remove_file(p)
     }
+}
+
+/// A junction, or a symbolic link made for a folder: Windows removes it as a folder.
+#[cfg(windows)]
+fn is_folder_link(kind: &fs::FileType) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    kind.is_symlink_dir()
+}
+
+#[cfg(not(windows))]
+fn is_folder_link(_kind: &fs::FileType) -> bool {
+    false
 }
 
 /// Delete a file or folder that has no backup: all of a folder, or none of
@@ -1321,6 +1340,40 @@ mod tests {
         session.quarantine(LeftoverKind::File, &b).unwrap();
         let entries = read_manifest(session.root()).unwrap().entries;
         assert_eq!(entries.len(), 1, "{entries:?}");
+    }
+
+    #[test]
+    fn a_backup_whose_manifest_cannot_be_looked_at_is_not_begun_anew() {
+        let root = TestDir::new("oxidize_resume_unread_test");
+        let circle = crate::system::tests::circle(&root);
+        assert!(BackupSession::resume(&circle, "Example").is_err());
+        // The manifest itself as a link that leads nowhere.
+        let (kept, nowhere) = (root.join("kept"), root.join("nowhere"));
+        fs::create_dir_all(&kept).unwrap();
+        crate::system::tests::junction_unchecked(&kept.join(MANIFEST), &nowhere);
+        assert!(BackupSession::resume(&kept, "Example").is_err());
+        // One that is not there begins one.
+        let fresh = root.join("fresh");
+        assert!(!BackupSession::resume(&fresh, "Example")
+            .unwrap()
+            .has_entries());
+        assert!(fresh.is_dir());
+    }
+
+    #[test]
+    fn a_link_to_a_folder_that_is_gone_is_removed_as_a_link() {
+        let root = TestDir::new("oxidize_remove_link_test");
+        let (link, to) = (root.join("link"), root.join("to"));
+        fs::create_dir_all(&to).unwrap();
+        fs::write(to.join("kept.txt"), "x").unwrap();
+        // While its folder is there, only the link goes.
+        junction(&link, &to);
+        remove_path(&link).unwrap();
+        assert!(!link.is_symlink() && to.join("kept.txt").exists());
+        junction(&link, &to);
+        fs::remove_dir_all(&to).unwrap();
+        remove_path(&link).unwrap();
+        assert!(!link.is_symlink());
     }
 
     #[test]

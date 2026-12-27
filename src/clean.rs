@@ -13,6 +13,7 @@
 pub mod browsers;
 pub mod build;
 pub mod dead;
+pub mod delivery;
 pub mod dumps;
 pub mod files;
 pub mod jumplist;
@@ -710,6 +711,9 @@ pub struct Places {
     pub local_appdata: Option<PathBuf>,
     pub roaming_appdata: Option<PathBuf>,
     pub windows_old: Option<PathBuf>,
+    /// The folders the component store and Delivery Optimization cleanups work in.
+    pub component_store: Option<PathBuf>,
+    pub delivery_cache: Vec<PathBuf>,
     /// The drive Windows is on, for measuring what a Windows tool freed.
     pub system_drive: Option<PathBuf>,
     /// Where stale build output is looked for: the user's profile.
@@ -800,6 +804,13 @@ impl Places {
             local_appdata: local,
             roaming_appdata: env("APPDATA"),
             windows_old: windows::windows_old(),
+            component_store: Some(windir.join("WinSxS")),
+            delivery_cache: vec![
+                windir.join(
+                    r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization",
+                ),
+                windir.join(r"SoftwareDistribution\DeliveryOptimization"),
+            ],
             system_drive: windir.ancestors().last().map(Path::to_path_buf),
             build_roots: env("USERPROFILE").into_iter().collect(),
             machine_only: false,
@@ -841,8 +852,8 @@ pub fn analyse(places: &Places, opts: &Options) -> Analysis {
             s.spawn(|| crash_dumps(places, opts)),
             s.spawn(|| recycle_bin(places, opts)),
             s.spawn(|| browser_cache(places, opts)),
-            s.spawn(|| component_store(opts)),
-            s.spawn(|| delivery_optimization(opts)),
+            s.spawn(|| component_store(places, opts)),
+            s.spawn(|| delivery_optimization(places, opts)),
             s.spawn(|| windows_old(places, opts)),
             s.spawn(|| orphans(opts)),
             s.spawn(|| build_output(places, opts)),
@@ -1065,9 +1076,17 @@ fn browser_cache(places: &Places, opts: &Options) -> Finding {
     f
 }
 
-fn component_store(opts: &Options) -> Finding {
+fn component_store(places: &Places, opts: &Options) -> Finding {
     let mut f = Finding::new(Category::ComponentStore);
     f.size_known = false;
+    if places
+        .component_store
+        .as_ref()
+        .is_some_and(|d| opts.protected.touches(d))
+    {
+        f.keep(KeptReason::Protected, 0, 0);
+        return f;
+    }
     if !opts.elevated {
         f.needs_admin = true;
         f.keep(KeptReason::NeedsAdmin, 0, 0);
@@ -1100,11 +1119,22 @@ fn component_store(opts: &Options) -> Finding {
     f
 }
 
-fn delivery_optimization(opts: &Options) -> Finding {
+fn delivery_optimization(places: &Places, opts: &Options) -> Finding {
     let mut f = Finding::new(Category::DeliveryOptimization);
     match opts.tools.delivery_cache() {
         Ok((count, bytes)) => {
-            if opts.elevated {
+            let place = opts.tools.delivery_moved().place();
+            let why = place
+                .as_ref()
+                .and_then(|p| delivery::kept_by(p, opts.protected));
+            let mut folders = places.delivery_cache.clone();
+            if let Some(delivery::Place::Folder(dir)) = place {
+                folders.push(dir);
+            }
+            if why.is_some() || folders.iter().any(|d| opts.protected.touches(d)) {
+                f.keep(KeptReason::Protected, count, bytes);
+                f.notes.extend(why);
+            } else if opts.elevated {
                 f.count = count;
                 f.bytes = bytes;
                 if count > 0 {
@@ -1449,6 +1479,9 @@ pub struct CleanOptions<'a> {
     pub make_backups: bool,
     pub tools: &'a dyn Tools,
     pub system_drive: Option<PathBuf>,
+    /// The folders Windows' own tools clear, asked about again right before.
+    pub component_store: Option<PathBuf>,
+    pub delivery_cache: Vec<PathBuf>,
 }
 
 /// Clean what was chosen, from the analysis. Every file is checked again
@@ -1553,6 +1586,33 @@ fn say_once<'a>(notes: impl Iterator<Item = &'a mut Vec<String>>) {
 fn run_tool(f: &Finding, dir: Option<&Path>, c: &mut Cleaned, opts: &CleanOptions) {
     if !opts.elevated {
         c.keep(KeptReason::NeedsAdmin, f.count, f.bytes);
+        return;
+    }
+    let mut cleared: Vec<PathBuf> = match f.category {
+        Category::ComponentStore => opts.component_store.iter().cloned().collect(),
+        Category::DeliveryOptimization => opts.delivery_cache.clone(),
+        _ => dir.map(Path::to_path_buf).into_iter().collect(),
+    };
+    let mut why = None;
+    if f.category == Category::DeliveryOptimization {
+        match opts.tools.delivery_moved().place() {
+            Some(delivery::Place::Folder(dir)) => cleared.push(dir),
+            Some(place) => {
+                let now = protect::load_for_clean().ok();
+                let mut lists = std::iter::once(opts.protected).chain(&now);
+                why = lists.find_map(|list| delivery::kept_by(&place, list));
+            }
+            None => {}
+        }
+    }
+    // The list as it was, then read again now; one that cannot be used keeps the folder.
+    let why = cleared
+        .iter()
+        .find_map(|d| protect::refusal(d, false))
+        .or(why);
+    if why.is_some() || cleared.iter().any(|d| opts.protected.touches(d)) {
+        c.keep(KeptReason::Protected, f.count, f.bytes);
+        c.notes.extend(why);
         return;
     }
     let free = || {
@@ -1822,6 +1882,8 @@ pub fn clean_this_pc(
             make_backups,
             tools: &tools,
             system_drive: places.system_drive.clone(),
+            component_store: places.component_store.clone(),
+            delivery_cache: places.delivery_cache.clone(),
         },
     )
 }

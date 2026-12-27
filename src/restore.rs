@@ -114,7 +114,7 @@ fn prune_empty_dirs(dir: &Path) {
 fn stays_inside(root: &Path, action: &Undo) -> Result<()> {
     match action {
         Undo::RegImport { file, key } => {
-            if !within(root, file) {
+            if !within(root, root, file) {
                 anyhow::bail!("refused: {} is not part of this backup", file.display());
             }
             if file.exists() {
@@ -122,12 +122,12 @@ fn stays_inside(root: &Path, action: &Undo) -> Result<()> {
             }
         }
         Undo::TaskImport { file, .. } => {
-            if !within(root, file) {
+            if !within(root, root, file) {
                 anyhow::bail!("refused: {} is not part of this backup", file.display());
             }
         }
         Undo::MoveBack { from, to, .. } => {
-            if !within(&root.join("files"), from) {
+            if !within(root, &root.join("files"), from) {
                 anyhow::bail!("refused: {} is not part of this backup", from.display());
             }
             let origin = origin_of(root, from);
@@ -185,9 +185,10 @@ fn norm(p: &Path) -> String {
         .to_string()
 }
 
-/// `p` lies below `dir`, written plainly, with no `..` that could climb out
-/// and no folder on the way that leads somewhere else.
-fn within(dir: &Path, p: &Path) -> bool {
+/// `p` lies below `dir`, a folder of the backup at `root`, written plainly,
+/// with no `..` that could climb out and no folder on the way from `root`
+/// that leads somewhere else or cannot be looked at.
+fn within(root: &Path, dir: &Path, p: &Path) -> bool {
     use std::path::Component;
     if p.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
@@ -197,11 +198,21 @@ fn within(dir: &Path, p: &Path) -> bool {
         return false;
     }
     // The item itself may be a link (a junction was quarantined as one), but
-    // the folders holding it are the backup's own.
-    match (p.parent().map(fs::canonicalize), fs::canonicalize(dir)) {
-        (Some(Ok(parent)), Ok(dir)) => parent.starts_with(&dir),
-        _ => true,
-    }
+    // the folders holding it are the backup's own. One that is gone went with
+    // what it held, and leads nowhere.
+    let top = norm(root);
+    p.ancestors()
+        .skip(1)
+        .take_while(|a| norm(a) != top)
+        .all(|a| match fs::symlink_metadata(a) {
+            Ok(m) => m.is_dir(),
+            Err(_) => matches!(system::entry_there(a), Ok(false)),
+        })
+}
+
+/// Is there anything at `p`, a link at its end not followed? A place that cannot be looked at is an error, never empty.
+fn there(p: &Path) -> Result<bool> {
+    system::entry_there(p).with_context(|| format!("looking at {}", p.display()))
 }
 
 /// Where a quarantined copy came from: `<backup>\files\C\ProgramData\Foo`
@@ -256,7 +267,7 @@ fn check(action: &Undo, came_home: bool, dry_run: bool) -> Result<()> {
         }
         // The same answers the real run gives: a copy with something new in
         // its place stays where it is, and one already home is fine.
-        Undo::MoveBack { from, to, partial } => match (from.exists(), to.exists()) {
+        Undo::MoveBack { from, to, partial } => match (there(from)?, there(to)?) {
             (true, true) if *partial && missing_part(from, to) => match made_anew(from, to)? {
                 n if n > 0 && dry_run => anyhow::bail!(MADE_ANEW),
                 _ => Ok(()),
@@ -352,12 +363,13 @@ fn reg_type(vtype: u32) -> Option<winreg::enums::RegType> {
     })
 }
 fn move_back(from: &Path, to: &Path, partial: bool, came_home: bool) -> Result<()> {
-    if !from.exists() {
+    let taken = there(to)?;
+    if !there(from)? {
         // Restoring the same backup twice: the first run moved this one home,
         // which is the state the caller wanted. Only then: a copy that is gone
         // with something else standing at its place did not come home, and
         // saying "restored" would hide that it is lost.
-        if to.exists() {
+        if taken {
             if came_home {
                 return Ok(());
             }
@@ -368,7 +380,7 @@ fn move_back(from: &Path, to: &Path, partial: bool, came_home: bool) -> Result<(
         }
         anyhow::bail!("quarantined copy is missing: {}", from.display());
     }
-    if partial && to.exists() && missing_part(from, to) {
+    if partial && taken && missing_part(from, to) {
         put_back_missing(from, to)?;
         // What is left in the copy is what the delete never took, unless a file was made anew since.
         let differ = made_anew(from, to)?;
@@ -381,7 +393,7 @@ fn move_back(from: &Path, to: &Path, partial: bool, came_home: bool) -> Result<(
         return backup::remove_path(from)
             .with_context(|| format!("removing the rest of {}", from.display()));
     }
-    if to.exists() {
+    if taken {
         anyhow::bail!("already exists: {}", to.display());
     }
     if let Some(parent) = to.parent() {
@@ -1003,6 +1015,113 @@ mod tests {
             "not the backup's"
         );
         assert!(!home.join("x.txt").exists());
+    }
+
+    #[test]
+    fn a_backup_whose_files_folder_is_a_junction_gives_nothing_back() {
+        let root = fixture("files_junction");
+        let outside = fixture("files_junction_target");
+        let session = BackupSession::new("Oxidize Files Junction Test").unwrap();
+        let _cleanup = cleanup(&session, &[&outside, &root]);
+        let home = root.join("x.txt");
+        let files = session.root().join("files");
+        let from = copy_of(&session, &home);
+        // The same layout as in a backup, in a folder that is not the backup's.
+        let theirs = outside.join(from.strip_prefix(&files).unwrap());
+        fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        fs::write(&theirs, "not the backup's").unwrap();
+        junction(&files, &outside);
+        add_entry(
+            &session,
+            Undo::MoveBack {
+                from,
+                to: home.clone(),
+                partial: false,
+            },
+        );
+        let err = planted_result(&session);
+        assert!(err.starts_with("refused:"), "{err}");
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "not the backup's");
+        assert!(!home.exists());
+    }
+
+    #[test]
+    fn a_copy_behind_a_folder_that_cannot_be_looked_at_is_refused() {
+        let root = fixture("way_unread");
+        let session = BackupSession::new("Oxidize Way Unread Test").unwrap();
+        let _cleanup = cleanup(&session, &[&root]);
+        let home = root.join("CircleA").join("x.txt");
+        let from = copy_of(&session, &home);
+        system::tests::circle(&copy_of(&session, &root));
+        add_entry(
+            &session,
+            Undo::MoveBack {
+                from,
+                to: home,
+                partial: false,
+            },
+        );
+        let err = planted_result(&session);
+        assert!(err.starts_with("refused:"), "{err}");
+    }
+
+    #[test]
+    fn a_quarantined_junction_whose_target_is_not_home_yet_comes_back() {
+        let root = fixture("junction_and_target");
+        let target = root.join("v1");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("app.ini"), "x=1").unwrap();
+        let link = root.join("current");
+        junction(&link, &target);
+        let mut session = BackupSession::new("Oxidize Junction Target Test").unwrap();
+        let _cleanup = cleanup(&session, &[&root]);
+        for dir in [&target, &link] {
+            session.quarantine(LeftoverKind::Directory, dir).unwrap();
+        }
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
+        }
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_to_string(link.join("app.ini")).unwrap(), "x=1");
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_at_the_old_place_is_not_written_through() {
+        let root = fixture("home_link");
+        let nowhere = root.join("nowhere");
+        fs::create_dir_all(&nowhere).unwrap();
+        let file = root.join("settings.ini");
+        fs::write(&file, "x=1").unwrap();
+        let mut session = BackupSession::new("Oxidize Home Link Test").unwrap();
+        let _cleanup = cleanup(&session, &[&root]);
+        let copy = session.quarantine(LeftoverKind::File, &file).unwrap();
+        junction(&file, &nowhere);
+        fs::remove_dir(&nowhere).unwrap();
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            let err = items[0].result.clone().unwrap_err();
+            assert!(err.contains("already exists"), "{err}");
+        }
+        assert!(file.is_symlink() && !nowhere.exists());
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "x=1");
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_looked_at_is_not_called_restored() {
+        let root = backup::TestDir::new("oxidize_restore_unread_copy");
+        let to = root.join("App");
+        fs::create_dir_all(&to).unwrap();
+        let from = system::tests::circle(&root).join("App");
+        // Recorded as home already, which only a copy that is gone can be.
+        let err = move_back(&from, &to, false, true).unwrap_err();
+        assert!(format!("{err:#}").contains("looking at"), "{err:#}");
+        let undo = Undo::MoveBack {
+            from,
+            to,
+            partial: false,
+        };
+        assert!(check(&undo, true, true).is_err());
     }
 
     #[test]

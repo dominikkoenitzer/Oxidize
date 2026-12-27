@@ -2437,7 +2437,7 @@ fn in_others_folder(p: &Path, target: &ScanTarget) -> bool {
             .iter()
             .enumerate()
             .skip(shared)
-            .any(|(i, s)| is_exact_product(s, target) && !down_to(i + 1).exists());
+            .any(|(i, s)| is_exact_product(s, target) && system::is_missing(&down_to(i + 1)));
     !ours && down_to(shared + 1).is_dir()
 }
 
@@ -7889,6 +7889,19 @@ mod tests {
         let t = name_target("Lumen", Some("Brightway LLC"));
         let vendors = program_files().join(r"Brightway\Lumen\lumen.exe");
         assert!(path_names_product(&vendors, &t));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_looked_at_is_not_a_gone_one() {
+        let store = LocalDir::new("OxidizeUnreadFolderTest");
+        let circle = system::tests::circle(&store.join("library"));
+        let own = store.join(r"library\Lumen Browser");
+        let t = name_target("Lumen Browser", Some("Brightway LLC"));
+        // Gone, a folder of the program's name in a store's library was the program's.
+        assert!(!in_others_folder(&own.join("lumen.exe"), &t));
+        // There but not to be looked into, it is still the store's.
+        system::tests::junction_unchecked(&own, &circle);
+        assert!(in_others_folder(&own.join("lumen.exe"), &t));
     }
 
     /// `p` with each part that has a short 8.3 name written that way.

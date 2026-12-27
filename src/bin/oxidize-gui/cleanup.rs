@@ -1193,6 +1193,9 @@ pub(crate) mod tests {
         fn delete_delivery_cache(&self) -> anyhow::Result<()> {
             Ok(())
         }
+        fn delivery_moved(&self) -> clean::delivery::Moved {
+            clean::delivery::Moved::No
+        }
         fn remove_windows_old(&self) -> anyhow::Result<()> {
             Ok(())
         }

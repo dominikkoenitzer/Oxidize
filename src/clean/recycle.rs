@@ -98,7 +98,11 @@ pub fn items(bin: &Path) -> Vec<BinItem> {
                 (Some(data), bytes)
             }
             Ok(meta) => (Some(data), meta.len()),
-            Err(_) => (None, 0),
+            // One that cannot be looked at is not gone, so the delete asks for it again.
+            Err(_) => match crate::system::entry_there(&data) {
+                Ok(false) => (None, 0),
+                _ => (Some(data), 0),
+            },
         };
         out.push(BinItem {
             info: info_path,
@@ -161,10 +165,13 @@ pub fn delete(items: &[BinItem], protected: &Protected, kept: &mut Vec<Kept>) ->
             continue;
         }
         if let Some(data) = &item.data {
-            let result = match fs::symlink_metadata(data) {
-                Ok(meta) if meta.is_dir() => fs::remove_dir_all(data),
-                Ok(_) => fs::remove_file(data),
-                Err(_) => Ok(()),
+            let result = match crate::system::entry_there(data) {
+                Ok(true) => crate::backup::remove_path(data),
+                Ok(false) => Ok(()),
+                Err(_) => {
+                    super::files::add(kept, KeptReason::Unreadable, 1, item.bytes);
+                    continue;
+                }
             };
             if let Err(e) = result {
                 super::files::add(kept, reason_of(&e), 1, item.bytes);
@@ -173,7 +180,7 @@ pub fn delete(items: &[BinItem], protected: &Protected, kept: &mut Vec<Kept>) ->
         }
         freed += item.bytes;
         match fs::remove_file(&item.info) {
-            Err(e) if item.info.exists() => {
+            Err(e) if !matches!(crate::system::entry_there(&item.info), Ok(false)) => {
                 // Its space is free, but the bin still lists it.
                 super::files::add(kept, reason_of(&e), 1, 0);
             }
@@ -435,6 +442,49 @@ pub(crate) mod tests {
                 bytes: 0
             }]
         );
+        let _ = fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn an_item_that_cannot_be_looked_at_keeps_its_entry() {
+        let bin = fixture("bin_unread");
+        recycled(&bin, "AAAAAA.txt", 300, 45, r"C:\Docs\old.txt");
+        let unread = crate::system::tests::circle(&bin).join("x");
+        let mut item = items(&bin).remove(0);
+        let own_info = std::mem::replace(&mut item.info, unread.clone());
+        // Its data goes, but nothing says its entry did.
+        let mut kept = Vec::new();
+        assert_eq!(
+            delete(
+                std::slice::from_ref(&item),
+                &Protected::default(),
+                &mut kept
+            ),
+            (300, 0)
+        );
+        assert_eq!(kept.len(), 1);
+        // Its data cannot be looked at: nothing is freed and the entry stays.
+        item.info = own_info;
+        item.data = Some(unread);
+        let mut kept = Vec::new();
+        assert_eq!(delete(&[item], &Protected::default(), &mut kept), (0, 0));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].reason, KeptReason::Unreadable);
+        assert!(bin.join("$IAAAAAA.txt").exists());
+        let _ = fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn a_deleted_link_that_leads_nowhere_is_emptied() {
+        let bin = fixture("bin_link");
+        recycled(&bin, "AAAAAA", 0, 45, r"C:\Docs\link");
+        let data = bin.join("$RAAAAAA");
+        fs::remove_file(&data).unwrap();
+        crate::system::tests::junction_unchecked(&data, &bin.join("nowhere"));
+        let mut kept = Vec::new();
+        assert_eq!(delete(&items(&bin), &Protected::default(), &mut kept).1, 1);
+        assert!(kept.is_empty(), "{kept:?}");
+        assert!(!data.is_symlink() && !bin.join("$IAAAAAA").exists());
         let _ = fs::remove_dir_all(&bin);
     }
 

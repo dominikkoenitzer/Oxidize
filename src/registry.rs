@@ -470,6 +470,13 @@ pub fn value_absent(hive: Hive, subpath: &str, value_name: &str) -> bool {
     }
 }
 
+/// Is what the value holds unknown: it cannot be read, or is no text? One that is not there holds nothing, and that is known.
+pub fn text_unread(hive: Hive, subpath: &str, value_name: &str) -> bool {
+    let text = read_raw_now(hive, subpath, value_name)
+        .and_then(|raw| <String as winreg::types::FromRegValue>::from_reg_value(&raw));
+    text.is_err() && !value_absent(hive, subpath, value_name)
+}
+
 pub fn value_exists(hive: Hive, subpath: &str, value_name: &str) -> bool {
     open_read(hive, subpath)
         .map(|k| k.get_raw_value(value_name).is_ok())
@@ -504,6 +511,21 @@ mod tests {
         assert!(of_another_account(&found.programs[0]));
         // Not signed in: its settings are not open.
         assert!(read(&["mara", "away"]).unread);
+    }
+
+    #[test]
+    fn a_value_that_is_no_text_is_unread_and_a_missing_or_empty_one_is_not() {
+        let root = format!(r"Software\OxidizeTextUnreadTest{}", std::process::id());
+        let (key, _) = predef(Hive::CurrentUser).create_subkey(&root).unwrap();
+        key.set_value("Number", &7u32).unwrap();
+        key.set_value("Text", &r"C:\Lumen").unwrap();
+        key.set_value("Empty", &"").unwrap();
+        let unread =
+            ["Number", "Text", "Empty", "Gone"].map(|v| text_unread(Hive::CurrentUser, &root, v));
+        let no_key = text_unread(Hive::CurrentUser, &format!(r"{root}\None"), "Path");
+        predef(Hive::CurrentUser).delete_subkey_all(&root).unwrap();
+        assert_eq!(unread, [true, false, false, false]);
+        assert!(!no_key);
     }
 
     #[test]

@@ -408,6 +408,15 @@ pub fn is_missing(p: &Path) -> bool {
         && links::look(p, &disk_entry, &volume_available) == links::Look::Missing
 }
 
+/// Is there anything at `p`, a link at its end not followed? No only where nothing is there on a drive that is, an error where that cannot be told.
+pub fn entry_there(p: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(_) if is_missing(p) && volume_available(p) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Is `p` where nothing can be said of it now: on a drive or share that is not there, or behind a link into one? Then it is not gone.
 pub fn out_of_reach(p: &Path) -> bool {
     !volume_available(p) || (matches!(p.try_exists(), Ok(false)) && !is_missing(p))
@@ -1558,12 +1567,12 @@ fn token_user_sid(process: windows::Win32::Foundation::HANDLE) -> Option<String>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Make `link` a junction to `to` by writing its reparse data: `mklink` refuses one that leads to a drive that is not there, also through another link.
     #[cfg(windows)]
-    fn junction_unchecked(link: &Path, to: &Path) {
+    pub(crate) fn junction_unchecked(link: &Path, to: &Path) {
         use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
@@ -1626,6 +1635,16 @@ mod tests {
             )
         };
         assert!(made != 0, "{}", io::Error::last_os_error());
+    }
+
+    /// A junction below `dir` that leads round in a circle: nothing in it can be looked at, and nothing says it is gone.
+    #[cfg(windows)]
+    pub(crate) fn circle(dir: &Path) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let (a, b) = (dir.join("CircleA"), dir.join("CircleB"));
+        junction_unchecked(&a, &b);
+        junction_unchecked(&b, &a);
+        a
     }
 
     #[test]

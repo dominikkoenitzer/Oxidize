@@ -17,6 +17,8 @@ struct FakeTools {
     delivery: Mutex<(usize, u64)>,
     /// The Delivery Optimization cache cannot be read once it is deleted.
     delivery_unreadable_after: Mutex<bool>,
+    /// What a policy says of the place of the Delivery Optimization cache.
+    delivery_moved: Mutex<delivery::Moved>,
     /// What the Delivery Optimization cache still holds after its delete.
     delivery_left: Mutex<(usize, u64)>,
     /// The previous Windows that Disk Cleanup removes; with none it stays.
@@ -76,6 +78,9 @@ impl Tools for FakeTools {
             anyhow::bail!("the cache could not be read");
         }
         Ok(*self.delivery.lock().unwrap())
+    }
+    fn delivery_moved(&self) -> delivery::Moved {
+        self.delivery_moved.lock().unwrap().clone()
     }
     fn delete_delivery_cache(&self) -> anyhow::Result<()> {
         self.call("delete_delivery_cache");
@@ -150,6 +155,8 @@ impl Pc {
             local_appdata: Some(local),
             roaming_appdata: Some(root.join("Roaming")),
             windows_old: Some(root.join("Windows.old")),
+            component_store: Some(root.join(r"Windows\WinSxS")),
+            delivery_cache: vec![root.join(r"Windows\DeliveryOptimization")],
             system_drive: Some(root.to_path_buf()),
             build_roots: vec![root.to_path_buf()],
             machine_only: false,
@@ -301,6 +308,8 @@ fn clean_backing_up(
             make_backups,
             tools,
             system_drive: pc.places.system_drive.clone(),
+            component_store: pc.places.component_store.clone(),
+            delivery_cache: pc.places.delivery_cache.clone(),
         },
     )
 }
@@ -808,6 +817,205 @@ fn windows_old_counts_as_removed_only_once_it_is_gone() {
     let done = clean_with(&pc, &a, &choice, &Protected::default(), true, &tools);
     assert_eq!(done[0].removed, 1);
     assert!(!done[0].failed());
+}
+
+#[test]
+fn a_protected_component_store_or_delivery_cache_is_not_cleaned() {
+    let pc = Pc::new("tools-protected");
+    let store = pc.places.component_store.clone().unwrap();
+    let cache = pc.places.delivery_cache[0].clone();
+    // The tools clear all a folder holds, so one protected inside it keeps it too.
+    for (name, listed) in [
+        ("the folders", [store.clone(), cache.clone()]),
+        (
+            "a folder in each",
+            [store.join("Keep"), cache.join(r"Cache\Keep")],
+        ),
+    ] {
+        for d in &listed {
+            fs::create_dir_all(d).unwrap();
+        }
+        let protected = Protected::new(listed.iter().map(|d| d.display().to_string()));
+        let tools = FakeTools::default();
+        *tools.delivery.lock().unwrap() = (4, 900);
+        let a = analyse_with(&pc, &protected, true, &[], &tools, &no_orphans);
+        let both = [Category::ComponentStore, Category::DeliveryOptimization];
+        assert!(
+            a.choice(&both, Confidence::High).categories.is_empty(),
+            "{name}"
+        );
+        // Chosen by hand, though the analysis offers nothing to choose.
+        let chosen = Choice {
+            categories: both.to_vec(),
+            folders: Vec::new(),
+            outright: Vec::new(),
+        };
+        let done = clean_with(&pc, &a, &chosen, &protected, true, &tools);
+        let calls = tools.calls();
+        assert!(!calls.contains(&"component_cleanup"), "{name}: {calls:?}");
+        assert!(
+            !calls.contains(&"delete_delivery_cache"),
+            "{name}: {calls:?}"
+        );
+        assert_eq!(done.len(), 2, "{name}");
+        for d in &done {
+            assert_eq!((d.removed, d.freed), (0, 0), "{name}: {:?}", d.category);
+            assert!(
+                d.kept.iter().any(|k| k.reason == KeptReason::Protected),
+                "{name}: {:?}",
+                d.category
+            );
+        }
+    }
+}
+
+#[test]
+fn the_older_place_of_the_delivery_cache_is_asked_about_too() {
+    let places = Places::this_pc();
+    let older = r"SoftwareDistribution\DeliveryOptimization";
+    assert!(places.delivery_cache.iter().any(|d| d.ends_with(older)));
+}
+
+#[test]
+fn a_delivery_cache_that_a_policy_moved_is_kept_where_the_list_reaches_it() {
+    use delivery::Moved;
+    let pc = Pc::new("delivery-moved");
+    let list = pc.root.join(r"list\Oxidize\protected.txt");
+    fs::create_dir_all(list.parent().unwrap()).unwrap();
+    protect::use_test_list(&list);
+    let to = |v: &str| Moved::To(v.to_string());
+    let moved = pc.root.join("DOCache").display().to_string();
+    let other = pc.root.join("Other").display().to_string();
+    // The drive the test runs on, as an entry on one that is not there cannot be checked by an administrator.
+    let root = pc.root.display().to_string();
+    let drive = &root[..2];
+    let free = if drive.eq_ignore_ascii_case("Q:") {
+        "R:"
+    } else {
+        "Q:"
+    };
+    let on_drive = |p: &str| format!(r"{drive}\{p}");
+    // The policy, one line of the list, and whether the cache stays.
+    for (policy, line, stays) in [
+        // A folder: the entry on it, above it, inside it, or elsewhere.
+        (to(&moved), moved.clone(), true),
+        (to(&moved), pc.root.display().to_string(), true),
+        (to(&moved), format!(r"{moved}\a\b"), true),
+        (to(&moved), other.clone(), false),
+        // A drive: only the folders Windows is said to name there.
+        (to(drive), on_drive("DeliveryOptimization"), true),
+        (
+            to(&format!("{drive}\\").to_lowercase()),
+            on_drive(r"SoftwareDistribution\Keep"),
+            true,
+        ),
+        (to(drive), on_drive("OxidizePhotos"), false),
+        (to("0:"), other.clone(), true),
+        (to(free), on_drive("DeliveryOptimization"), false),
+        // A place that cannot be told: any entry of the user's.
+        (Moved::Unread, other.clone(), true),
+        (to("%OXIDIZE_NOT_SET%"), other.clone(), true),
+        (to(r"%USERPROFILE%\DO"), other.clone(), true),
+        (to(&format!("{drive}DOCache")), other.clone(), true),
+        // No policy, or a list with no entry of the user's.
+        (Moved::No, other.clone(), false),
+        (to(""), other.clone(), false),
+        (Moved::Unread, String::new(), false),
+        (to(drive), String::new(), false),
+    ] {
+        let name = format!("{policy:?}, {line}");
+        let tools = FakeTools::default();
+        *tools.delivery.lock().unwrap() = (4, 900);
+        *tools.delivery_moved.lock().unwrap() = policy;
+        let run = |a: &Analysis, given: &Protected| {
+            let chosen = Choice {
+                categories: vec![Category::DeliveryOptimization],
+                folders: Vec::new(),
+                outright: Vec::new(),
+            };
+            clean_with(&pc, a, &chosen, given, true, &tools).remove(0)
+        };
+        // Listed when the analysis runs.
+        fs::write(&list, &line).unwrap();
+        let now = protect::load_for_clean().unwrap();
+        let a = analyse_with(&pc, &now, true, &[], &tools, &no_orphans);
+        let f = a.finding(Category::DeliveryOptimization).unwrap();
+        let expected = if stays { (4, 900) } else { (0, 0) };
+        assert_eq!(kept(&f.kept, &KeptReason::Protected), expected, "{name}");
+        // Listed only after it.
+        fs::write(&list, "").unwrap();
+        let free = protect::load_for_clean().unwrap();
+        let a = analyse_with(&pc, &free, true, &[], &tools, &no_orphans);
+        fs::write(&list, &line).unwrap();
+        let done = run(&a, &free);
+        let ran = tools.calls().contains(&"delete_delivery_cache");
+        assert_eq!(ran, !stays, "{name}");
+        assert_eq!(kept(&done.kept, &KeptReason::Protected), expected, "{name}");
+        if stays {
+            let why: Vec<&String> = done.notes.iter().filter(|n| n.contains("kept")).collect();
+            assert_eq!(why.len(), 1, "{name}: {:?}", done.notes);
+        }
+    }
+}
+
+#[test]
+fn a_folder_protected_after_the_analysis_is_not_cleaned_by_windows() {
+    let pc = Pc::new("tools-listed-late");
+    pc.fill();
+    let list = pc.root.join(r"list\Oxidize\protected.txt");
+    fs::create_dir_all(list.parent().unwrap()).unwrap();
+    protect::use_test_list(&list);
+    for (category, dir, tool) in [
+        (
+            Category::ComponentStore,
+            pc.places.component_store.clone().unwrap(),
+            "component_cleanup",
+        ),
+        (
+            Category::DeliveryOptimization,
+            pc.places.delivery_cache[0].clone(),
+            "delete_delivery_cache",
+        ),
+        (
+            Category::WindowsOld,
+            pc.places.windows_old.clone().unwrap(),
+            "remove_windows_old",
+        ),
+    ] {
+        // The folder, one inside it, and a line that names no folder: a list that cannot be used.
+        for line in [
+            dir.display().to_string(),
+            dir.join("Keep").display().to_string(),
+            "no folder".to_string(),
+        ] {
+            fs::write(&list, "").unwrap();
+            let free = Protected::default();
+            let tools = FakeTools::default();
+            *tools.delivery.lock().unwrap() = (4, 900);
+            let a = analyse_with(&pc, &free, true, &[], &tools, &no_orphans);
+            let choice = a.choice(&[category], Confidence::High);
+            assert_eq!(choice.categories, [category], "{line}");
+            fs::write(&list, &line).unwrap();
+            let done = clean_with(&pc, &a, &choice, &free, true, &tools);
+            assert!(!tools.calls().contains(&tool), "{tool}: {line}");
+            assert_eq!((done[0].removed, done[0].freed), (0, 0), "{tool}: {line}");
+            let found = a.finding(category).unwrap();
+            assert_eq!(
+                kept(&done[0].kept, &KeptReason::Protected),
+                (found.count, found.bytes),
+                "{tool}: {line}"
+            );
+            assert!(!done[0].notes.is_empty(), "{tool}: {line}");
+        }
+        // With the list empty again the tool runs.
+        fs::write(&list, "").unwrap();
+        let tools = FakeTools::default();
+        *tools.delivery.lock().unwrap() = (4, 900);
+        let a = analyse_with(&pc, &Protected::default(), true, &[], &tools, &no_orphans);
+        let choice = a.choice(&[category], Confidence::High);
+        clean_with(&pc, &a, &choice, &Protected::default(), true, &tools);
+        assert!(tools.calls().contains(&tool), "{tool}");
+    }
 }
 
 #[test]
