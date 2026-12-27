@@ -303,6 +303,8 @@ fn clean_backing_up(
             make_backups,
             tools,
             system_drive: pc.places.system_drive.clone(),
+            component_store: pc.places.component_store.clone(),
+            delivery_cache: pc.places.delivery_cache.clone(),
         },
     )
 }

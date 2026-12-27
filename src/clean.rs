@@ -1470,6 +1470,9 @@ pub struct CleanOptions<'a> {
     pub make_backups: bool,
     pub tools: &'a dyn Tools,
     pub system_drive: Option<PathBuf>,
+    /// The folders Windows' own tools clear, asked about again right before.
+    pub component_store: Option<PathBuf>,
+    pub delivery_cache: Option<PathBuf>,
 }
 
 /// Clean what was chosen, from the analysis. Every file is checked again
@@ -1575,6 +1578,20 @@ fn run_tool(f: &Finding, dir: Option<&Path>, c: &mut Cleaned, opts: &CleanOption
     if !opts.elevated {
         c.keep(KeptReason::NeedsAdmin, f.count, f.bytes);
         return;
+    }
+    let cleared = match f.category {
+        Category::ComponentStore => opts.component_store.as_deref(),
+        Category::DeliveryOptimization => opts.delivery_cache.as_deref(),
+        _ => dir,
+    };
+    // The list as it was, then read again now; one that cannot be used keeps the folder.
+    if let Some(d) = cleared {
+        let why = protect::refusal(d, false);
+        if why.is_some() || opts.protected.touches(d) {
+            c.keep(KeptReason::Protected, f.count, f.bytes);
+            c.notes.extend(why);
+            return;
+        }
     }
     let free = || {
         opts.system_drive
@@ -1843,6 +1860,8 @@ pub fn clean_this_pc(
             make_backups,
             tools: &tools,
             system_drive: places.system_drive.clone(),
+            component_store: places.component_store.clone(),
+            delivery_cache: places.delivery_cache.clone(),
         },
     )
 }
