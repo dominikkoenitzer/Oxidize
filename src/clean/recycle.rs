@@ -98,7 +98,11 @@ pub fn items(bin: &Path) -> Vec<BinItem> {
                 (Some(data), bytes)
             }
             Ok(meta) => (Some(data), meta.len()),
-            Err(_) => (None, 0),
+            // One that cannot be looked at is not gone, so the delete asks for it again.
+            Err(_) => match crate::system::entry_there(&data) {
+                Ok(false) => (None, 0),
+                _ => (Some(data), 0),
+            },
         };
         out.push(BinItem {
             info: info_path,
@@ -161,10 +165,13 @@ pub fn delete(items: &[BinItem], protected: &Protected, kept: &mut Vec<Kept>) ->
             continue;
         }
         if let Some(data) = &item.data {
-            let result = match fs::symlink_metadata(data) {
-                Ok(meta) if meta.is_dir() => fs::remove_dir_all(data),
-                Ok(_) => fs::remove_file(data),
-                Err(_) => Ok(()),
+            let result = match crate::system::entry_there(data) {
+                Ok(true) => crate::backup::remove_path(data),
+                Ok(false) => Ok(()),
+                Err(_) => {
+                    super::files::add(kept, KeptReason::Unreadable, 1, item.bytes);
+                    continue;
+                }
             };
             if let Err(e) = result {
                 super::files::add(kept, reason_of(&e), 1, item.bytes);
@@ -173,7 +180,7 @@ pub fn delete(items: &[BinItem], protected: &Protected, kept: &mut Vec<Kept>) ->
         }
         freed += item.bytes;
         match fs::remove_file(&item.info) {
-            Err(e) if item.info.exists() => {
+            Err(e) if !matches!(crate::system::entry_there(&item.info), Ok(false)) => {
                 // Its space is free, but the bin still lists it.
                 super::files::add(kept, reason_of(&e), 1, 0);
             }
@@ -462,6 +469,7 @@ pub(crate) mod tests {
         let mut kept = Vec::new();
         assert_eq!(delete(&[item], &Protected::default(), &mut kept), (0, 0));
         assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].reason, KeptReason::Unreadable);
         assert!(bin.join("$IAAAAAA.txt").exists());
         let _ = fs::remove_dir_all(&bin);
     }

@@ -2437,7 +2437,7 @@ fn in_others_folder(p: &Path, target: &ScanTarget) -> bool {
             .iter()
             .enumerate()
             .skip(shared)
-            .any(|(i, s)| is_exact_product(s, target) && !down_to(i + 1).exists());
+            .any(|(i, s)| is_exact_product(s, target) && system::is_missing(&down_to(i + 1)));
     !ours && down_to(shared + 1).is_dir()
 }
 

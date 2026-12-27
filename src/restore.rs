@@ -114,7 +114,7 @@ fn prune_empty_dirs(dir: &Path) {
 fn stays_inside(root: &Path, action: &Undo) -> Result<()> {
     match action {
         Undo::RegImport { file, key } => {
-            if !within(root, file) {
+            if !within(root, root, file) {
                 anyhow::bail!("refused: {} is not part of this backup", file.display());
             }
             if file.exists() {
@@ -122,12 +122,12 @@ fn stays_inside(root: &Path, action: &Undo) -> Result<()> {
             }
         }
         Undo::TaskImport { file, .. } => {
-            if !within(root, file) {
+            if !within(root, root, file) {
                 anyhow::bail!("refused: {} is not part of this backup", file.display());
             }
         }
         Undo::MoveBack { from, to, .. } => {
-            if !within(&root.join("files"), from) {
+            if !within(root, &root.join("files"), from) {
                 anyhow::bail!("refused: {} is not part of this backup", from.display());
             }
             let origin = origin_of(root, from);
@@ -185,9 +185,10 @@ fn norm(p: &Path) -> String {
         .to_string()
 }
 
-/// `p` lies below `dir`, written plainly, with no `..` that could climb out
-/// and no folder on the way that leads somewhere else.
-fn within(dir: &Path, p: &Path) -> bool {
+/// `p` lies below `dir`, a folder of the backup at `root`, written plainly,
+/// with no `..` that could climb out and no folder on the way from `root`
+/// that leads somewhere else or cannot be looked at.
+fn within(root: &Path, dir: &Path, p: &Path) -> bool {
     use std::path::Component;
     if p.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
@@ -197,11 +198,21 @@ fn within(dir: &Path, p: &Path) -> bool {
         return false;
     }
     // The item itself may be a link (a junction was quarantined as one), but
-    // the folders holding it are the backup's own.
-    match (p.parent().map(fs::canonicalize), fs::canonicalize(dir)) {
-        (Some(Ok(parent)), Ok(dir)) => parent.starts_with(&dir),
-        _ => true,
-    }
+    // the folders holding it are the backup's own. One that is gone went with
+    // what it held, and leads nowhere.
+    let top = norm(root);
+    p.ancestors()
+        .skip(1)
+        .take_while(|a| norm(a) != top)
+        .all(|a| match fs::symlink_metadata(a) {
+            Ok(m) => m.is_dir(),
+            Err(_) => matches!(system::entry_there(a), Ok(false)),
+        })
+}
+
+/// Is there anything at `p`, a link at its end not followed? A place that cannot be looked at is an error, never empty.
+fn there(p: &Path) -> Result<bool> {
+    system::entry_there(p).with_context(|| format!("looking at {}", p.display()))
 }
 
 /// Where a quarantined copy came from: `<backup>\files\C\ProgramData\Foo`
@@ -256,7 +267,7 @@ fn check(action: &Undo, came_home: bool, dry_run: bool) -> Result<()> {
         }
         // The same answers the real run gives: a copy with something new in
         // its place stays where it is, and one already home is fine.
-        Undo::MoveBack { from, to, partial } => match (from.exists(), to.exists()) {
+        Undo::MoveBack { from, to, partial } => match (there(from)?, there(to)?) {
             (true, true) if *partial && missing_part(from, to) => match made_anew(from, to)? {
                 n if n > 0 && dry_run => anyhow::bail!(MADE_ANEW),
                 _ => Ok(()),
@@ -352,12 +363,13 @@ fn reg_type(vtype: u32) -> Option<winreg::enums::RegType> {
     })
 }
 fn move_back(from: &Path, to: &Path, partial: bool, came_home: bool) -> Result<()> {
-    if !from.exists() {
+    let taken = there(to)?;
+    if !there(from)? {
         // Restoring the same backup twice: the first run moved this one home,
         // which is the state the caller wanted. Only then: a copy that is gone
         // with something else standing at its place did not come home, and
         // saying "restored" would hide that it is lost.
-        if to.exists() {
+        if taken {
             if came_home {
                 return Ok(());
             }
@@ -368,7 +380,7 @@ fn move_back(from: &Path, to: &Path, partial: bool, came_home: bool) -> Result<(
         }
         anyhow::bail!("quarantined copy is missing: {}", from.display());
     }
-    if partial && to.exists() && missing_part(from, to) {
+    if partial && taken && missing_part(from, to) {
         put_back_missing(from, to)?;
         // What is left in the copy is what the delete never took, unless a file was made anew since.
         let differ = made_anew(from, to)?;
@@ -381,7 +393,7 @@ fn move_back(from: &Path, to: &Path, partial: bool, came_home: bool) -> Result<(
         return backup::remove_path(from)
             .with_context(|| format!("removing the rest of {}", from.display()));
     }
-    if to.exists() {
+    if taken {
         anyhow::bail!("already exists: {}", to.display());
     }
     if let Some(parent) = to.parent() {

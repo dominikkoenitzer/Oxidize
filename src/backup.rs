@@ -135,8 +135,11 @@ impl BackupSession {
     /// Go on writing into the backup at `root`, so one restore puts back
     /// what both removals took.
     pub fn resume(root: &Path, program_label: &str) -> Result<BackupSession> {
-        let made = !root.exists();
-        let manifest = if root.join(MANIFEST).exists() {
+        let there = |p: &Path| {
+            system::entry_there(p).with_context(|| format!("looking at {}", p.display()))
+        };
+        let made = !there(root)?;
+        let manifest = if there(&root.join(MANIFEST))? {
             read_manifest(root)?
         } else {
             fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
@@ -928,12 +931,28 @@ pub(crate) fn still_whole(original: &Path, copy: &Path) -> bool {
     })
 }
 
+/// Delete `p`, of a link only the link, also when what it leads to is gone.
 pub fn remove_path(p: &Path) -> std::io::Result<()> {
-    if p.is_dir() {
+    let kind = fs::symlink_metadata(p)?.file_type();
+    if kind.is_dir() {
         fs::remove_dir_all(p)
+    } else if is_folder_link(&kind) {
+        fs::remove_dir(p)
     } else {
         fs::remove_file(p)
     }
+}
+
+/// A junction, or a symbolic link made for a folder: Windows removes it as a folder.
+#[cfg(windows)]
+fn is_folder_link(kind: &fs::FileType) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    kind.is_symlink_dir()
+}
+
+#[cfg(not(windows))]
+fn is_folder_link(_kind: &fs::FileType) -> bool {
+    false
 }
 
 /// Delete a file or folder that has no backup: all of a folder, or none of

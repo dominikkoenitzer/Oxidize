@@ -814,7 +814,7 @@ pub fn protected_reason(item: &Leftover) -> Option<String> {
         return None;
     }
     let path = Path::new(&item.path);
-    if path.symlink_metadata().is_err() {
+    if matches!(system::entry_there(path), Ok(false)) {
         return None;
     }
     clean::protect::refusal(path, false)
@@ -873,7 +873,7 @@ fn remove_but_documents(
     if parts.stay.is_empty() {
         crate::backup::remove_empty_folders(path);
         // What came since the first removal was shown to nobody.
-        return Ok(if path.symlink_metadata().is_ok() {
+        return Ok(if system::entry_there(path).context(LOOKING)? {
             ItemStatus::Changed
         } else {
             ItemStatus::Removed
@@ -881,6 +881,9 @@ fn remove_but_documents(
     }
     Ok(ItemStatus::DocumentsKept(parts.stay))
 }
+
+/// What was tried when a file or folder cannot be looked at.
+const LOOKING: &str = "looking at it";
 
 /// Remove one item and say what became of it.
 fn remove_one(
@@ -941,7 +944,7 @@ fn remove_one(
         }
         LeftoverKind::File | LeftoverKind::Directory => {
             let path = PathBuf::from(&item.path);
-            if !path.exists() {
+            if !system::entry_there(&path).context(LOOKING)? {
                 return Ok(ItemStatus::AlreadyGone);
             }
             // The user's protected list too, read now, right before the removal.
@@ -994,6 +997,10 @@ fn remove_one(
         LeftoverKind::ScheduledTask => {
             let name = item.name.as_deref().context("task leftover missing name")?;
             let Some(task) = tasks.iter().find(|t| t.name.eq_ignore_ascii_case(name)) else {
+                // A folder of tasks that cannot be read lists none of them.
+                if system::entry_there(&system::task_file(name)).context(LOOKING)? {
+                    bail!("the task is there, but it cannot be read");
+                }
                 return Ok(ItemStatus::AlreadyGone);
             };
             let before = session.as_deref().map(BackupSession::entry_count);
@@ -1016,6 +1023,9 @@ fn remove_one(
             // records each of them, not only the one that was flagged.
             let matches = system::matching_path_entries(hive, entry);
             if matches.is_empty() {
+                if registry::text_unread(hive, crate::model::environment_key(hive), "Path") {
+                    bail!("Path cannot be read");
+                }
                 return Ok(ItemStatus::AlreadyGone);
             }
             if let Some(s) = session {

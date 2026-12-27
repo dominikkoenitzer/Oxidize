@@ -408,6 +408,15 @@ pub fn is_missing(p: &Path) -> bool {
         && links::look(p, &disk_entry, &volume_available) == links::Look::Missing
 }
 
+/// Is there anything at `p`, a link at its end not followed? No only where nothing is there on a drive that is, an error where that cannot be told.
+pub fn entry_there(p: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(_) if is_missing(p) && volume_available(p) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Is `p` where nothing can be said of it now: on a drive or share that is not there, or behind a link into one? Then it is not gone.
 pub fn out_of_reach(p: &Path) -> bool {
     !volume_available(p) || (matches!(p.try_exists(), Ok(false)) && !is_missing(p))
