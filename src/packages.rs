@@ -11,9 +11,10 @@ use windows::core::HSTRING;
 use windows::ApplicationModel::{self as appx, PackageSignatureKind};
 use windows::Management::Deployment::{PackageManager, PackageTypes};
 
-use crate::model::{Confidence, Leftover, LeftoverKind, Package, ScanTarget, SignatureKind};
-use crate::scanner;
-use crate::util;
+use crate::model::{
+    Confidence, Leftover, LeftoverKind, Package, Program, ScanTarget, SignatureKind,
+};
+use crate::{registry, scanner, system, util};
 
 /// Where the installed packages come from: Windows, or a fixed list in tests.
 pub trait PackageStore {
@@ -66,7 +67,7 @@ impl PackageStore for WindowsPackageStore {
             .map_or(4, |n| n.get())
             .clamp(1, 8);
         let chunk = found.len().div_ceil(threads).max(1);
-        std::thread::scope(|s| {
+        let mut packages: Vec<Package> = std::thread::scope(|s| {
             let parts: Vec<_> = found
                 .chunks(chunk)
                 .map(|part| s.spawn(move || part.iter().map(read_package).collect::<Vec<_>>()))
@@ -74,8 +75,18 @@ impl PackageStore for WindowsPackageStore {
             parts
                 .into_iter()
                 .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                .collect()
-        })
+                .collect::<Result<Vec<Package>>>()
+        })?;
+        if packages.iter().any(|p| p.is_sparse) {
+            let programs = registry::enumerate_installed_programs(true);
+            for (p, w) in packages.iter_mut().zip(&found) {
+                if p.is_sparse {
+                    let folder = text(w.EffectiveExternalPath()).map(PathBuf::from);
+                    p.program_gone = program_gone(p, folder.as_deref(), &programs, &look_at_folder);
+                }
+            }
+        }
+        Ok(packages)
     }
 
     fn is_registered(&self, family_name: &str) -> Result<bool> {
@@ -152,12 +163,113 @@ fn read_package(p: &appx::Package) -> Result<Package> {
         is_sparse: p
             .EffectiveExternalPath()
             .map_or(true, |path| !path.is_empty()),
+        program_gone: None,
         installed_path: text(p.InstalledPath()),
         installed_date: p
             .InstalledDate()
             .ok()
             .and_then(|d| date_from_ticks(d.UniversalTime)),
     })
+}
+
+/// What the disk says of the folder of a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    There,
+    Gone,
+    /// Its drive is not there, or it cannot be looked at.
+    Unknown,
+}
+
+fn look_at_folder(dir: &Path) -> Look {
+    if system::out_of_reach(dir) {
+        Look::Unknown
+    } else if system::is_missing(dir) {
+        Look::Gone
+    } else if dir.try_exists().is_err() {
+        Look::Unknown
+    } else {
+        Look::There
+    }
+}
+
+/// Is the program a sparse package belongs to gone? Only where its folder and the one around it are proven gone and no installed program claims it by its folder, its name or its publisher. None where that cannot be told.
+fn program_gone(
+    package: &Package,
+    folder: Option<&Path>,
+    programs: &[Program],
+    look: &dyn Fn(&Path) -> Look,
+) -> Option<bool> {
+    let folder = folder.filter(|dir| dir.is_absolute())?;
+    // A PC with no program at all is a list that could not be read.
+    if programs.is_empty() {
+        return None;
+    }
+    // The package often names a folder in the program's own.
+    let around = folder.parent().filter(|dir| !scanner::is_kept_folder(dir));
+    let places: Vec<&Path> = std::iter::once(folder).chain(around).collect();
+    for dir in &places {
+        match look(dir) {
+            Look::Gone => {}
+            Look::There => return Some(false),
+            Look::Unknown => return None,
+        }
+    }
+    Some(!programs.iter().any(|p| claims(p, package, &places)))
+}
+
+/// Could `program` be the one `package` belongs to? Any sign of it counts.
+fn claims(program: &Program, package: &Package, places: &[&Path]) -> bool {
+    let near = |dir: &Path| {
+        places
+            .iter()
+            .any(|at| system::path_under(at, dir) || system::path_under(dir, at))
+    };
+    // A program that records a whole drive or a folder of Windows says nothing of where it is.
+    let recorded =
+        scanner::recorded_install_folder(program).filter(|dir| !scanner::is_kept_folder(dir));
+    if recorded.is_some_and(|dir| near(&dir)) {
+        return true;
+    }
+    let texts = [
+        &program.uninstall_string,
+        &program.quiet_uninstall_string,
+        &program.display_icon,
+    ];
+    let names_place = texts.into_iter().flatten().any(|text| {
+        let text = util::expand_env_vars(text).to_lowercase();
+        places
+            .iter()
+            .any(|at| text.contains(&at.to_string_lossy().to_lowercase()))
+    });
+    if names_place {
+        return true;
+    }
+    let theirs = plain_name(&program.display_name);
+    let same = |ours: &str| {
+        let ours = plain_name(ours);
+        // One or two letters are in every name.
+        ours.chars().count() > 2
+            && theirs.chars().count() > 2
+            && (ours.contains(&theirs) || theirs.contains(&ours))
+    };
+    let publishers = program
+        .publisher
+        .as_deref()
+        .zip(package.publisher.as_deref());
+    same(&package.name)
+        || same(&package.display_name)
+        || publishers.is_some_and(|(a, b)| plain_name(a) == plain_name(b))
+}
+
+/// `name` in letters and digits alone, its signs in words as package names write them.
+fn plain_name(name: &str) -> String {
+    name.to_lowercase()
+        .replace('+', "plus")
+        .replace('#', "sharp")
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
 }
 
 /// Windows counts an app's own resource packages among its dependencies, and
@@ -218,6 +330,8 @@ pub enum Refusal {
     Bundle,
     /// A sparse package: the identity of a normal program.
     Sparse,
+    /// A sparse package whose program may be there or gone.
+    Unsure,
     /// On the keep list: the Store, its helpers, Windows components and the
     /// runtimes apps are built on.
     Essential,
@@ -233,6 +347,9 @@ impl fmt::Display for Refusal {
             Refusal::Resource => f.write_str("a resource package of another app"),
             Refusal::Bundle => f.write_str("a bundle, not an app"),
             Refusal::Sparse => f.write_str("belongs to a program; uninstall the program instead"),
+            Refusal::Unsure => {
+                f.write_str("whether its program is still there cannot be checked now")
+            }
             Refusal::Essential => f.write_str("a Windows component Oxidize keeps"),
             Refusal::RequiredBy(name) => write!(f, "{name} depends on it"),
         }
@@ -244,6 +361,9 @@ impl Serialize for Refusal {
         serializer.collect_str(self)
     }
 }
+
+/// Said of a sparse package that may go.
+pub const LEFT_BEHIND: &str = "Its program is gone: the program's folder is not there and no installed program claims it. This package is what it left.";
 
 /// Identity names of packages Windows or the Store relies on even though
 /// they are not signed as part of Windows.
@@ -301,7 +421,11 @@ pub fn package_guard(package: &Package, installed: &[Package]) -> Result<(), Ref
         return Err(Refusal::Bundle);
     }
     if package.is_sparse {
-        return Err(Refusal::Sparse);
+        match package.program_gone {
+            Some(true) => {}
+            Some(false) => return Err(Refusal::Sparse),
+            None => return Err(Refusal::Unsure),
+        }
     }
     if is_essential(&package.name) {
         return Err(Refusal::Essential);
@@ -556,6 +680,7 @@ pub(crate) mod fake {
             is_resource: false,
             is_bundle: false,
             is_sparse: false,
+            program_gone: None,
             installed_path: Some(format!(r"C:\Program Files\WindowsApps\{name}")),
             installed_date: Some("2026-09-01".to_string()),
             dependencies: Vec::new(),
@@ -606,10 +731,88 @@ mod tests {
     fn a_sparse_package_points_to_its_program() {
         let mut p = package("Vendor.Editor", "Editor");
         p.is_sparse = true;
+        assert_eq!(refusal(&p), Some(Refusal::Unsure));
+        p.program_gone = Some(false);
         assert_eq!(refusal(&p), Some(Refusal::Sparse));
         assert!(Refusal::Sparse
             .to_string()
             .contains("uninstall the program instead"));
+    }
+
+    fn installed_program(name: &str, publisher: &str, folder: &str) -> Program {
+        Program {
+            registry_key: name.to_string(),
+            source: crate::model::RegistrySource::new(
+                crate::model::Hive::LocalMachine,
+                crate::model::RegistryView::Native64,
+            ),
+            display_name: name.to_string(),
+            display_version: None,
+            publisher: Some(publisher.to_string()),
+            install_date: None,
+            install_location: Some(folder.to_string()),
+            display_icon: None,
+            estimated_size_kb: None,
+            uninstall_string: None,
+            quiet_uninstall_string: None,
+            url_info_about: None,
+            is_windows_installer: false,
+            is_system_component: false,
+        }
+    }
+
+    #[test]
+    fn a_sparse_package_goes_only_where_its_program_is_proven_gone() {
+        let mut p = package("ExamplePadPlusPlus", "ExamplePad++");
+        p.is_sparse = true;
+        p.publisher = Some("ExamplePad++".to_string());
+        let folder = Path::new(r"C:\Program Files\ExamplePad++\menu");
+        let other = installed_program("Other Tool", "Other Maker", r"C:\Program Files\Other Tool");
+        let ask = |folder: Option<&Path>, programs: &[Program], look: &dyn Fn(&Path) -> Look| {
+            let mut p = p.clone();
+            p.program_gone = program_gone(&p, folder, programs, look);
+            refusal(&p)
+        };
+        let gone = |_: &Path| Look::Gone;
+        let others = std::slice::from_ref(&other);
+        assert_eq!(ask(Some(folder), others, &gone), None);
+
+        // What cannot be told keeps it: no folder, no list of programs, a drive that is not there.
+        assert_eq!(ask(None, others, &gone), Some(Refusal::Unsure));
+        assert_eq!(ask(Some(folder), &[], &gone), Some(Refusal::Unsure));
+        let away = |_: &Path| Look::Unknown;
+        assert_eq!(ask(Some(folder), others, &away), Some(Refusal::Unsure));
+
+        // Its folder stands, or the one around it.
+        let there = |_: &Path| Look::There;
+        assert_eq!(ask(Some(folder), others, &there), Some(Refusal::Sparse));
+        let around = |dir: &Path| {
+            if dir == folder {
+                Look::Gone
+            } else {
+                Look::There
+            }
+        };
+        assert_eq!(ask(Some(folder), others, &around), Some(Refusal::Sparse));
+
+        // An installed program claims it by its name, its folder, its command or its publisher.
+        let mut by_command = other.clone();
+        by_command.uninstall_string =
+            Some(r#""C:\Program Files\ExamplePad++\uninstall.exe""#.to_string());
+        for claimant in [
+            installed_program("ExamplePad++ (64-bit x64)", "Someone", r"D:\Tools\Pad"),
+            installed_program("Something", "Someone", r"C:\Program Files\ExamplePad++"),
+            installed_program("Something", "examplepad++", r"D:\Tools\Pad"),
+            by_command,
+        ] {
+            let programs = [other.clone(), claimant.clone()];
+            assert_eq!(
+                ask(Some(folder), &programs, &gone),
+                Some(Refusal::Sparse),
+                "{}",
+                claimant.display_name
+            );
+        }
     }
 
     #[test]

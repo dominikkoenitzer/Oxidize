@@ -166,6 +166,9 @@ pub struct Package {
     /// Registered with an external location: a sparse package that gives a
     /// normal program its identity. Such a package goes with the program.
     pub is_sparse: bool,
+    /// Of a sparse package: is the program it belongs to gone? None when that cannot be told, and for every other package.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_gone: Option<bool>,
     pub installed_path: Option<String>,
     /// Install date as `YYYY-MM-DD`.
     pub installed_date: Option<String>,
