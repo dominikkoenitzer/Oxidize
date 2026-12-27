@@ -3,9 +3,9 @@
 
 use serde::Serialize;
 
-use super::{NO_COMMAND, UNINSTALLER_MISSING};
+use super::{CLIENT_BROKEN, FOLDER_GONE, NO_COMMAND, UNINSTALLER_MISSING};
 
-/// Which of the three it is.
+/// Which of them it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {
@@ -15,6 +15,8 @@ pub enum FailureKind {
     Missing,
     /// Windows Installer no longer has the package it uninstalls from.
     InstallerCache,
+    /// The launcher it hands the job to does not start.
+    NotStarted,
 }
 
 /// Why the uninstaller did not do its work, as a kind and a plain sentence.
@@ -66,6 +68,14 @@ impl Failure {
     pub fn missing(why: &str) -> Option<Failure> {
         let sentence = if why == NO_COMMAND {
             "No uninstall command is recorded for this program.".to_string()
+        } else if why.starts_with(FOLDER_GONE) {
+            "The folder of this program is gone, so the launcher that would uninstall it was not opened."
+                .to_string()
+        } else if let Some(file) = why.strip_prefix(CLIENT_BROKEN) {
+            return Some(Failure {
+                kind: FailureKind::NotStarted,
+                why: format!("The launcher that uninstalls this program does not start{file}"),
+            });
         } else {
             let file = why.strip_prefix(UNINSTALLER_MISSING)?;
             format!("The uninstaller file is missing{file}")

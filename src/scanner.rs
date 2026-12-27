@@ -1532,7 +1532,7 @@ fn host_exe(base: &str) -> bool {
 
 /// Is this argument a link such as `steam://uninstall/431960`? A command
 /// that passes one hands the job to the client that owns the scheme.
-fn is_link(arg: &str) -> bool {
+pub(crate) fn is_link(arg: &str) -> bool {
     arg.split_once("://").is_some_and(|(scheme, _)| {
         scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             && scheme

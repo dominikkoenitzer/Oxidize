@@ -1587,7 +1587,9 @@ fn lead_text(name: &str, lead: &Lead) -> String {
 fn lead_status(name: &str, stands: Stands) -> String {
     let what = match stands.kind {
         uninstall::FailureKind::Failed => "the uninstaller failed",
-        uninstall::FailureKind::Missing => "the uninstaller is missing",
+        // Also a launcher that stayed closed; the line above the list says which.
+        uninstall::FailureKind::Missing => "the uninstaller is missing or was not opened",
+        uninstall::FailureKind::NotStarted => "the launcher that uninstalls it does not start",
         uninstall::FailureKind::InstallerCache => {
             "Windows Installer no longer has the file it needs"
         }

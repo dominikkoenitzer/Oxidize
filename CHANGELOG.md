@@ -12,6 +12,9 @@
   programs. An entry whose program is gone is shown as such and can be removed
   alone. A program on a drive that is not connected, or whose folder no entry
   names, counts as still there, and nothing of it is removed this way.
+- A game that its store's launcher uninstalls can be removed without that
+  launcher when the game's folder is gone or the launcher is missing or does
+  not start. For a game whose folder is gone the launcher is no longer opened.
 
 ## 0.2.24, 2026-12-27
 

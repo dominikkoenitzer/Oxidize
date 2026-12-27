@@ -19,6 +19,10 @@ use crate::{registry, system, util};
 pub const NEEDS_ADMIN: &str =
     "the uninstaller needs administrator rights. Add --elevate or use an elevated terminal.";
 pub const UNINSTALLER_MISSING: &str = "the uninstaller file is missing";
+/// Said where only a launcher would be opened for a program whose folder is gone.
+pub const FOLDER_GONE: &str = "the folder of this program is gone, so its launcher was not opened";
+/// Said of a launcher that Windows cannot start.
+pub const CLIENT_BROKEN: &str = "the launcher that uninstalls this program does not start";
 /// Said of an uninstaller on a drive that is not there: it is not missing.
 pub const OUT_OF_REACH: &str =
     "the uninstaller cannot be reached, as its drive may not be connected";
@@ -203,6 +207,16 @@ fn uninstaller_folders(program: &Program) -> Vec<std::path::PathBuf> {
                 .map(|l| std::path::PathBuf::from(&l.path)),
         )
         .collect()
+}
+
+/// Does the command only hand a link to a launcher, as a game of a store does? Then its file is the launcher's, and starting it removes nothing by itself.
+pub(crate) fn hands_over(plan: &UninstallPlan) -> bool {
+    plan.argv.iter().skip(1).any(|arg| {
+        let web = arg
+            .get(..4)
+            .is_some_and(|start| start.eq_ignore_ascii_case("http"));
+        !web && crate::scanner::is_link(arg)
+    })
 }
 
 /// The folders an uninstaller works in by its command alone, also where no install folder is recorded: its own folder and the one NSIS's `_?=` names; never a folder of Windows.
@@ -453,7 +467,7 @@ pub fn start(
         .stdin(stdin)
         .stdout(stdout)
         .spawn()
-        .map_err(|e| launch_error(e, exe))?;
+        .map_err(|e| launch_error(e, exe, hands_over(plan)))?;
     let mut started = Started {
         pid: Some(child.id()),
         running,
@@ -518,6 +532,15 @@ pub fn missing_program(plan: &UninstallPlan) -> Option<String> {
     if !Path::new(exe).is_absolute() {
         return None;
     }
+    // The launcher would open and could do nothing for a program that is not there.
+    let folder = plan
+        .program
+        .as_deref()
+        .filter(|_| hands_over(plan))
+        .and_then(crate::scanner::recorded_install_folder);
+    if let Some(dir) = folder.filter(|dir| system::is_missing(dir)) {
+        return Some(format!("{FOLDER_GONE}: {}", dir.display()));
+    }
     let disk = |p: &str| match std::fs::metadata(p) {
         Ok(m) if m.is_dir() => launch::Disk::Folder,
         Ok(_) => launch::Disk::File,
@@ -550,11 +573,13 @@ pub fn dry_run_refusal(plan: &UninstallPlan) -> Option<String> {
     launch::dry_run_refusal(missing_program(plan), || stop_for(plan).map(|stop| stop.0))
 }
 
-fn launch_error(e: std::io::Error, exe: &str) -> anyhow::Error {
+fn launch_error(e: std::io::Error, exe: &str, hands_over: bool) -> anyhow::Error {
     if e.raw_os_error() == Some(740) {
         anyhow::anyhow!(NEEDS_ADMIN)
     } else if e.kind() == std::io::ErrorKind::NotFound {
         Missing(format!("{UNINSTALLER_MISSING}: {exe}")).into()
+    } else if hands_over && e.kind() != std::io::ErrorKind::PermissionDenied {
+        Missing(format!("{CLIENT_BROKEN}: {exe}")).into()
     } else {
         anyhow::Error::new(e).context(format!("failed to launch {exe}"))
     }
@@ -929,6 +954,42 @@ mod tests {
             missing_program(&plan_for(&gone)),
             Some(format!("{UNINSTALLER_MISSING}: {gone}"))
         );
+    }
+
+    #[test]
+    fn a_launcher_is_not_opened_for_a_program_whose_folder_is_gone() {
+        let launcher = std::env::current_exe().unwrap();
+        let line = |arg: &str| format!("\"{}\" {arg}", launcher.display());
+        let gone = std::env::temp_dir().join("oxidize no such game");
+        let why = |arg: &str, folder: &Path| {
+            let mut p = program(&line(arg), None);
+            p.install_location = Some(folder.display().to_string());
+            missing_program(&plan(&p, false).unwrap())
+        };
+        let link = "launcher://uninstall/1";
+        let failure = Failure::missing(&why(link, &gone).expect("it stays closed")).unwrap();
+        assert_eq!(failure.kind, FailureKind::Missing);
+        assert!(failure.why.contains("was not opened"), "{}", failure.why);
+        // A game that is there still goes through its launcher.
+        assert_eq!(why(link, &std::env::temp_dir()), None);
+        // An uninstaller of its own runs also when the recorded folder is gone.
+        assert_eq!(why("/S", &gone), None);
+        assert_eq!(why("https://example.com/bye", &gone), None);
+    }
+
+    #[test]
+    fn a_launcher_that_does_not_start_leads_on() {
+        let kind = |code, hands_over| {
+            let e = std::io::Error::from_raw_os_error(code);
+            failure_of(&launch_error(e, "launcher.exe", hands_over)).map(|f| f.kind)
+        };
+        // 193: no program Windows can run.
+        assert_eq!(kind(193, true), Some(FailureKind::NotStarted));
+        assert_eq!(kind(193, false), None);
+        assert_eq!(kind(2, true), Some(FailureKind::Missing));
+        // Rights may be all it lacks.
+        assert_eq!(kind(5, true), None);
+        assert_eq!(kind(740, true), None);
     }
 
     #[test]

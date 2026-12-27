@@ -889,10 +889,18 @@ fn homes(program: &Program, target: &ScanTarget, plan: &UninstallPlan) -> Vec<Pa
         .is_none()
         .then(|| icon_folder(program, target))
         .flatten();
+    let command = crate::uninstall::command_folders(plan);
+    // The folder of a launcher says nothing of where the game is, and its icons may lie in there.
+    let launcher = if crate::uninstall::hands_over(plan) {
+        command.clone()
+    } else {
+        Vec::new()
+    };
     // Only what the entry itself records may lie in a shared place.
     let told = icon
         .into_iter()
-        .chain(crate::uninstall::command_folders(plan))
+        .chain(command)
+        .filter(|dir| !launcher.iter().any(|own| system::path_under(dir, own)))
         .filter(|dir| !in_installer_cache(dir));
     recorded
         .into_iter()
@@ -1810,6 +1818,52 @@ mod tests {
             remove_completely(&pc, &p, &target(), &msi, &opts);
             assert_eq!(*pc.installed.borrow(), stands || away);
             assert_eq!(paths(&pc.items.borrow()).contains(&DATA), away);
+        }
+    }
+
+    /// A game for all users that its store's launcher uninstalls.
+    fn game() -> (Program, UninstallPlan) {
+        let mut p = program(Hive::LocalMachine);
+        p.install_location = Some(r"D:\Games\Example Game".to_string());
+        p.display_icon = Some(r"C:\Launcher\icons\1.ico".to_string());
+        let mut link = plan(false);
+        link.argv = vec![
+            r"C:\Launcher\launcher.exe".to_string(),
+            "launcher://uninstall/1".to_string(),
+        ];
+        (p, link)
+    }
+
+    #[test]
+    fn the_folder_of_a_launcher_is_not_where_the_game_is() {
+        let (mut p, link) = game();
+        assert_eq!(
+            homes(&p, &target(), &link),
+            [Path::new(r"D:\Games\Example Game")]
+        );
+        p.install_location = None;
+        assert!(homes(&p, &target(), &link).is_empty());
+    }
+
+    #[test]
+    fn a_game_goes_without_its_launcher_and_stays_registered_while_it_stands() {
+        let (p, link) = game();
+        for stands in [false, true] {
+            let list = vec![entry(), dir(DATA, Confidence::High)];
+            let mut pc = FakePc::new(list.clone());
+            pc.uninstaller_gone = true;
+            pc.folder_unlisted = stands;
+            let first = remove_completely(&pc, &p, &target(), &link, &opts(Confidence::High));
+            assert!(!pc.calls().contains(&"uninstall".to_string()));
+            nothing_went(&pc);
+            assert_eq!(first.lead.expect("a list").program_gone, !stands);
+            let yes = Options {
+                shown: Some(list),
+                without_uninstaller: Some(FailureKind::Missing),
+                ..opts(Confidence::High)
+            };
+            remove_completely(&pc, &p, &target(), &link, &yes);
+            assert_eq!(*pc.installed.borrow(), stands);
         }
     }
 
