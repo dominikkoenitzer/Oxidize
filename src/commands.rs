@@ -2147,6 +2147,9 @@ fn uninstall_package(
         println!("{}", package_head(app));
         println!("  {}", term::dim(&package_command(app)));
         println!();
+        if app.program_gone == Some(true) {
+            println!("{}", packages::LEFT_BEHIND);
+        }
         println!("{STORE_APP_WARNING}");
     }
 
@@ -2375,7 +2378,10 @@ pub(crate) fn remove_package(
     before: &mut dyn FnMut() -> Result<()>,
 ) -> Result<RemovalOutcome> {
     let installed = store.list()?;
-    if let Err(reason) = package_guard(app, &installed) {
+    // As it is now: its program may have come back since it was shown.
+    let same = |p: &&Package| p.full_name.eq_ignore_ascii_case(&app.full_name);
+    let now = installed.iter().find(same).unwrap_or(app);
+    if let Err(reason) = package_guard(now, &installed) {
         bail!("{}", kept(app, &reason));
     }
     // Windows deletes the app's own data folder with it; the dry run reads the same stop.
@@ -5115,6 +5121,7 @@ mod tests {
             report: outcome(false).report,
             program_gone,
             place_known: true,
+            not_in: None,
         }
     }
 
@@ -5144,6 +5151,15 @@ mod tests {
         assert!(stands.contains("is still installed"), "{stands}");
         let [_, stands] = lead_lines("Example Player", &lead(true));
         assert!(stands.contains("are gone"), "{stands}");
+        let moved = complete::Lead {
+            not_in: Some(PathBuf::from(r"D:\Games\Example")),
+            ..lead(true)
+        };
+        let [_, stands] = lead_lines("Example", &moved);
+        assert_eq!(
+            stands,
+            r"Example is not in the folder its entry records, D:\Games\Example. If you moved it, uninstall it from its launcher."
+        );
         let nowhere = complete::Lead {
             place_known: false,
             ..lead(false)

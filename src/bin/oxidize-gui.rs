@@ -1753,6 +1753,9 @@ fn removal_log(outcome: &DeletionOutcome, dry_run: bool) -> Vec<String> {
 /// The log lines for a complete removal, in the order its steps ran.
 fn complete_log(name: &str, out: &Outcome, dry_run: bool) -> Vec<String> {
     let mut lines = Vec::new();
+    if dry_run && complete_error(out).is_some() {
+        return vec![complete_status(name, out, true)];
+    }
     if dry_run {
         if !out.would_close.is_empty() {
             lines.push(format!(
@@ -1844,6 +1847,8 @@ fn complete_status(name: &str, out: &Outcome, dry_run: bool) -> String {
     if let Some(stop) = out.would_stop.as_ref().filter(|_| dry_run) {
         // The protected list would keep the uninstaller from starting: the run's own sentence.
         format!("dry run: {stop}")
+    } else if let Some(e) = complete_error(out).filter(|_| dry_run) {
+        format!("dry run: {e}")
     } else if dry_run {
         format!(
             "dry run: {} of {name} would be removed",
@@ -5570,6 +5575,7 @@ mod tests {
             },
             program_gone,
             place_known: true,
+            not_in: None,
         }
     }
 
@@ -6779,6 +6785,13 @@ mod tests {
             lines.contains(&"dry run: 1 item would be removed".to_string()),
             "{lines:?}"
         );
+        // One that stopped says why instead of counting nothing.
+        let mut stopped = finished(None);
+        stopped.error = Some(complete::DRIVE_AWAY.to_string());
+        let said = format!("dry run: {}", complete::DRIVE_AWAY);
+        assert_eq!(complete_status("Example Player", &stopped, true), said);
+        assert_eq!(complete_log("Example Player", &stopped, true), [said]);
+
         out.verdict.nothing_left = false;
         out.verdict.remaining = vec![item];
         assert_eq!(

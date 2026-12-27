@@ -15,7 +15,7 @@
 mod machine;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Result};
@@ -61,6 +61,8 @@ pub trait Inspect: Send + Sync {
     fn machine_dirs(&self) -> Vec<PathBuf>;
     /// Why the protected list would keep the uninstaller of `plan` from starting, read now as the run reads it; `starts` is false where the run would not start it.
     fn uninstaller_stop(&self, plan: &UninstallPlan, starts: bool) -> Option<String>;
+    /// Is the folder on a drive that is not there now?
+    fn away(&self, dir: &Path) -> bool;
     /// Why the protected list or a person's documents would keep the Store app from being removed, read now as its removal reads it.
     fn package_stop(&self, app: &Package) -> Option<String>;
 }
@@ -286,7 +288,7 @@ enum PlanStep {
         vendor: VendorStep,
         target: ScanTarget,
         leftovers: Vec<Leftover>,
-        /// Why the protected list would keep the uninstaller from starting, read when planned; applying looks again.
+        /// Why the protected list would keep the uninstaller from starting, or why nothing goes without it, read when planned; applying looks again.
         would_stop: Option<String>,
     },
     /// Remove the Store app, then the leftovers listed.
@@ -374,7 +376,13 @@ fn make_plan(m: &dyn Inspect, p: &PlanParams) -> Result<RemovalPlan> {
                         &leftovers,
                         &machine_dirs,
                     );
-                    let would_stop = m.uninstaller_stop(&plan, vendor.runs());
+                    let away = !vendor.runs() && on_absent_drive(m, &program, &target, &plan);
+                    // Nothing goes then, so nothing is listed to go.
+                    let (leftovers, would_stop) = if away {
+                        (Vec::new(), Some(complete::DRIVE_AWAY.to_string()))
+                    } else {
+                        (leftovers, m.uninstaller_stop(&plan, vendor.runs()))
+                    };
                     PlanStep::Program {
                         leftovers,
                         program: Box::new(program),
@@ -457,6 +465,16 @@ fn vendor_step(
         silent: complete::runs_silently(program, plan),
         reason: "its uninstall entry was not found".to_string(),
     }
+}
+
+/// Is the program's own folder on a drive that is not there?
+fn on_absent_drive(
+    m: &dyn Inspect,
+    program: &Program,
+    target: &ScanTarget,
+    plan: &UninstallPlan,
+) -> bool {
+    complete::on_absent_drive(program, target, plan, &|dir| m.away(dir))
 }
 
 /// Whether the program is still in the Uninstall list.
@@ -593,6 +611,8 @@ fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
                     "uninstaller": commands::package_command(app),
                     "warning": commands::STORE_APP_WARNING,
                     "would_stop": would_stop,
+                    // Its program is gone, so it goes as a leftover.
+                    "note": (app.program_gone == Some(true)).then_some(crate::packages::LEFT_BEHIND),
                 }),
                 PlanStep::Leftovers { name, .. } => json!({
                     "kind": "leftovers",
@@ -750,12 +770,23 @@ fn apply_step(
             vendor,
             target,
             leftovers,
-            ..
+            would_stop,
         } => {
             out["kind"] = json!("program");
-            let closed = close_running(m, r, target, leftovers);
+            // Without its uninstaller nobody else would notice that its drive is not there, then or now.
+            let away = !vendor.runs()
+                && registered(m, program)
+                && (would_stop.is_some() || on_absent_drive(m, program, target, uninstaller));
+            let closed = if away {
+                Vec::new()
+            } else {
+                close_running(m, r, target, leftovers)
+            };
             out["closed"] = json!(closed);
-            if let Some(e) = complete::still_running(&closed) {
+            if away {
+                out["still_installed"] = json!(true);
+                Err(anyhow!(complete::DRIVE_AWAY))
+            } else if let Some(e) = complete::still_running(&closed) {
                 Err(anyhow!(e))
             } else if !registered(m, program) {
                 out["uninstaller"] = json!("not started, no longer registered");
@@ -1150,6 +1181,8 @@ mod tests {
         seen: Option<Arc<Recorder>>,
         /// What the protected list says about every uninstaller that would start.
         stop: Option<String>,
+        /// The drive that is not there.
+        away: Option<PathBuf>,
     }
 
     impl FakePc {
@@ -1214,6 +1247,7 @@ mod tests {
             found,
             seen: None,
             stop: None,
+            away: None,
         }
     }
 
@@ -1232,6 +1266,7 @@ mod tests {
         fn target(&self, program: &Program) -> ScanTarget {
             let mut t = scanner::name_target(&program.display_name, program.publisher.as_deref());
             t.registry = Some((program.registry_key.clone(), program.source));
+            t.install_location = scanner::recorded_install_folder(program);
             t
         }
         fn target_by_name(&self, name: &str, publisher: Option<&str>) -> ScanTarget {
@@ -1316,6 +1351,11 @@ mod tests {
         }
         fn uninstaller_stop(&self, _plan: &UninstallPlan, starts: bool) -> Option<String> {
             starts.then(|| self.stop.clone()).flatten()
+        }
+        fn away(&self, dir: &Path) -> bool {
+            self.away
+                .as_ref()
+                .is_some_and(|drive| dir.starts_with(drive))
         }
         fn package_stop(&self, _app: &Package) -> Option<String> {
             self.stop.clone()
@@ -2127,6 +2167,42 @@ mod tests {
         let untouched = result["untouched"].as_array().unwrap();
         assert_eq!(untouched.len(), 1, "{result}");
         assert_eq!(untouched[0]["program"]["display_name"], "Notes", "{result}");
+    }
+
+    #[tokio::test]
+    async fn a_program_on_a_drive_that_is_not_there_loses_nothing() {
+        // The drive is not there when planned, or goes before the plan is carried out.
+        for (planned_away, applied_away) in [(true, true), (false, true), (false, false)] {
+            let on_drive = |away: bool| {
+                let mut pc = pc();
+                pc.programs[0].install_location = Some(r"E:\Apps\Example Player".to_string());
+                pc.away = away.then(|| PathBuf::from(r"E:\"));
+                pc
+            };
+            let asked = serde_json::from_value(json!({ "programs": ["Example Player"] })).unwrap();
+            let plan = make_plan(&on_drive(planned_away), &asked).unwrap();
+            let shown = plan_json("1", &plan, &on_drive(planned_away));
+            let step = &shown["steps"][0];
+            assert_eq!(step["uninstaller_step"]["action"], "skip", "{step}");
+            if planned_away {
+                assert_eq!(step["would_stop"], complete::DRIVE_AWAY);
+                assert_eq!(step["leftovers"], json!([]));
+            }
+
+            let recorder = Arc::new(Recorder::default());
+            let mut machine = on_drive(applied_away);
+            machine.seen = Some(recorder.clone());
+            let done = apply(&machine, recorder.as_ref(), "1", &plan, Vec::new());
+            let step = &done["steps"][0];
+            if applied_away {
+                assert!(recorder.calls().is_empty(), "{:?}", recorder.calls());
+                assert_eq!(step["error"], complete::DRIVE_AWAY);
+                assert_eq!(step["failed"], true);
+                assert_eq!(step["still_installed"], true);
+            } else {
+                assert_eq!(step["still_installed"], false, "{step}");
+            }
+        }
     }
 
     #[tokio::test]

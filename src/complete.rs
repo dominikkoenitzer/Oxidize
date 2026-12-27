@@ -417,12 +417,20 @@ pub struct Lead {
     pub program_gone: bool,
     /// Its entry names a folder it is in. Without one the program counts as standing, and nothing of the list can go.
     pub place_known: bool,
+    /// The folder its entry records, where a launcher would uninstall it and the folder is gone: the program may stand elsewhere.
+    pub not_in: Option<PathBuf>,
 }
 
 impl Lead {
     /// How the program stands, for the line above its list.
     pub fn stands(&self, name: &str) -> String {
-        if self.program_gone {
+        if let Some(dir) = self.not_in.as_ref().filter(|_| self.program_gone) {
+            format!(
+                "{name} is not in the folder its entry records, {}. \
+                 If you moved it, uninstall it from its launcher.",
+                dir.display()
+            )
+        } else if self.program_gone {
             format!("The files of {name} are gone. What is left of it is listed here.")
         } else if self.place_known {
             format!("{name} is still installed. What it has on this PC is listed here.")
@@ -501,7 +509,7 @@ const THERE_AGAIN: &str =
     "The uninstaller is there again, so nothing was removed. Uninstall the program with it.";
 
 /// Why nothing is offered or removed while the program's own drive is not there.
-const DRIVE_AWAY: &str = "The folder of this program cannot be reached, as its drive may not be connected. Nothing was removed.";
+pub const DRIVE_AWAY: &str = "The folder of this program cannot be reached, as its drive may not be connected. Nothing was removed.";
 
 /// Why a list is not taken when the entry names no folder of the program.
 const PLACE_UNKNOWN: &str = "Where this program is installed is not recorded, so it counts as still installed. Nothing was removed.";
@@ -561,8 +569,10 @@ pub fn remove_completely(
         // By all that is there now, not only by what the list had.
         vendor_step(program, plan, target, &whole.items, &pc.machine_dirs())
     };
+    // Without its uninstaller nobody else would notice that its drive is not there.
+    let away = registered && !vendor.runs() && is_away(pc, program, target, plan);
     // One that cannot start is told as missing, not as about to run.
-    if !vendor.runs() || pc.uninstaller_missing(plan).is_none() {
+    if !away && (!vendor.runs() || pc.uninstaller_missing(plan).is_none()) {
         pc.decided(&vendor);
     }
     let mut out = Outcome {
@@ -599,7 +609,7 @@ pub fn remove_completely(
         {
             Some(THERE_AGAIN)
         }
-        Some(_) if is_away(pc, program, target, plan) => Some(DRIVE_AWAY),
+        _ if away => Some(DRIVE_AWAY),
         Some(_) if homes(program, target, plan).is_empty() => Some(PLACE_UNKNOWN),
         _ => None,
     };
@@ -843,6 +853,10 @@ pub fn lead_on(
         report,
         program_gone,
         place_known: !homes.is_empty(),
+        not_in: homes
+            .first()
+            .filter(|_| program_gone && crate::uninstall::hands_over(plan))
+            .cloned(),
     })
 }
 
@@ -925,7 +939,17 @@ fn names_bare(plan: &UninstallPlan) -> bool {
 
 /// Is a folder of the program on a drive that is not there? Then nobody can say whether it still stands.
 fn is_away(pc: &dyn Pc, program: &Program, target: &ScanTarget, plan: &UninstallPlan) -> bool {
-    homes(program, target, plan).iter().any(|dir| pc.away(dir))
+    on_absent_drive(program, target, plan, &|dir| pc.away(dir))
+}
+
+/// [`is_away`] for a caller with its own view of the disk.
+pub fn on_absent_drive(
+    program: &Program,
+    target: &ScanTarget,
+    plan: &UninstallPlan,
+    away: &dyn Fn(&Path) -> bool,
+) -> bool {
+    homes(program, target, plan).iter().any(|dir| away(dir))
 }
 
 /// Does the list still hold the program's own folder?
@@ -1753,6 +1777,41 @@ mod tests {
     }
 
     #[test]
+    fn a_program_of_this_user_on_a_drive_that_is_not_there_loses_nothing() {
+        for dry_run in [false, true] {
+            let mut pc = FakePc::new(per_user_footprint());
+            pc.dry_run = dry_run;
+            pc.away = true;
+            let opts = Options {
+                dry_run,
+                ..opts(Confidence::High)
+            };
+            let p = program(Hive::CurrentUser);
+            let run = |pc: &FakePc| remove_completely(pc, &p, &target(), &plan(false), &opts);
+            let out = run(&pc);
+            assert_eq!(out.error.as_deref(), Some(DRIVE_AWAY), "{out:?}");
+            assert!(out.selected.is_empty() && out.lead.is_none());
+            assert!(out.verdict.still_installed && !out.complete());
+            nothing_went(&pc);
+            // With the drive there it goes as before.
+            pc.away = false;
+            let out = run(&pc);
+            assert_eq!(out.error, None);
+            assert_eq!(out.selected.len(), 2);
+        }
+    }
+
+    #[test]
+    fn an_uninstaller_that_works_runs_whatever_its_drive_says() {
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.away = true;
+        let p = program(Hive::LocalMachine);
+        let opts = opts(Confidence::High);
+        let out = remove_completely(&pc, &p, &target(), &plan(false), &opts);
+        assert!(pc.calls().contains(&"uninstall".to_string()), "{out:?}");
+    }
+
+    #[test]
     fn a_program_whose_folder_is_only_a_guess_stays_registered() {
         let home = per_user_footprint()[1].clone();
         let guess = dir(&home.path, Confidence::Medium);
@@ -2057,6 +2116,39 @@ mod tests {
         assert_eq!(paths(&out.selected), [entry().path]);
         assert!(!out.verdict.still_installed, "{out:?}");
         assert_eq!(paths(&pc.items.borrow()), [DATA]);
+    }
+
+    #[test]
+    fn a_game_whose_folder_and_launcher_are_gone_goes_with_its_service_and_rules() {
+        let service = Leftover::service(
+            "Example Player Service".to_string(),
+            r"C:\Windows\SysWOW64\exampleservice32.exe",
+            Confidence::High,
+            "named after the program",
+        );
+        let mut pc = FakePc::new(vec![entry(), service.clone()]);
+        pc.uninstaller_gone = true;
+        let p = program(Hive::LocalMachine);
+        let mut link = plan(false);
+        link.argv = vec![
+            r"C:\Launcher\launcher.exe".to_string(),
+            "launcher://uninstall/42".to_string(),
+        ];
+        let first = remove_completely(&pc, &p, &target(), &link, &opts(Confidence::High));
+        nothing_went(&pc);
+        let lead = first.lead.expect("a list");
+        assert!(lead.program_gone);
+        let stands = lead.stands("Example Player");
+        assert!(stands.contains("If you moved it"), "{stands}");
+        assert_eq!(paths(&lead.report.items).len(), 2);
+        let again = Options {
+            shown: Some(lead.report.items),
+            without_uninstaller: Some(FailureKind::Missing),
+            ..opts(Confidence::High)
+        };
+        let out = remove_completely(&pc, &p, &target(), &link, &again);
+        assert!(!out.verdict.still_installed, "{out:?}");
+        assert!(pc.items.borrow().is_empty());
     }
 
     #[test]

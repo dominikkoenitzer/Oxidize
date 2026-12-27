@@ -1,7 +1,7 @@
 //! What `oxidize mcp` works on: this PC, read through the engine, and the
 //! engine's removal path for a plan the user approved.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -77,6 +77,10 @@ impl Inspect for ThisPc {
 
     fn uninstaller_stop(&self, plan: &UninstallPlan, starts: bool) -> Option<String> {
         uninstall::dry_run_stop(plan, starts).map(|stop| stop.0)
+    }
+
+    fn away(&self, dir: &Path) -> bool {
+        system::out_of_reach(dir)
     }
 
     fn package_stop(&self, app: &Package) -> Option<String> {
