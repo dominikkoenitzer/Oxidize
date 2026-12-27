@@ -198,11 +198,11 @@
     }
   },
   "new": {
-    "version": "0.2.25",
+    "version": "0.2.26",
     "items": [
-      "When a program's own uninstaller fails or is missing, Oxidize says why, lists what the program has on the PC and asks before anything goes.",
-      "A program whose drive is not connected keeps its entry and its settings.",
-      "A game can be removed without its store's launcher once its folder is gone or the launcher is missing."
+      "Services of Windows with a name like the program's are left alone. A program's own service that Windows runs for it is still found.",
+      "If you moved a program by hand, Oxidize names the missing folder before anything goes.",
+      "An assistant's plan says why when a program's uninstaller cannot start, and removes nothing then."
     ]
   },
   "requirements": [

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.26, 2026-12-27
 
 - A service of Windows with a file of its own in the Windows folder is no
   longer listed for a program with a similar name: Oxidize leaves out every
