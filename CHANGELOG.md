@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.25, 2026-12-27
 
 - When a program needs its own uninstaller and that fails, its file is gone or
   Windows Installer no longer has what it needs, the run no longer ends there.

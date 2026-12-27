@@ -198,11 +198,11 @@
     }
   },
   "new": {
-    "version": "0.2.24",
+    "version": "0.2.25",
     "items": [
-      "Oxidize is stricter about what it removes by itself. What is found by its name alone waits for you, and a folder that shares only a part of the name is rated low.",
-      "Folders on your protected list are now kept by every removal, not only by a cleaning.",
-      "Office documents, photos, films and sound in a program's data folder stay unless you say yes to them."
+      "When a program's own uninstaller fails or is missing, Oxidize says why, lists what the program has on the PC and asks before anything goes.",
+      "A program whose drive is not connected keeps its entry and its settings.",
+      "A game can be removed without its store's launcher once its folder is gone or the launcher is missing."
     ]
   },
   "requirements": [
