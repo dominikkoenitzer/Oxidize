@@ -415,7 +415,7 @@ pub struct Lead {
     pub report: ScanReport,
     /// Its files are gone; what is left is its entry and what it left behind.
     pub program_gone: bool,
-    /// Its entry names a folder it is in, so whether it still stands can be told.
+    /// Its entry names a folder it is in. Without one the program counts as standing, and nothing of the list can go.
     pub place_known: bool,
 }
 
@@ -428,9 +428,8 @@ impl Lead {
             format!("{name} is still installed. What it has on this PC is listed here.")
         } else {
             format!(
-                "Where {name} is installed is not recorded, so its entry in the list of installed \
-                 programs can go even if the program is still there. What it has on this PC is \
-                 listed here."
+                "Where {name} is installed is not recorded, so it counts as still installed: \
+                 what it has on this PC is listed here, and Oxidize removes none of it."
             )
         }
     }
@@ -503,6 +502,9 @@ const THERE_AGAIN: &str =
 
 /// Why nothing is offered or removed while the program's own drive is not there.
 const DRIVE_AWAY: &str = "The folder of this program cannot be reached, as its drive may not be connected. Nothing was removed.";
+
+/// Why a list is not taken when the entry names no folder of the program.
+const PLACE_UNKNOWN: &str = "Where this program is installed is not recorded, so it counts as still installed. Nothing was removed.";
 
 /// Why a dry run stops when the removal under it would really remove.
 const NOT_A_DRY_RUN: &str = "Nothing was removed: this dry run was set up to remove for real.";
@@ -598,6 +600,7 @@ pub fn remove_completely(
             Some(THERE_AGAIN)
         }
         Some(_) if is_away(pc, program, target, plan) => Some(DRIVE_AWAY),
+        Some(_) if homes(program, target, plan).is_empty() => Some(PLACE_UNKNOWN),
         _ => None,
     };
     if let Some(why) = changed {
@@ -892,17 +895,16 @@ fn is_away(pc: &dyn Pc, program: &Program, target: &ScanTarget, plan: &Uninstall
     homes(program, target, plan).iter().any(|dir| pc.away(dir))
 }
 
-/// Does the list still hold the program's own folder? Where none is known, any folder that is likely its own counts.
+/// Does the list still hold the program's own folder?
 fn holds_program(items: &[Leftover], homes: &[PathBuf]) -> bool {
     items
         .iter()
         .filter(|l| l.kind == LeftoverKind::Directory && l.confidence <= Confidence::Medium)
         .any(|l| {
             let dir = Path::new(&l.path);
-            homes.is_empty()
-                || homes
-                    .iter()
-                    .any(|home| system::path_under(home, dir) || system::path_under(dir, home))
+            homes
+                .iter()
+                .any(|home| system::path_under(home, dir) || system::path_under(dir, home))
         })
 }
 
@@ -1737,20 +1739,26 @@ mod tests {
     }
 
     #[test]
-    fn a_program_with_no_known_folder_stays_registered_while_a_likely_one_is_there() {
+    fn nothing_goes_of_a_program_whose_folder_nobody_recorded() {
         let mut p = program(Hive::CurrentUser);
         p.install_location = None;
         let none = UninstallPlan::without_command(&p);
-        for (left, stays) in [(Confidence::Medium, true), (Confidence::Low, false)] {
-            let mut pc = FakePc::new(vec![entry(), dir(DATA, left)]);
+        for kind in [FailureKind::Missing, FailureKind::Failed] {
+            let list = vec![entry(), dir(DATA, Confidence::High)];
+            let mut pc = FakePc::new(list.clone());
             pc.uninstaller_gone = true;
+            let first = remove_completely(&pc, &p, &target(), &none, &opts(Confidence::High));
+            let lead = first.lead.expect("the list is shown");
+            assert!(!lead.place_known && !lead.program_gone);
+            assert_eq!(paths(&lead.report.items), paths(&list));
             let opts = Options {
-                shown: Some(vec![entry()]),
-                without_uninstaller: Some(FailureKind::Missing),
+                shown: Some(list),
+                without_uninstaller: Some(kind),
                 ..opts(Confidence::High)
             };
-            remove_completely(&pc, &p, &target(), &none, &opts);
-            assert_eq!(*pc.installed.borrow(), stays);
+            let out = remove_completely(&pc, &p, &target(), &none, &opts);
+            assert_eq!(out.error.as_deref(), Some(PLACE_UNKNOWN));
+            nothing_went(&pc);
         }
     }
 
@@ -1799,8 +1807,7 @@ mod tests {
     #[test]
     fn an_uninstaller_named_without_a_folder_is_not_said_to_be_there_again() {
         let pc = FakePc::new(vec![entry()]);
-        let mut p = program(Hive::CurrentUser);
-        p.install_location = None;
+        let p = program(Hive::CurrentUser);
         let mut bare = plan(false);
         bare.argv = vec!["uninst.exe".to_string()];
         let opts = Options {

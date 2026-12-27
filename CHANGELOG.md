@@ -10,8 +10,8 @@
   counts as one whose uninstaller is missing.
 - A program that is still there after that stays in the list of installed
   programs. An entry whose program is gone is shown as such and can be removed
-  alone. One on a drive that is not connected is not called gone, and nothing
-  of it is offered.
+  alone. A program on a drive that is not connected, or whose folder no entry
+  names, counts as still there, and nothing of it is removed this way.
 
 ## 0.2.24, 2026-12-27
 

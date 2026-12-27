@@ -1483,6 +1483,9 @@ fn show_lead(name: &str, lead: &complete::Lead, shown: &[Leftover], g: &Global) 
         items: shown.to_vec(),
         ..lead.report.clone()
     });
+    if !lead.place_known {
+        return false;
+    }
     if shown.is_empty() || !lead_asks(g) {
         println!();
         term::info(if g.dry_run {
@@ -1588,6 +1591,7 @@ fn lead_json(lead: &complete::Lead) -> serde_json::Value {
         "kind": lead.why.kind,
         "why": lead.why.why,
         "program_gone": lead.program_gone,
+        "place_known": lead.place_known,
         "items": lead.report.items,
     })
 }
@@ -5145,10 +5149,7 @@ mod tests {
             ..lead(false)
         };
         let [_, stands] = lead_lines("Example Player", &nowhere);
-        assert!(
-            stands.contains("can go even if the program is still there"),
-            "{stands}"
-        );
+        assert!(stands.contains("removes none of it"), "{stands}");
 
         let ask = |gone, backup| lead_question("Example Player", 2, &lead(gone), backup);
         assert_eq!(
@@ -5172,6 +5173,7 @@ mod tests {
         let failed = &j["uninstaller_failed"];
         assert_eq!(failed["kind"], "missing");
         assert_eq!(failed["program_gone"], false);
+        assert_eq!(failed["place_known"], true);
         assert_eq!(
             failed["items"][0]["path"],
             r"C:\Users\me\AppData\Local\ExamplePlayer"

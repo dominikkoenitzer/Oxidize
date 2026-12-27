@@ -163,15 +163,16 @@ program is still registered, `oxidize uninstall` lists what the program has and
 asks whether to remove the items at the chosen level without its uninstaller.
 Enter means no, and neither `--yes` nor `--json` answers it. The program's own
 entry goes last, and only when its folder is gone. Where its entry names no
-folder at all, that cannot be told: the list says so, and the entry goes with
-the yes. While the drive of the program is not connected, the run ends with an
-error and lists nothing. A program with no uninstall command always gets this
-question; one that Oxidize removes without its uninstaller (see
-`uninstaller_step`) does not, as nothing is run for it. A program installed for
-all users whose uninstaller ended with an error needs an elevated terminal
-first, since that may be all it lacked. With `--json` the list stands in
-`uninstaller_failed`: `kind` (`failed`, `missing` or `installer_cache`), `why`,
-`program_gone` and `items`.
+folder at all, the program counts as still installed: the list is shown, and
+nothing of it can go. While the drive of the program is not connected, the run
+ends with an error and lists nothing. A program with no uninstall command never
+goes without this question; one that Oxidize removes without its uninstaller
+(see `uninstaller_step`) does not, as nothing is run for it. A program
+installed for all users whose uninstaller ended with an error needs an elevated
+terminal first, since that may be all it lacked. With `--json` the list stands
+in `uninstaller_failed`: `kind` (`failed`, `missing` or `installer_cache`),
+`why`, `program_gone`, `place_known` (false when no folder of the program is
+recorded) and `items`.
 
 `oxidize uninstall <program> --yes --json` prints `nothing_left`,
 `still_installed`, `remaining` (what the second scan still found, with

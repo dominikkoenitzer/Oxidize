@@ -226,11 +226,12 @@ enum Confirm {
     Traces(String),
 }
 
-/// How a program whose uninstaller failed stands: why it failed, and whether its files are gone.
+/// How a program whose uninstaller failed stands: why it failed, whether its files are gone, and whether anything of its list can go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stands {
     kind: uninstall::FailureKind,
     gone: bool,
+    removable: bool,
 }
 
 /// The last complete removal, shown for its program until the user moves on.
@@ -790,6 +791,7 @@ impl OxidizeApp {
         let stands = Stands {
             kind: lead.why.kind,
             gone: lead.program_gone,
+            removable: lead.place_known,
         };
         self.complete = None;
         self.log.push(lead.why.why.clone());
@@ -801,7 +803,7 @@ impl OxidizeApp {
         self.checked = lead
             .report
             .all()
-            .map(|l| l.confidence == Confidence::High && l.protected.is_none())
+            .map(|l| stands.removable && l.confidence == Confidence::High && l.protected.is_none())
             .collect();
         self.say_part(lead.report.machine_only);
         self.scan_for = Some(pick(program));
@@ -2676,7 +2678,9 @@ impl OxidizeApp {
                 let belongs = self.scan_for.as_deref() == Some(pick(&program).as_str());
                 match (&scan, belongs) {
                     (Some(report), true) => {
-                        let led = led.as_ref().map(|(why, _)| why.as_str());
+                        let led = led
+                            .as_ref()
+                            .map(|(why, stands)| (why.as_str(), stands.removable));
                         scan_results(
                             ui,
                             t,
@@ -2817,12 +2821,12 @@ fn scan_results(
     ui: &mut egui::Ui,
     t: &Tint,
     program: &Program,
-    (report, led): (&ScanReport, Option<&str>),
+    (report, led): (&ScanReport, Option<(&str, bool)>),
     checked: &mut [bool],
     dry_run: bool,
     action: &mut Option<Action>,
 ) {
-    let above = led.or(report
+    let above = led.map(|(why, _)| why).or(report
         .installed
         .then_some("Still installed. These items are its current footprint, not leftovers."));
     if let Some(above) = above {
@@ -2864,7 +2868,7 @@ fn scan_results(
     let full = egui::vec2(ui.available_width(), 30.0);
     if ui
         .add_enabled(
-            n_checked > 0 && (!report.installed || led.is_some()),
+            n_checked > 0 && led.map_or(!report.installed, |(_, removable)| removable),
             danger_button(t, &remove_label).min_size(full),
         )
         .clicked()
@@ -5597,6 +5601,23 @@ mod tests {
     }
 
     #[test]
+    fn a_list_of_a_program_whose_folder_nobody_recorded_is_only_shown() {
+        let ctx = egui::Context::default();
+        let mut app = led_app(&ctx, false);
+        let lead = Lead {
+            place_known: false,
+            ..example_lead(false)
+        };
+        app.show_lead(&example_program(), lead);
+        assert_eq!(app.checked, [false, false, false]);
+        let (above, stands) = app.led.as_ref().expect("the reason stands above the list");
+        assert!(
+            above.contains("is not recorded") && !stands.removable,
+            "{above}"
+        );
+    }
+
+    #[test]
     fn a_complete_removal_whose_uninstaller_failed_shows_that_list_too() {
         for dry_run in [false, true] {
             let ctx = egui::Context::default();
@@ -5676,7 +5697,11 @@ mod tests {
     #[test]
     fn a_standing_program_is_removable_from_the_list_only_when_its_uninstaller_failed() {
         let report = example_lead(false).report;
-        for (led, works) in [(None, false), (Some("The uninstaller failed."), true)] {
+        for (led, works) in [
+            (None, false),
+            (Some(("The uninstaller failed.", true)), true),
+            (Some(("Where it is is not recorded.", false)), false),
+        ] {
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
             let mut checked = [true, false, false];
