@@ -143,6 +143,12 @@ mod tests {
         ] {
             assert_eq!(place(value), expected, "{value}");
         }
+        // A variable of this user's own, which the service does not have.
+        let own = format!("OXIDIZE_CACHE_TEST_{}", std::process::id());
+        std::env::set_var(&own, r"D:\Mine");
+        let mine = place(&format!("%{own}%"));
+        std::env::remove_var(&own);
+        assert_eq!(mine, Some(Place::Unclear));
         assert_eq!(Moved::No.place(), None);
         assert_eq!(Moved::Unread.place(), Some(Place::Unclear));
         // The one variable the documentation names.
