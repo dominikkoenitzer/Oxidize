@@ -19,6 +19,9 @@ use crate::{registry, system, util};
 pub const NEEDS_ADMIN: &str =
     "the uninstaller needs administrator rights. Add --elevate or use an elevated terminal.";
 pub const UNINSTALLER_MISSING: &str = "the uninstaller file is missing";
+/// Said of an uninstaller on a drive that is not there: it is not missing.
+pub const OUT_OF_REACH: &str =
+    "the uninstaller cannot be reached, as its drive may not be connected";
 /// Neither the uninstall command nor its quiet variant is recorded.
 pub const NO_COMMAND: &str = "no uninstall command recorded for this program";
 /// A quoted program that is there, but no kind of file Oxidize starts.
@@ -524,6 +527,9 @@ pub fn missing_program(plan: &UninstallPlan) -> Option<String> {
     let read_whole = util::program_prefix_end(exe) == Some(exe.len());
     match launch::launch(exe, plan.quoted, read_whole, disk) {
         launch::Launch::Start => None,
+        launch::Launch::Missing if system::out_of_reach(Path::new(exe)) => {
+            Some(format!("{OUT_OF_REACH}: {exe}"))
+        }
         launch::Launch::Missing => Some(format!("{UNINSTALLER_MISSING}: {exe}")),
         launch::Launch::OtherKind => Some(format!("{NOT_STARTED}: {exe}")),
         launch::Launch::Unreadable => Some(format!("{UNREADABLE} {}", plan.argv.join(" "))),
@@ -923,6 +929,17 @@ mod tests {
             missing_program(&plan_for(&gone)),
             Some(format!("{UNINSTALLER_MISSING}: {gone}"))
         );
+    }
+
+    #[test]
+    fn an_uninstaller_on_a_drive_that_is_not_there_is_not_missing() {
+        let Some(letter) = ('D'..='Z').find(|l| !Path::new(&format!(r"{l}:\")).exists()) else {
+            return;
+        };
+        let p = program(&format!("\"{letter}:\\Example\\uninstall.exe\""), None);
+        let why = missing_program(&plan(&p, false).unwrap()).expect("a reason not to start");
+        assert!(why.starts_with(OUT_OF_REACH), "{why}");
+        assert_eq!(Failure::missing(&why), None);
     }
 
     #[test]

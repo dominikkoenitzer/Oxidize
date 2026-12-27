@@ -2,15 +2,16 @@
 
 ## Unreleased
 
-- When a program's own uninstaller fails, its file is gone or Windows Installer
-  no longer has what it needs, the run no longer ends there. Oxidize says which
-  of these it is and lists what the program has on the PC, with the usual
-  confidence. A question of its own asks before anything goes; `--yes` and
-  `--json` never answer it. A program with no uninstall command counts as one
-  whose uninstaller is missing.
+- When a program needs its own uninstaller and that fails, its file is gone or
+  Windows Installer no longer has what it needs, the run no longer ends there.
+  Oxidize says which of these it is and lists what the program has on the PC,
+  with the usual confidence. A question of its own asks before anything goes;
+  `--yes` and `--json` never answer it. A program with no uninstall command
+  counts as one whose uninstaller is missing.
 - A program that is still there after that stays in the list of installed
   programs. An entry whose program is gone is shown as such and can be removed
-  alone.
+  alone. One on a drive that is not connected is not called gone, and nothing
+  of it is offered.
 
 ## 0.2.24, 2026-12-27
 

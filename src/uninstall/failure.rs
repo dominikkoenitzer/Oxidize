@@ -50,9 +50,15 @@ impl Failure {
                 ),
             });
         }
+        // Many uninstallers end with 1 when Cancel is pressed.
+        let what = if code == 1 && !is_msi {
+            "failed or was cancelled"
+        } else {
+            "failed"
+        };
         Some(Failure {
             kind: FailureKind::Failed,
-            why: format!("The uninstaller failed: it {said}."),
+            why: format!("The uninstaller {what}: it {said}."),
         })
     }
 
@@ -108,6 +114,17 @@ mod tests {
     }
 
     #[test]
+    fn a_code_many_uninstallers_end_a_cancel_with_is_not_called_a_failure_alone() {
+        let why = |code, is_msi| Failure::of_exit(Some(code), is_msi, "ended").unwrap().why;
+        assert_eq!(
+            why(1, false),
+            "The uninstaller failed or was cancelled: it ended."
+        );
+        assert_eq!(why(2, false), "The uninstaller failed: it ended.");
+        assert_eq!(why(1, true), "The uninstaller failed: it ended.");
+    }
+
+    #[test]
     fn a_finished_cancelled_or_barred_uninstaller_has_not_failed() {
         for code in [0, 3010, 1641, 1602, 1223, 1618, -1073741510] {
             for is_msi in [false, true] {
@@ -130,7 +147,11 @@ mod tests {
             failure.why,
             r"The uninstaller file is missing: C:\Example\uninstall.exe"
         );
-        for stop in [super::super::NOT_STARTED, super::super::UNREADABLE] {
+        for stop in [
+            super::super::NOT_STARTED,
+            super::super::UNREADABLE,
+            super::super::OUT_OF_REACH,
+        ] {
             assert_eq!(Failure::missing(&format!("{stop}: x")), None);
         }
         let listed = super::super::ProtectedStop("listed".to_string());

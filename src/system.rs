@@ -352,6 +352,11 @@ pub fn is_missing(p: &Path) -> bool {
         && links::look(p, &disk_entry, &volume_available) == links::Look::Missing
 }
 
+/// Is `p` where nothing can be said of it now: on a drive or share that is not there, or behind a link into one? Then it is not gone.
+pub fn out_of_reach(p: &Path) -> bool {
+    !volume_available(p) || (matches!(p.try_exists(), Ok(false)) && !is_missing(p))
+}
+
 /// "Not found" as Windows says it: no such file, no such folder. A network path that does not answer or a drive that is not ready cannot tell.
 fn not_found(e: &io::Error) -> bool {
     if cfg!(windows) {

@@ -157,16 +157,19 @@ so stdout always holds one JSON document. A command line that does not parse
 prints its message on stderr, not JSON, and exits with 2. A command that would ask a question
 needs `-y` as well; without it the answer is no.
 
-When a program's own uninstaller ends with an error, its file is gone or
-Windows Installer no longer has the package it needs, and the program is still
-registered, `oxidize uninstall` lists what the program has and asks whether to
-remove the items at the chosen level without its uninstaller. Enter means no,
-and neither `--yes` nor `--json` answers it. The program's own entry goes last,
-and only when its folder is gone. A program installed for all users whose
-uninstaller ended with an error needs an elevated terminal first, since that
-may be all it lacked. With `--json` the list stands in `uninstaller_failed`:
-`kind` (`failed`, `missing` or `installer_cache`), `why`, `program_gone` and
-`items`.
+When a program needs its own uninstaller and that ends with an error, its file
+is gone or Windows Installer no longer has the package it needs, and the
+program is still registered, `oxidize uninstall` lists what the program has and
+asks whether to remove the items at the chosen level without its uninstaller.
+Enter means no, and neither `--yes` nor `--json` answers it. The program's own
+entry goes last, and only when its folder is gone. While the drive of the
+program is not connected, the run ends with an error and lists nothing. A
+program with no uninstall command always gets this question; one that Oxidize
+removes without its uninstaller (see `uninstaller_step`) does not, as nothing
+is run for it. A program installed for all users whose uninstaller ended with
+an error needs an elevated terminal first, since that may be all it lacked.
+With `--json` the list stands in `uninstaller_failed`: `kind` (`failed`,
+`missing` or `installer_cache`), `why`, `program_gone` and `items`.
 
 `oxidize uninstall <program> --yes --json` prints `nothing_left`,
 `still_installed`, `remaining` (what the second scan still found, with

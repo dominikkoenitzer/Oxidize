@@ -161,6 +161,8 @@ enum Msg {
         still_installed: bool,
     },
     Removed(DeletionOutcome),
+    /// A removal that stopped before its end, and why.
+    RemovedThenStopped(DeletionOutcome, String),
     /// A program's own uninstaller failed or is missing: the list it leads to.
     LedOn {
         program: Program,
@@ -1111,6 +1113,61 @@ impl OxidizeApp {
             .filter(|c| self.selected.as_deref() == Some(pick(&c.program).as_str()))
     }
 
+    /// Show what a removal did, and why it stopped before its end when it did.
+    fn on_removed(
+        &mut self,
+        ctx: &egui::Context,
+        outcome: DeletionOutcome,
+        stopped: Option<String>,
+    ) {
+        // As the removal ran, not as the setting reads now.
+        let dry_run = outcome.dry_run;
+        let lines = with_tool_lines(removal_log(&outcome, dry_run), system::take_tool_log());
+        let line = lines.last().cloned().unwrap_or_default();
+        self.log.extend(lines);
+        if let Some(name) = &outcome.backup_name {
+            self.log.push(format!(
+                "Undo from the command line: oxidize restore \"{name}\""
+            ));
+        }
+        if outcome.failed > 0 {
+            self.log
+                .push("Some removals failed, usually missing administrator rights.".to_string());
+        }
+        let in_view =
+            stopped.is_some() || outcome.failed + outcome.kept + outcome.documents.len() > 0;
+        let line = match stopped {
+            Some(why) => {
+                self.log.push(why.clone());
+                why
+            }
+            None => line,
+        };
+        self.status = line.clone();
+        self.job_done();
+        if let Some((items, label, safety_ctx)) = self.removal_of.take() {
+            self.ask_about_documents(items, label, safety_ctx, &outcome);
+        }
+        if !dry_run {
+            // Re-scan what the removal was for, if it is still the one selected.
+            self.scan = None;
+            let removal_for = self.removal_for.take();
+            let program = self
+                .selected_program()
+                .filter(|p| removal_for.as_deref() == Some(pick(p).as_str()));
+            if let Some(program) = program {
+                let program = program.clone();
+                self.start_scan(ctx, program);
+                if in_view {
+                    // What failed, was kept or stopped it stays in view through the re-scan.
+                    self.status = line;
+                    self.keep_status_for = self.selected.clone();
+                }
+            }
+            self.reload_programs(ctx);
+        }
+    }
+
     /// Drain any pending messages from worker threads.
     fn drain_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
@@ -1226,47 +1283,9 @@ impl OxidizeApp {
                     self.status = line;
                     self.job_done();
                 }
-                Msg::Removed(outcome) => {
-                    // As the removal ran, not as the setting reads now.
-                    let dry_run = outcome.dry_run;
-                    let lines =
-                        with_tool_lines(removal_log(&outcome, dry_run), system::take_tool_log());
-                    let line = lines.last().cloned().unwrap_or_default();
-                    self.log.extend(lines);
-                    if let Some(name) = &outcome.backup_name {
-                        self.log.push(format!(
-                            "Undo from the command line: oxidize restore \"{name}\""
-                        ));
-                    }
-                    if outcome.failed > 0 {
-                        self.log.push(
-                            "Some removals failed, usually missing administrator rights."
-                                .to_string(),
-                        );
-                    }
-                    self.status = line.clone();
-                    self.job_done();
-                    if let Some((items, label, safety_ctx)) = self.removal_of.take() {
-                        self.ask_about_documents(items, label, safety_ctx, &outcome);
-                    }
-                    if !dry_run {
-                        // Re-scan what the removal was for, if it is still the one selected.
-                        self.scan = None;
-                        let removal_for = self.removal_for.take();
-                        let program = self
-                            .selected_program()
-                            .filter(|p| removal_for.as_deref() == Some(pick(p).as_str()));
-                        if let Some(program) = program {
-                            let program = program.clone();
-                            self.start_scan(ctx, program);
-                            if outcome.failed + outcome.kept + outcome.documents.len() > 0 {
-                                // What failed or was kept stays in view through the re-scan.
-                                self.status = line;
-                                self.keep_status_for = self.selected.clone();
-                            }
-                        }
-                        self.reload_programs(ctx);
-                    }
+                Msg::Removed(outcome) => self.on_removed(ctx, outcome, None),
+                Msg::RemovedThenStopped(outcome, why) => {
+                    self.on_removed(ctx, outcome, Some(why));
                 }
                 Msg::Completed {
                     program,
@@ -1596,7 +1615,11 @@ fn without_uninstaller_text(name: &str, items: usize, stands: Stands, backup: bo
 /// What a removal without the uninstaller sends: what went, so the list is scanned again, or why nothing did.
 fn without_uninstaller_answer(out: Outcome) -> Msg {
     match (out.removal, out.refused, out.error) {
-        (Some(removal), _, _) => Msg::Removed(removal),
+        (Some(removal), Some(refused), _) => {
+            Msg::RemovedThenStopped(removal, refused.window_text())
+        }
+        (Some(removal), None, Some(e)) => Msg::RemovedThenStopped(removal, window_error(&e)),
+        (Some(removal), None, None) => Msg::Removed(removal),
         (None, Some(refused), _) => {
             Msg::Error(format!("Nothing was removed. {}", refused.window_text()))
         }
@@ -5617,6 +5640,26 @@ mod tests {
             assert!(asked.ends_with("permanently?"), "{asked}");
             assert_eq!(asked.contains("is still installed"), !gone, "{asked}");
         }
+    }
+
+    #[test]
+    fn a_removal_that_stopped_before_its_end_says_why() {
+        let ctx = egui::Context::default();
+        let mut app = led_app(&ctx, false);
+        app.jobs = 1;
+        app.removal_for = app.selected.clone();
+        let mut out = finished(None);
+        out.removal = Some(DeletionOutcome {
+            attempted: 1,
+            deleted: 1,
+            ..DeletionOutcome::default()
+        });
+        out.error = Some("Access is denied.".to_string());
+        app.tx.send(without_uninstaller_answer(out)).unwrap();
+        app.drain_messages(&ctx);
+        assert_eq!(app.status, "Access is denied.");
+        assert!(app.log.iter().any(|l| l == "Access is denied."));
+        assert_eq!(app.keep_status_for, app.selected);
     }
 
     #[test]
