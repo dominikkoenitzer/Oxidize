@@ -1324,6 +1324,40 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_whose_manifest_cannot_be_looked_at_is_not_begun_anew() {
+        let root = TestDir::new("oxidize_resume_unread_test");
+        let circle = crate::system::tests::circle(&root);
+        assert!(BackupSession::resume(&circle, "Example").is_err());
+        // The manifest itself as a link that leads nowhere.
+        let (kept, nowhere) = (root.join("kept"), root.join("nowhere"));
+        fs::create_dir_all(&kept).unwrap();
+        crate::system::tests::junction_unchecked(&kept.join(MANIFEST), &nowhere);
+        assert!(BackupSession::resume(&kept, "Example").is_err());
+        // One that is not there begins one.
+        let fresh = root.join("fresh");
+        assert!(!BackupSession::resume(&fresh, "Example")
+            .unwrap()
+            .has_entries());
+        assert!(fresh.is_dir());
+    }
+
+    #[test]
+    fn a_link_to_a_folder_that_is_gone_is_removed_as_a_link() {
+        let root = TestDir::new("oxidize_remove_link_test");
+        let (link, to) = (root.join("link"), root.join("to"));
+        fs::create_dir_all(&to).unwrap();
+        fs::write(to.join("kept.txt"), "x").unwrap();
+        // While its folder is there, only the link goes.
+        junction(&link, &to);
+        remove_path(&link).unwrap();
+        assert!(!link.is_symlink() && to.join("kept.txt").exists());
+        junction(&link, &to);
+        fs::remove_dir_all(&to).unwrap();
+        remove_path(&link).unwrap();
+        assert!(!link.is_symlink());
+    }
+
+    #[test]
     fn a_task_whose_manifest_write_failed_leaves_no_export_behind() {
         let root = test_path("oxidize_failed_task_record_test");
         let _ = fs::remove_dir_all(&root);

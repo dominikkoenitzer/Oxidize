@@ -1107,6 +1107,40 @@ mod tests {
     }
 
     #[test]
+    fn what_cannot_be_looked_at_is_never_already_gone() {
+        let base = crate::backup::TestDir::new("oxidize_unread_item_test");
+        let unread = system::tests::circle(&base).join("Lumen");
+        let task = Leftover::task(unread.display().to_string(), "", Confidence::High, "test");
+        for item in [folder_item(&unread, Confidence::High), task] {
+            for make_backups in [false, true] {
+                let ctx = removal(false, make_backups);
+                let out = remove_leftovers(std::slice::from_ref(&item), "Lumen", &ctx).unwrap();
+                assert_eq!((out.skipped, out.failed), (0, 1), "{:?}", out.items);
+            }
+        }
+        // One that is not there is.
+        let gone = folder_item(&base.join("Gone"), Confidence::High);
+        let out = remove_leftovers(&[gone], "Lumen", &removal(false, false)).unwrap();
+        assert_eq!((out.skipped, out.failed), (1, 0), "{:?}", out.items);
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_goes_as_a_link() {
+        let base = crate::backup::TestDir::new("oxidize_dangling_item_test");
+        std::fs::create_dir_all(&*base).unwrap();
+        let link = base.join("Lumen");
+        for make_backups in [false, true] {
+            system::tests::junction_unchecked(&link, &base.join("Nowhere"));
+            let ctx = removal(false, make_backups);
+            let item = folder_item(&link, Confidence::High);
+            let out = remove_leftovers(&[item], "Lumen", &ctx).unwrap();
+            let _backup = crate::backup::TestCleanup(out.backup_dir.clone().into_iter().collect());
+            assert_eq!((out.deleted, out.skipped), (1, 0), "{:?}", out.items);
+            assert!(!link.is_symlink());
+        }
+    }
+
+    #[test]
     fn a_folder_that_holds_a_kept_folder_is_refused() {
         let base = crate::backup::TestDir::new("oxidize_holds_kept_test");
         let lumen = base.join("Lumen");

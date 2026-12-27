@@ -439,6 +439,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_item_that_cannot_be_looked_at_keeps_its_entry() {
+        let bin = fixture("bin_unread");
+        recycled(&bin, "AAAAAA.txt", 300, 45, r"C:\Docs\old.txt");
+        let unread = crate::system::tests::circle(&bin).join("x");
+        let mut item = items(&bin).remove(0);
+        let own_info = std::mem::replace(&mut item.info, unread.clone());
+        // Its data goes, but nothing says its entry did.
+        let mut kept = Vec::new();
+        assert_eq!(
+            delete(
+                std::slice::from_ref(&item),
+                &Protected::default(),
+                &mut kept
+            ),
+            (300, 0)
+        );
+        assert_eq!(kept.len(), 1);
+        // Its data cannot be looked at: nothing is freed and the entry stays.
+        item.info = own_info;
+        item.data = Some(unread);
+        let mut kept = Vec::new();
+        assert_eq!(delete(&[item], &Protected::default(), &mut kept), (0, 0));
+        assert_eq!(kept.len(), 1);
+        assert!(bin.join("$IAAAAAA.txt").exists());
+        let _ = fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn a_deleted_link_that_leads_nowhere_is_emptied() {
+        let bin = fixture("bin_link");
+        recycled(&bin, "AAAAAA", 0, 45, r"C:\Docs\link");
+        let data = bin.join("$RAAAAAA");
+        fs::remove_file(&data).unwrap();
+        crate::system::tests::junction_unchecked(&data, &bin.join("nowhere"));
+        let mut kept = Vec::new();
+        assert_eq!(delete(&items(&bin), &Protected::default(), &mut kept).1, 1);
+        assert!(kept.is_empty(), "{kept:?}");
+        assert!(!data.is_symlink() && !bin.join("$IAAAAAA").exists());
+        let _ = fs::remove_dir_all(&bin);
+    }
+
+    #[test]
     fn the_current_user_has_a_sid() {
         let sid = current_sid().unwrap();
         assert!(sid.starts_with("S-1-5-"), "{sid}");

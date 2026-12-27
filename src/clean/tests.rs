@@ -863,6 +863,66 @@ fn a_protected_component_store_or_delivery_cache_is_not_cleaned() {
 }
 
 #[test]
+fn a_folder_protected_after_the_analysis_is_not_cleaned_by_windows() {
+    let pc = Pc::new("tools-listed-late");
+    pc.fill();
+    let list = pc.root.join(r"list\Oxidize\protected.txt");
+    fs::create_dir_all(list.parent().unwrap()).unwrap();
+    protect::use_test_list(&list);
+    for (category, dir, tool) in [
+        (
+            Category::ComponentStore,
+            pc.places.component_store.clone().unwrap(),
+            "component_cleanup",
+        ),
+        (
+            Category::DeliveryOptimization,
+            pc.places.delivery_cache.clone().unwrap(),
+            "delete_delivery_cache",
+        ),
+        (
+            Category::WindowsOld,
+            pc.places.windows_old.clone().unwrap(),
+            "remove_windows_old",
+        ),
+    ] {
+        // The folder, one inside it, and a line that names no folder: a list that cannot be used.
+        for line in [
+            dir.display().to_string(),
+            dir.join("Keep").display().to_string(),
+            "no folder".to_string(),
+        ] {
+            fs::write(&list, "").unwrap();
+            let free = Protected::default();
+            let tools = FakeTools::default();
+            *tools.delivery.lock().unwrap() = (4, 900);
+            let a = analyse_with(&pc, &free, true, &[], &tools, &no_orphans);
+            let choice = a.choice(&[category], Confidence::High);
+            assert_eq!(choice.categories, [category], "{line}");
+            fs::write(&list, &line).unwrap();
+            let done = clean_with(&pc, &a, &choice, &free, true, &tools);
+            assert!(!tools.calls().contains(&tool), "{tool}: {line}");
+            assert_eq!((done[0].removed, done[0].freed), (0, 0), "{tool}: {line}");
+            let found = a.finding(category).unwrap();
+            assert_eq!(
+                kept(&done[0].kept, &KeptReason::Protected),
+                (found.count, found.bytes),
+                "{tool}: {line}"
+            );
+            assert!(!done[0].notes.is_empty(), "{tool}: {line}");
+        }
+        // With the list empty again the tool runs.
+        fs::write(&list, "").unwrap();
+        let tools = FakeTools::default();
+        *tools.delivery.lock().unwrap() = (4, 900);
+        let a = analyse_with(&pc, &Protected::default(), true, &[], &tools, &no_orphans);
+        let choice = a.choice(&[category], Confidence::High);
+        clean_with(&pc, &a, &choice, &Protected::default(), true, &tools);
+        assert!(tools.calls().contains(&tool), "{tool}");
+    }
+}
+
+#[test]
 fn only_a_high_match_to_a_removed_program_is_chosen_and_it_comes_back() {
     let pc = Pc::new("orphans");
     let exact = pc.orphan("Quillmark Studio", 120);
