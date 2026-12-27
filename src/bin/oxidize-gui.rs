@@ -5667,7 +5667,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = led_app(&ctx, false);
         app.jobs = 1;
-        app.removal_for = app.selected.clone();
+        // Taken before: the list read again may come in at once and drop the selection.
+        let chosen = app.selected.clone();
+        app.removal_for = chosen.clone();
         let mut out = finished(None);
         out.removal = Some(DeletionOutcome {
             attempted: 1,
@@ -5679,7 +5681,8 @@ mod tests {
         app.drain_messages(&ctx);
         assert_eq!(app.status, "Access is denied.");
         assert!(app.log.iter().any(|l| l == "Access is denied."));
-        assert_eq!(app.keep_status_for, app.selected);
+        assert!(chosen.is_some());
+        assert_eq!(app.keep_status_for, chosen);
     }
 
     #[test]
