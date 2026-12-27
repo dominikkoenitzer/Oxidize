@@ -41,7 +41,11 @@ left alone. The Windows component store is cleaned by
 `DISM /Online /Cleanup-Image /StartComponentCleanup`, the cleanup Windows
 runs on its own schedule (never with `/ResetBase`, so installed updates can
 still be removed), and the Delivery Optimization cache by Windows' own
-cmdlet; both need administrator rights. A previous Windows installation
+cmdlet; both need administrator rights. When a policy moves that cache, an
+entry of the protected list keeps it there too: on, above or in the folder
+the policy names, on the drive it names when the entry lies in a folder
+called `DeliveryOptimization` or `SoftwareDistribution`, and any entry when
+the place cannot be told. A previous Windows installation
 (`Windows.old`) is shown with its size and removed only when you name it,
 through Disk Cleanup: after that there is no going back to the Windows you
 upgraded from. It can hold the only copy of a person's documents, and they

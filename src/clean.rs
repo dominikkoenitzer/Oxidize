@@ -805,9 +805,12 @@ impl Places {
             roaming_appdata: env("APPDATA"),
             windows_old: windows::windows_old(),
             component_store: Some(windir.join("WinSxS")),
-            delivery_cache: vec![windir.join(
-                r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization",
-            )],
+            delivery_cache: vec![
+                windir.join(
+                    r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization",
+                ),
+                windir.join(r"SoftwareDistribution\DeliveryOptimization"),
+            ],
             system_drive: windir.ancestors().last().map(Path::to_path_buf),
             build_roots: env("USERPROFILE").into_iter().collect(),
             machine_only: false,
@@ -1120,12 +1123,17 @@ fn delivery_optimization(places: &Places, opts: &Options) -> Finding {
     let mut f = Finding::new(Category::DeliveryOptimization);
     match opts.tools.delivery_cache() {
         Ok((count, bytes)) => {
-            if places
-                .delivery_cache
-                .iter()
-                .any(|d| opts.protected.touches(d))
-            {
+            let place = opts.tools.delivery_moved().place();
+            let why = place
+                .as_ref()
+                .and_then(|p| delivery::kept_by(p, opts.protected));
+            let mut folders = places.delivery_cache.clone();
+            if let Some(delivery::Place::Folder(dir)) = place {
+                folders.push(dir);
+            }
+            if why.is_some() || folders.iter().any(|d| opts.protected.touches(d)) {
                 f.keep(KeptReason::Protected, count, bytes);
+                f.notes.extend(why);
             } else if opts.elevated {
                 f.count = count;
                 f.bytes = bytes;
@@ -1580,19 +1588,32 @@ fn run_tool(f: &Finding, dir: Option<&Path>, c: &mut Cleaned, opts: &CleanOption
         c.keep(KeptReason::NeedsAdmin, f.count, f.bytes);
         return;
     }
-    let cleared: Vec<&Path> = match f.category {
-        Category::ComponentStore => opts.component_store.as_deref().into_iter().collect(),
-        Category::DeliveryOptimization => opts.delivery_cache.iter().map(|d| &**d).collect(),
-        _ => dir.into_iter().collect(),
+    let mut cleared: Vec<PathBuf> = match f.category {
+        Category::ComponentStore => opts.component_store.iter().cloned().collect(),
+        Category::DeliveryOptimization => opts.delivery_cache.clone(),
+        _ => dir.map(Path::to_path_buf).into_iter().collect(),
     };
-    // The list as it was, then read again now; one that cannot be used keeps the folder.
-    for d in cleared {
-        let why = protect::refusal(d, false);
-        if why.is_some() || opts.protected.touches(d) {
-            c.keep(KeptReason::Protected, f.count, f.bytes);
-            c.notes.extend(why);
-            return;
+    let mut why = None;
+    if f.category == Category::DeliveryOptimization {
+        match opts.tools.delivery_moved().place() {
+            Some(delivery::Place::Folder(dir)) => cleared.push(dir),
+            Some(place) => {
+                let now = protect::load_for_clean().ok();
+                let mut lists = std::iter::once(opts.protected).chain(&now);
+                why = lists.find_map(|list| delivery::kept_by(&place, list));
+            }
+            None => {}
         }
+    }
+    // The list as it was, then read again now; one that cannot be used keeps the folder.
+    let why = cleared
+        .iter()
+        .find_map(|d| protect::refusal(d, false))
+        .or(why);
+    if why.is_some() || cleared.iter().any(|d| opts.protected.touches(d)) {
+        c.keep(KeptReason::Protected, f.count, f.bytes);
+        c.notes.extend(why);
+        return;
     }
     let free = || {
         opts.system_drive

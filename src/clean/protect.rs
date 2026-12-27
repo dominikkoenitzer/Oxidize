@@ -680,6 +680,22 @@ pub fn load_for_clean_from(path: &Path) -> Result<Protected> {
     Ok(list)
 }
 
+/// The entries of `list` without the folders `load_for_clean_from` adds: those of the user's.
+pub fn users_entries(list: &Protected) -> Vec<&str> {
+    let own = file_path().ok();
+    let beside = own.as_deref().map_or_else(users_list_files, lists_beside);
+    let ours: Vec<String> = own
+        .iter()
+        .chain(&beside)
+        .filter_map(|file| file.parent().map(key_of))
+        .collect();
+    let written = list.entries.iter().zip(&list.keys);
+    written
+        .filter(|(_, key)| !ours.contains(key))
+        .map(|(entry, _)| entry.as_str())
+        .collect()
+}
+
 /// The lists of the user signed in that hold beside the own one: the one handed over, and that user's own when this run is another account; their folders count as listed too.
 fn users_list_files() -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = handed_over().into_iter().collect();
