@@ -2103,7 +2103,7 @@ impl OxidizeApp {
                     }
                 }
                 Action::Remove(items, label) if self.confirm.is_none() => {
-                    let led: Option<Stands> = None;
+                    let led = self.led.as_ref().map(|(_, stands)| *stands);
                     if let Some((stands, p)) = led.zip(self.selected_program().cloned()) {
                         let safety = self.safety_ctx();
                         if self.dry_run {
@@ -2845,7 +2845,7 @@ fn scan_results(
     let full = egui::vec2(ui.available_width(), 30.0);
     if ui
         .add_enabled(
-            n_checked > 0 && !report.installed,
+            n_checked > 0 && (!report.installed || led.is_some()),
             danger_button(t, &remove_label).min_size(full),
         )
         .clicked()

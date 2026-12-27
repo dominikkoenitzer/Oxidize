@@ -549,7 +549,7 @@ pub fn remove_completely(
     // The list was shown because the file was gone; a program that was installed again since is not taken by it.
     if registered
         && opts.without_uninstaller == Some(FailureKind::Missing)
-        && pc.uninstaller_missing(plan).is_some_and(|w| w.is_empty())
+        && pc.uninstaller_missing(plan).is_none()
     {
         out.error = Some(THERE_AGAIN.to_string());
         out.seconds = start.elapsed().as_secs_f64();
@@ -708,7 +708,7 @@ pub fn remove_completely(
             Err(e) => stopped(&mut out, &e),
         }
     }
-    if !own_entry.is_empty() && out.error.is_none() {
+    if !own_entry.is_empty() && out.error.is_none() && !stands(pc, program, target, plan, &out) {
         let name = &program.display_name;
         let went = match &out.removal {
             Some(earlier) => pc.remove_more(&own_entry, name, earlier),
@@ -772,7 +772,7 @@ pub fn lead_on(
     let wants_rights = why.kind == FailureKind::Failed
         && program.source.hive == Hive::LocalMachine
         && !pc.elevated();
-    if wants_rights || pc.still_installed(program) || !pc.still_installed(program) {
+    if wants_rights || !pc.still_installed(program) {
         return None;
     }
     let footprint = before.unwrap_or_else(|| pc.scan(target, true));
