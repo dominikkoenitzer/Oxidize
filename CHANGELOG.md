@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.27, 2026-12-27
 
 - The two clean-ups that Windows does itself, the component store and the
   Delivery Optimization cache, now follow the protected list. An entry on either
