@@ -61,7 +61,7 @@ Removes each program completely: closes what runs from its folders, runs its own
 - A Store app whose data folder holds such documents outside its cache and temp folders stays with `-y` or `--json`, as Windows would delete them with it. In a terminal without `-y` a question of its own asks about them first.
 - The last scan ends the run with `Nothing left.` or a list of what is still there and why. Items below the chosen level are counted as kept.
 - `--dry-run`: lists every process it would close and every item it would remove, and says whether the uninstaller would run. Nothing is closed, started or removed.
-- A Store app guarded as `protected` in `list` is refused. Removing a Store app cannot be backed up; its leftovers found afterwards are. What runs from the app's install folder is closed first, as for a program; one that stays stops the removal. A helper with no window is named in `would_stay` (dry run) or with `"windowless": true` in `closed`.
+- A Store app guarded as `protected` in `list` is refused. Removing a Store app cannot be backed up; its leftovers found afterwards are, with `--backup`. What runs from the app's install folder is closed first, as for a program; one that stays stops the removal. A helper with no window is named in `would_stay` (dry run) or with `"windowless": true` in `closed`.
 
 ## scan
 

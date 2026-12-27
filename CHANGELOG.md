@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- The two clean-ups that Windows does itself, the component store and the
+  Delivery Optimization cache, now follow the protected list. An entry on either
+  folder keeps it, also when it is added while the clean runs. When a policy
+  moves the Delivery Optimization cache, the entry counts at the new place; if
+  Oxidize cannot tell that place, any entry of yours keeps the cache.
+- A file or folder that cannot be looked at, as on a drive that has dropped out,
+  no longer counts as gone. A restore and a backup stop and name it, and the
+  Recycle Bin keeps the item and lists it as unreadable.
+- A backup folder with a link to another place in it is refused before anything
+  is restored, also when that place is not there.
+
 ## 0.2.26, 2026-12-27
 
 - A service of Windows with a file of its own in the Windows folder is no
