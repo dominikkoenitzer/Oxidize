@@ -219,6 +219,15 @@ pub(crate) fn hands_over(plan: &UninstallPlan) -> bool {
     })
 }
 
+/// Is `dir` where the launcher of `plan` itself is? Then it is not the folder of the game.
+pub(crate) fn holds_launcher(plan: &UninstallPlan, dir: &Path) -> bool {
+    hands_over(plan)
+        && plan
+            .argv
+            .first()
+            .is_some_and(|exe| system::path_under(Path::new(exe), dir))
+}
+
 /// The folders an uninstaller works in by its command alone, also where no install folder is recorded: its own folder and the one NSIS's `_?=` names; never a folder of Windows.
 pub(crate) fn command_folders(plan: &UninstallPlan) -> Vec<std::path::PathBuf> {
     let own = plan
@@ -538,7 +547,7 @@ pub fn missing_program(plan: &UninstallPlan) -> Option<String> {
         .as_deref()
         .filter(|_| hands_over(plan))
         .and_then(crate::scanner::recorded_install_folder);
-    if let Some(dir) = folder.filter(|dir| system::is_missing(dir)) {
+    if let Some(dir) = folder.filter(|dir| !holds_launcher(plan, dir) && system::is_missing(dir)) {
         return Some(format!("{FOLDER_GONE}: {}", dir.display()));
     }
     let disk = |p: &str| match std::fs::metadata(p) {
@@ -578,7 +587,8 @@ fn launch_error(e: std::io::Error, exe: &str, hands_over: bool) -> anyhow::Error
         anyhow::anyhow!(NEEDS_ADMIN)
     } else if e.kind() == std::io::ErrorKind::NotFound {
         Missing(format!("{UNINSTALLER_MISSING}: {exe}")).into()
-    } else if hands_over && e.kind() != std::io::ErrorKind::PermissionDenied {
+    } else if hands_over && matches!(e.raw_os_error(), Some(193 | 216 | 1392 | 14001)) {
+        // Only what stays: no program, one for another machine, a damaged file, a part of Windows it needs that is missing.
         Missing(format!("{CLIENT_BROKEN}: {exe}")).into()
     } else {
         anyhow::Error::new(e).context(format!("failed to launch {exe}"))
@@ -970,6 +980,9 @@ mod tests {
         let failure = Failure::missing(&why(link, &gone).expect("it stays closed")).unwrap();
         assert_eq!(failure.kind, FailureKind::Missing);
         assert!(failure.why.contains("was not opened"), "{}", failure.why);
+        // The folder is named, so one that has moved can be seen.
+        let named = failure.why.contains(&gone.display().to_string());
+        assert!(named, "{}", failure.why);
         // A game that is there still goes through its launcher.
         assert_eq!(why(link, &std::env::temp_dir()), None);
         // An uninstaller of its own runs also when the recorded folder is gone.
@@ -987,9 +1000,10 @@ mod tests {
         assert_eq!(kind(193, true), Some(FailureKind::NotStarted));
         assert_eq!(kind(193, false), None);
         assert_eq!(kind(2, true), Some(FailureKind::Missing));
-        // Rights may be all it lacks.
-        assert_eq!(kind(5, true), None);
-        assert_eq!(kind(740, true), None);
+        // Rights may be all it lacks, or it is being updated, or memory is short.
+        for passing in [5, 32, 740, 1455] {
+            assert_eq!(kind(passing, true), None, "{passing}");
+        }
     }
 
     #[test]

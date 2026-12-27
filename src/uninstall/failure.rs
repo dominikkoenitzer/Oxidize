@@ -68,9 +68,9 @@ impl Failure {
     pub fn missing(why: &str) -> Option<Failure> {
         let sentence = if why == NO_COMMAND {
             "No uninstall command is recorded for this program.".to_string()
-        } else if why.starts_with(FOLDER_GONE) {
-            "The folder of this program is gone, so the launcher that would uninstall it was not opened."
-                .to_string()
+        } else if let Some(folder) = why.strip_prefix(FOLDER_GONE) {
+            let folder = folder.trim_start_matches(": ");
+            format!("The folder of this program, {folder}, is gone, so the launcher that would uninstall it was not opened.")
         } else if let Some(file) = why.strip_prefix(CLIENT_BROKEN) {
             return Some(Failure {
                 kind: FailureKind::NotStarted,

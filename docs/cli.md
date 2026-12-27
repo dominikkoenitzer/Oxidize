@@ -177,7 +177,9 @@ recorded) and `items`.
 Some games are uninstalled by their store's launcher, which their command only
 hands a link. When the folder of the game is gone, the launcher is not opened,
 and the run goes on to the same list and question (`kind` is `missing`); so it
-does when the launcher is missing or does not start (`not_started`).
+does when the launcher is missing or does not start (`not_started`). Only a
+folder that the entry of the game records tells where the game is, never the
+folder of the launcher or of an icon.
 
 `oxidize uninstall <program> --yes --json` prints `nothing_left`,
 `still_installed`, `remaining` (what the second scan still found, with

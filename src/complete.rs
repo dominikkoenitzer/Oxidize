@@ -875,37 +875,44 @@ fn icon_folder(program: &Program, target: &ScanTarget) -> Option<PathBuf> {
 
 /// Is this where installers keep their own files? It says nothing of where the program is.
 fn in_installer_cache(dir: &Path) -> bool {
-    scanner::path_within_shared_dir(dir)
-        || dir.components().any(|c| {
-            c.as_os_str()
-                .eq_ignore_ascii_case("InstallShield Installation Information")
-        })
+    let names: Vec<String> = dir
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    names.iter().any(|n| {
+        matches!(
+            n.as_str(),
+            "package cache" | "installshield installation information"
+        )
+    }) || names
+        .windows(2)
+        .any(|two| matches!(two[0].as_str(), "microsoft" | "windows") && two[1] == "installer")
 }
 
 /// The folders the program itself is in, as its entry and its uninstall command name them; never one that holds other programs.
 fn homes(program: &Program, target: &ScanTarget, plan: &UninstallPlan) -> Vec<PathBuf> {
     let recorded = scanner::recorded_install_folder(program);
-    let icon = recorded
-        .is_none()
-        .then(|| icon_folder(program, target))
-        .flatten();
-    let command = crate::uninstall::command_folders(plan);
-    // The folder of a launcher says nothing of where the game is, and its icons may lie in there.
-    let launcher = if crate::uninstall::hands_over(plan) {
-        command.clone()
-    } else {
+    // A launcher's own folder and the icons it keeps say nothing of where the game is.
+    let told = if crate::uninstall::hands_over(plan) {
         Vec::new()
+    } else {
+        recorded
+            .is_none()
+            .then(|| icon_folder(program, target))
+            .flatten()
+            .into_iter()
+            .chain(crate::uninstall::command_folders(plan))
+            // Only what the entry itself records may lie in a shared place.
+            .filter(|dir| !scanner::path_within_shared_dir(dir))
+            .collect()
     };
-    // Only what the entry itself records may lie in a shared place.
-    let told = icon
-        .into_iter()
-        .chain(command)
-        .filter(|dir| !launcher.iter().any(|own| system::path_under(dir, own)))
-        .filter(|dir| !in_installer_cache(dir));
     recorded
+        .filter(|dir| !crate::uninstall::holds_launcher(plan, dir))
         .into_iter()
         .chain(told)
-        .filter(|dir| dir.is_absolute() && !scanner::is_kept_folder(dir))
+        .filter(|dir| {
+            dir.is_absolute() && !scanner::is_kept_folder(dir) && !in_installer_cache(dir)
+        })
         .collect()
 }
 
@@ -1841,8 +1848,20 @@ mod tests {
             homes(&p, &target(), &link),
             [Path::new(r"D:\Games\Example Game")]
         );
-        p.install_location = None;
-        assert!(homes(&p, &target(), &link).is_empty());
+        // Its icons lie below it or beside it; a folder that holds the launcher is not the game's either.
+        for (icon, folder) in [
+            (r"C:\Launcher\icons\1.ico", None),
+            (r"C:\ProgramData\Launcher\icons\1.ico", None),
+            (r"C:\Launcher\icons\1.ico", Some(r"C:\Launcher")),
+        ] {
+            p.display_icon = Some(icon.to_string());
+            p.install_location = folder.map(str::to_string);
+            assert!(homes(&p, &target(), &link).is_empty(), "{icon} {folder:?}");
+        }
+        // A library below the launcher holds games.
+        let below = r"C:\Launcher\library\Example Game";
+        p.install_location = Some(below.to_string());
+        assert_eq!(homes(&p, &target(), &link), [Path::new(below)]);
     }
 
     #[test]
@@ -1901,9 +1920,12 @@ mod tests {
             let out = remove_completely(&pc, &p, &target(), &setup, &yes);
             assert_eq!(out.error.as_deref(), Some(PLACE_UNKNOWN));
             nothing_went(&pc);
-            // A folder the entry records itself counts wherever it is.
             p.install_location = Some(cache.to_string());
-            assert_eq!(homes(&p, &target(), &setup), [Path::new(cache)]);
+            assert!(homes(&p, &target(), &setup).is_empty(), "{cache}");
+            // Any other folder the entry records itself counts, also a shared one.
+            let shared = r"C:\Program Files\Microsoft\Example";
+            p.install_location = Some(shared.to_string());
+            assert_eq!(homes(&p, &target(), &setup), [Path::new(shared)]);
         }
     }
 
