@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- A service of Windows with a file of its own in the Windows folder is no
+  longer listed for a program with a similar name: Oxidize leaves out every
+  service there whose file says that Microsoft made it.
+- When the folder of a program is not where its entry says, Oxidize names that
+  folder before anything goes, as you may have moved the program: in the plan
+  and the dry run in the terminal, also with `--yes`, in the window's question
+  and in the assistant server's plan.
+- When a program's uninstaller cannot start, the assistant server's plan says
+  why and lists nothing to go. It listed items before and stopped when the plan
+  was carried out.
+
 ## 0.2.25, 2026-12-27
 
 - When a program needs its own uninstaller and that fails, its file is gone or

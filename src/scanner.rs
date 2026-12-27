@@ -4412,7 +4412,11 @@ fn match_service(svc: &system::ServiceInfo, target: &ScanTarget) -> Option<Lefto
             .then(|| match_exe_item(label, None, target))
             .flatten()
     })?;
-    if exe.is_some_and(system::in_windows_dir) {
+    if let Some(file) = exe.filter(|e| system::in_windows_dir(e)) {
+        // Windows' own, whatever it is called.
+        if system::made_by_microsoft(file) {
+            return None;
+        }
         reason.push_str("; its file stays, as nothing in the Windows folder is removed");
     }
     let image = exe
@@ -5931,6 +5935,24 @@ mod tests {
         assert!(match_service(&svc("Other Service", &file), &t).is_none());
         let host = system::windows_dir().join("System32").join("svchost.exe");
         assert!(match_service(&svc("Example Wall Service", &host), &t).is_none());
+    }
+
+    #[test]
+    fn a_service_of_windows_with_a_file_of_its_own_is_left_alone() {
+        let t = name_target("Example Spooler", Some("Example Studio"));
+        let own = system::windows_dir().join("System32").join("spoolsv.exe");
+        let svc = |exe: PathBuf| system::ServiceInfo {
+            name: "Example Spooler".to_string(),
+            display_name: Some("Example Spooler".to_string()),
+            image_path: exe.display().to_string(),
+            exe: Some(exe),
+        };
+        assert!(match_service(&svc(own), &t).is_none());
+        // One of the program's own there, which does not say Microsoft, is still listed.
+        let theirs = system::windows_dir()
+            .join("System32")
+            .join("examplespooler.exe");
+        assert!(match_service(&svc(theirs), &t).is_some());
     }
 
     #[test]

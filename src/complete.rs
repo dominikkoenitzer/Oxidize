@@ -280,6 +280,31 @@ pub fn unplaced(
         .then_some("it is not in the folder its entry records")
 }
 
+/// The program's own folder where it is not there, on a drive that answers. A person may have moved the program by hand, so it is said before anything goes. Of a launcher's game its own line tells.
+pub fn not_there(
+    program: &Program,
+    target: &ScanTarget,
+    plan: &UninstallPlan,
+    there: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if crate::uninstall::hands_over(plan) {
+        return None;
+    }
+    let homes = homes(program, target, plan);
+    if homes.iter().any(|dir| there(dir)) {
+        return None;
+    }
+    homes.into_iter().next()
+}
+
+/// [`not_there`] in words.
+pub fn not_there_line(dir: &Path) -> String {
+    format!(
+        "Its folder, {}, is not there. If you moved it, its settings and data may still go.",
+        dir.display()
+    )
+}
+
 /// An uninstaller that runs without asking: the plan carries the unattended
 /// switches, Windows Installer's, a recorded quiet command or the ones an
 /// `unins000.exe` uninstaller documents.
@@ -475,6 +500,8 @@ pub struct Outcome {
     pub would_end: Vec<Running>,
     /// In a dry run, why the uninstaller would not be started because of the protected list, as the run says it. The run looks again all the same.
     pub would_stop: Option<String>,
+    /// The program's own folder, when it was not there at the start.
+    pub not_there: Option<PathBuf>,
     pub vendor: VendorStep,
     /// How the vendor's uninstaller ended, when it ran.
     pub uninstaller: Option<String>,
@@ -612,6 +639,9 @@ pub fn remove_completely(
         would_close: Vec::new(),
         would_end: Vec::new(),
         would_stop: None,
+        not_there: registered
+            .then(|| not_there(program, target, plan, &|dir| pc.there(dir)))
+            .flatten(),
         vendor,
         uninstaller: None,
         report: ScanReport::default(),
@@ -1883,6 +1913,40 @@ mod tests {
                 nothing_went(&pc);
             }
         }
+    }
+
+    #[test]
+    fn a_program_that_is_not_in_its_folder_is_told_with_the_folder() {
+        const HOME: &str = r"D:\Apps\Example Player";
+        let mut p = program(Hive::CurrentUser);
+        p.install_location = Some(HOME.to_string());
+        p.display_icon = None;
+        let mut how = plan(false);
+        how.argv = vec![format!(r"{HOME}\uninstall.exe")];
+        let mut t = target();
+        t.install_location = scanner::recorded_install_folder(&p);
+        let says = |p: &Program, how: &UninstallPlan, there: bool| {
+            super::not_there(p, &t, how, &|dir| {
+                assert_eq!(dir, Path::new(HOME));
+                there
+            })
+        };
+        assert_eq!(says(&p, &how, false), Some(PathBuf::from(HOME)));
+        assert_eq!(says(&p, &how, true), None);
+        let line = super::not_there_line(Path::new(HOME));
+        assert!(
+            line.contains(HOME) && line.contains("is not there"),
+            "{line}"
+        );
+        // One whose folder is not recorded has none to name.
+        p.install_location = None;
+        how.argv = vec!["uninstall.exe".to_string()];
+        let mut t = target();
+        t.install_location = None;
+        assert_eq!(super::not_there(&p, &t, &how, &|_| false), None);
+        // A launcher's game has a line of its own.
+        let [_, _, (_, game, link)] = unplaced_programs();
+        assert_eq!(super::not_there(&game, &t, &link, &|_| false), None);
     }
 
     #[test]

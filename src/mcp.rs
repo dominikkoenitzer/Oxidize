@@ -61,6 +61,8 @@ pub trait Inspect: Send + Sync {
     fn machine_dirs(&self) -> Vec<PathBuf>;
     /// Why the protected list would keep the uninstaller of `plan` from starting, read now as the run reads it; `starts` is false where the run would not start it.
     fn uninstaller_stop(&self, plan: &UninstallPlan, starts: bool) -> Option<String>;
+    /// Why the uninstaller cannot start, if it cannot, its launcher for a game that is not in its folder included.
+    fn uninstaller_missing(&self, plan: &UninstallPlan) -> Option<String>;
     /// Is the folder on a drive that is not there now?
     fn away(&self, dir: &Path) -> bool;
     /// Is the folder there? One that cannot be read or reached counts as there.
@@ -290,6 +292,8 @@ enum PlanStep {
         vendor: VendorStep,
         target: ScanTarget,
         leftovers: Vec<Leftover>,
+        /// The program's own folder, when it is not there.
+        not_there: Option<PathBuf>,
         /// Why the protected list would keep the uninstaller from starting, or why nothing goes without it, read when planned; applying looks again.
         would_stop: Option<String>,
     },
@@ -375,11 +379,20 @@ fn make_plan(m: &dyn Inspect, p: &PlanParams) -> Result<RemovalPlan> {
                     // Nothing goes then, so nothing is listed to go.
                     let (leftovers, would_stop) = if away {
                         (Vec::new(), Some(complete::DRIVE_AWAY.to_string()))
+                    } else if let Some(why) = vendor
+                        .runs()
+                        .then(|| m.uninstaller_missing(&plan))
+                        .flatten()
+                    {
+                        (Vec::new(), Some(why))
                     } else {
                         (leftovers, m.uninstaller_stop(&plan, vendor.runs()))
                     };
+                    let not_there =
+                        complete::not_there(&program, &target, &plan, &|dir| m.there(dir));
                     PlanStep::Program {
                         leftovers,
+                        not_there,
                         program: Box::new(program),
                         uninstaller: plan,
                         vendor,
@@ -587,6 +600,7 @@ fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
                     uninstaller,
                     vendor,
                     would_stop,
+                    not_there,
                     ..
                 } => json!({
                     "kind": "program",
@@ -595,8 +609,10 @@ fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
                     "uninstaller": uninstaller.display(),
                     "uninstaller_source": uninstaller.source,
                     "uninstaller_step": vendor,
-                    // Why the uninstaller would not start because of the protected list, as the command line's dry run says it.
+                    // Why the uninstaller would not start, as the command line's dry run says it.
                     "would_stop": would_stop,
+                    // It may have been moved by hand; said before anything goes.
+                    "note": not_there.as_deref().map(complete::not_there_line),
                 }),
                 PlanStep::Store {
                     app, would_stop, ..
@@ -767,6 +783,7 @@ fn apply_step(
             target,
             leftovers,
             would_stop,
+            ..
         } => {
             out["kind"] = json!("program");
             // Without its uninstaller nobody else would notice that its drive is not there, then or now, or that it is in no known place any more.
@@ -1190,6 +1207,8 @@ mod tests {
         away: Option<PathBuf>,
         /// The folder that is gone.
         gone: Option<PathBuf>,
+        /// Why the uninstaller cannot start.
+        missing: Option<String>,
     }
 
     impl FakePc {
@@ -1256,6 +1275,7 @@ mod tests {
             stop: None,
             away: None,
             gone: None,
+            missing: None,
         }
     }
 
@@ -1359,6 +1379,9 @@ mod tests {
         }
         fn uninstaller_stop(&self, _plan: &UninstallPlan, starts: bool) -> Option<String> {
             starts.then(|| self.stop.clone()).flatten()
+        }
+        fn uninstaller_missing(&self, _plan: &UninstallPlan) -> Option<String> {
+            self.missing.clone()
         }
         fn away(&self, dir: &Path) -> bool {
             self.away
@@ -2254,6 +2277,48 @@ mod tests {
             assert!(!recorder.calls().iter().any(went), "{done}");
             assert_eq!(done["steps"][0]["failed"], true, "{done}");
         }
+    }
+
+    #[test]
+    fn a_plan_whose_uninstaller_cannot_start_lists_nothing_to_go() {
+        let asked = serde_json::from_value(json!({ "programs": ["Example Player"] })).unwrap();
+        let step = |missing: Option<&str>| {
+            let mut pc = pc();
+            let p = &mut pc.programs[0];
+            p.uninstall_string = Some(r"C:\Launcher\launcher.exe launcher://uninstall/1".into());
+            p.quiet_uninstall_string = None;
+            p.install_location = None;
+            pc.missing = missing.map(str::to_string);
+            let plan = make_plan(&pc, &asked).unwrap();
+            plan_json("1", &plan, &pc)["steps"][0].clone()
+        };
+        let why = "The folder of the game is not there";
+        let stopped = step(Some(why));
+        assert_eq!(stopped["uninstaller_step"]["action"], "run", "{stopped}");
+        assert_eq!(stopped["would_stop"], why);
+        assert_eq!(stopped["leftovers"], json!([]));
+        let runs = step(None);
+        assert_eq!(runs["would_stop"], Value::Null);
+        assert_ne!(runs["leftovers"], json!([]));
+    }
+
+    #[test]
+    fn a_plan_says_that_the_folder_of_a_program_is_not_there() {
+        const HOME: &str = r"D:\Apps\Example Player";
+        let asked = serde_json::from_value(json!({ "programs": ["Example Player"] })).unwrap();
+        let note = |gone: bool| {
+            let mut pc = pc();
+            let p = &mut pc.programs[0];
+            p.uninstall_string = Some(format!(r#""{HOME}\uninstall.exe" /S"#));
+            p.quiet_uninstall_string = None;
+            p.install_location = Some(HOME.to_string());
+            pc.gone = gone.then(|| PathBuf::from(HOME));
+            let plan = make_plan(&pc, &asked).unwrap();
+            plan_json("1", &plan, &pc)["steps"][0]["note"].clone()
+        };
+        let said = note(true);
+        assert!(said.as_str().is_some_and(|s| s.contains(HOME)), "{said}");
+        assert_eq!(note(false), Value::Null);
     }
 
     #[test]

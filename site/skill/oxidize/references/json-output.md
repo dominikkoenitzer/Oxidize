@@ -143,6 +143,7 @@ An object:
 | `program` | Program |
 | `command` | string, the uninstall command line |
 | `uninstaller_step` | whether the uninstaller runs: `{ "action": "run", "silent": bool, "reason" }` or `{ "action": "skip", "reason" }`. Reasons to run: `"Windows Installer product"`, `"installed for all users"`, `"no folder of its own is known"`, `"its folder is asked about and may stay"`, `"owns something machine-wide"`, `"where it is installed is not recorded"`, `"it is not in the folder its entry records"`, `"asked for"` (with `--use-uninstaller`). Reasons to skip: `"installed for this user only; Oxidize removes all of it"`, `"no longer registered"`. |
+| `not_there` | string or null: the program's own folder when it is missing on a connected drive. The user may have moved the program, so ask before you remove it |
 | `level` | the lowest confidence removed, see above |
 | `report` | ScanReport, what the removal works from. In a dry run, everything a scan finds as if the program were gone. |
 | `seconds` | number, how long the run took |

@@ -12,7 +12,7 @@ macro_rules! println {
     };
 }
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -729,6 +729,16 @@ pub(crate) fn same_program(a: &Program, b: &Program) -> bool {
     a.id() == b.id() && a.source == b.source
 }
 
+/// The line under a program of a plan that is not in its folder, there before the question and before a run that asks none.
+fn not_there_in_plan(
+    b: &Planned,
+    target: &ScanTarget,
+    there: &dyn Fn(&Path) -> bool,
+) -> Option<String> {
+    complete::not_there(&b.program, target, &b.plan, there)
+        .map(|dir| complete::not_there_line(&dir))
+}
+
 /// Show the whole plan, ask once, then uninstall the programs and remove the
 /// Store apps one after another, each with its own leftover scan, removal
 /// and backup.
@@ -779,6 +789,14 @@ fn uninstall_batch(
                 Step::Program(b) => {
                     println!("  {}. {}", i + 1, program_head(&b.program));
                     println!("     {}", term::dim(&b.plan.display()));
+                    let there = |dir: &Path| !crate::system::is_missing(dir);
+                    if let Some(line) = targets[i]
+                        .as_ref()
+                        .filter(|_| !keep)
+                        .and_then(|t| not_there_in_plan(b, t, &there))
+                    {
+                        println!("     {line}");
+                    }
                     for line in ends_in_plan(&ends[i]) {
                         println!("     {}", term::dim(&line));
                     }
@@ -1535,6 +1553,7 @@ fn complete_json(
         "program": program,
         "command": plan.display(),
         "uninstaller_step": out.vendor,
+        "not_there": out.not_there,
         "level": level.label(),
         "report": out.report,
         "machine_only": out.report.machine_only,
@@ -5043,6 +5062,7 @@ mod tests {
             },
             would_end: Vec::new(),
             would_stop: None,
+            not_there: None,
             vendor: complete::VendorStep::Skip {
                 reason: "installed for this user only".to_string(),
             },

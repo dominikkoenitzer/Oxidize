@@ -5,8 +5,10 @@ only read. To remove a program the assistant first calls `plan_removal`, which
 changes nothing either: it returns the uninstaller and whether it runs at all,
 every leftover that would go with its path, size, confidence and reason,
 whether administrator rights are needed, whether a backup is kept, and in
-`would_stop` why the protected list would keep an uninstaller from starting or
-that the drive of the program is not connected, in which case nothing goes.
+`would_stop` why the protected list would keep an uninstaller from starting, why
+the uninstaller cannot start, or that the drive of the program is not connected;
+in the last two cases nothing goes. `note` names the program's folder when it is
+not there, as you may have moved the program.
 `apply_removal_plan` carries out a plan made in the same session, exactly as
 shown and only once, after closing copies of the program still running from
 its folders. It takes nothing the plan did not list. What another program has

@@ -345,6 +345,56 @@ pub fn in_windows_dir(p: &Path) -> bool {
     path_under(p, &windir())
 }
 
+/// Does the file say that Microsoft made it? One that cannot be read, or says nothing, does not.
+pub fn made_by_microsoft(file: &Path) -> bool {
+    company_of(file).is_some_and(|c| {
+        c.split(|ch: char| !ch.is_alphanumeric())
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case("microsoft"))
+    })
+}
+
+/// The company name in the version details of a file.
+fn company_of(file: &Path) -> Option<String> {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let name = HSTRING::from(file.as_os_str());
+    // SAFETY: `name` is a live nul-terminated string.
+    let size = unsafe { GetFileVersionInfoSizeW(&name, None) };
+    if size == 0 {
+        return None;
+    }
+    // Words of four bytes, as the details must lie on such a border.
+    let mut block = vec![0u32; (size as usize).div_ceil(4)];
+    // SAFETY: `block` holds at least `size` bytes.
+    unsafe { GetFileVersionInfoW(&name, None, size, block.as_mut_ptr().cast()) }.ok()?;
+    let ask = |sub: PCWSTR| -> Option<(*const u16, usize)> {
+        let mut at = std::ptr::null_mut();
+        let mut len = 0u32;
+        // SAFETY: `block` was filled above and outlives what is read from it.
+        let found = unsafe { VerQueryValueW(block.as_ptr().cast(), sub, &mut at, &mut len) };
+        (found.as_bool() && !at.is_null() && len > 0)
+            .then_some((at.cast_const().cast(), len as usize))
+    };
+    // Each language and code page is a pair of words; the length is in bytes.
+    let (pairs, bytes) = ask(w!("\\VarFileInfo\\Translation"))?;
+    // SAFETY: Windows gave `bytes` bytes at `pairs`, inside `block`.
+    let pairs = unsafe { std::slice::from_raw_parts(pairs, bytes / 2) };
+    pairs.as_chunks::<2>().0.iter().find_map(|p| {
+        let sub = HSTRING::from(format!(
+            "\\StringFileInfo\\{:04x}{:04x}\\CompanyName",
+            p[0], p[1]
+        ));
+        let (text, len) = ask(PCWSTR(sub.as_ptr()))?;
+        // SAFETY: Windows gave `len` characters at `text`, inside `block`.
+        let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+        let text = text.trim_end_matches('\0').trim();
+        (!text.is_empty()).then(|| text.to_string())
+    })
+}
+
 /// Is nothing at `p`, as Windows says? A path it cannot look at, for want of
 /// rights or for any other reason, is not missing.
 pub fn is_missing(p: &Path) -> bool {
@@ -1865,6 +1915,15 @@ mod tests {
         // Named without its `.exe`, the program still ends before the argument.
         let line = format!("{} --run {}", dir.join("tool").display(), app.display());
         assert_eq!(command_exe(&line), Some(tool.clone()));
+    }
+
+    #[test]
+    fn a_file_says_who_made_it() {
+        let own = windows_dir().join("System32").join("spoolsv.exe");
+        assert!(made_by_microsoft(&own), "{:?}", company_of(&own));
+        // This test program has no such details, and a missing file says nothing.
+        assert!(!made_by_microsoft(&std::env::current_exe().unwrap()));
+        assert!(!made_by_microsoft(&windows_dir().join("no such file.exe")));
     }
 
     #[test]

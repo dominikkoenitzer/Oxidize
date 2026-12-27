@@ -79,6 +79,10 @@ impl Inspect for ThisPc {
         uninstall::dry_run_stop(plan, starts).map(|stop| stop.0)
     }
 
+    fn uninstaller_missing(&self, plan: &UninstallPlan) -> Option<String> {
+        uninstall::missing_program(plan)
+    }
+
     fn away(&self, dir: &Path) -> bool {
         system::out_of_reach(dir)
     }

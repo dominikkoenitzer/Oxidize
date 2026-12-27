@@ -11,6 +11,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use chrono::NaiveDate;
@@ -154,6 +155,8 @@ enum Msg {
     Scan {
         id: String,
         report: ScanReport,
+        /// The program's own folder, when it is not there.
+        not_there: Option<PathBuf>,
     },
     Uninstalled {
         program: Program,
@@ -219,7 +222,8 @@ enum Confirm {
     /// The documents of a person's that the removal of these items left.
     Documents(Vec<Leftover>, String, SafetyContext, DeletionOutcome),
     /// With what the scan lists: the question shows it, and nothing else goes.
-    Complete(Program, SafetyContext, ScanReport),
+    /// The folder is the program's own, when it is not there.
+    Complete(Program, SafetyContext, ScanReport, Option<PathBuf>),
     /// What to clean, and the question that asks about it.
     Clean(clean::Choice, String),
     /// Clear the usage traces; the question that asks about it.
@@ -333,6 +337,9 @@ struct OxidizeApp {
     restore_backup: fn(&str, bool) -> Result<Vec<RestoreItem>, String>,
     /// What a scan runs on its worker thread; a test puts a stand-in here.
     scan_program: fn(&Program) -> ScanReport,
+    not_there: fn(&Program) -> Option<PathBuf>,
+    /// The folder of the scanned program, when it was not there.
+    scan_not_there: Option<PathBuf>,
     /// What a list reload runs on its worker thread; a test puts a stand-in here.
     read_programs: fn(bool) -> Vec<Program>,
     /// What the dry run of an uninstaller reads on its worker thread; a test puts a stand-in here.
@@ -358,6 +365,19 @@ fn scan_program(program: &Program) -> ScanReport {
     let target = scanner::build_target_with(program, &snap);
     let installed = uninstall::still_installed(program);
     scanner::scan_with(&target, installed, &snap)
+}
+
+/// The folder of `program`, when it is not there. A program with no uninstaller has a list of its own.
+fn not_there(program: &Program) -> Option<PathBuf> {
+    let there = |dir: &Path| !oxidize::system::is_missing(dir);
+    // Most are where they say, and then nothing more is read.
+    let recorded = scanner::recorded_install_folder(program);
+    if recorded.is_some_and(|dir| dir.is_absolute() && there(&dir)) {
+        return None;
+    }
+    let plan = uninstall::plan_or_none(program, false).ok()?;
+    let target = scanner::build_target(program);
+    complete::not_there(program, &target, &plan, &there)
 }
 
 /// The line the dry run of an uninstaller ends with: the run's own sentence when its file or the protected list stops it.
@@ -413,6 +433,8 @@ impl OxidizeApp {
             rx,
             restore_backup,
             scan_program,
+            not_there,
+            scan_not_there: None,
             read_programs: registry::enumerate_installed_programs,
             dry_run_refusal: uninstall::dry_run_refusal,
         }
@@ -535,8 +557,10 @@ impl OxidizeApp {
         self.led = None;
         self.status = scanning_status(&program.display_name);
         let scan_program = self.scan_program;
+        let not_there = self.not_there;
         self.spawn(ctx, move || Msg::Scan {
             id: pick(&program),
+            not_there: not_there(&program),
             report: scan_program(&program),
         });
     }
@@ -1215,7 +1239,11 @@ impl OxidizeApp {
                     }
                     self.spawn_icon_load(ctx);
                 }
-                Msg::Scan { id, report } if self.selected.as_deref() == Some(id.as_str()) => {
+                Msg::Scan {
+                    id,
+                    report,
+                    not_there,
+                } if self.selected.as_deref() == Some(id.as_str()) => {
                     // High-confidence items start checked, as on the command line.
                     // A program that is still installed shows its footprint with
                     // nothing checked.
@@ -1243,9 +1271,15 @@ impl OxidizeApp {
                         };
                     }
                     self.say_part(report.machine_only);
+                    self.scan_not_there = not_there;
                     if let Some(p) = self.ask_after_scan.take().filter(|p| pick(p) == id) {
                         let shown = report.clone();
-                        self.confirm = Some(Confirm::Complete(p, self.safety_ctx(), shown));
+                        self.confirm = Some(Confirm::Complete(
+                            p,
+                            self.safety_ctx(),
+                            shown,
+                            self.scan_not_there.clone(),
+                        ));
                     }
                     self.scan_for = Some(id);
                     self.scan = Some(report);
@@ -1463,7 +1497,9 @@ impl OxidizeApp {
             Confirm::Documents(_, _, ctx, o) => {
                 documents::question(&o.documents, ctx.make_backups).unwrap_or_default()
             }
-            Confirm::Complete(p, ctx, _) => complete_confirm_text(&p.display_name, ctx),
+            Confirm::Complete(p, ctx, _, not_there) => {
+                complete_confirm_text(&p.display_name, ctx, not_there.as_deref())
+            }
             Confirm::Clean(_, text) => text.clone(),
             Confirm::Traces(text) => text.clone(),
         };
@@ -1481,7 +1517,7 @@ impl OxidizeApp {
                 ),
                 !ctx.make_backups,
             ),
-            Confirm::Complete(_, ctx, _) => ("Remove completely".to_string(), !ctx.make_backups),
+            Confirm::Complete(_, ctx, ..) => ("Remove completely".to_string(), !ctx.make_backups),
             Confirm::Clean(choice, _) => (
                 match &self.cleanup.analysis {
                     Some((_, a)) => format!("Clean {}", util::human_size(a.chosen_bytes(choice))),
@@ -1496,7 +1532,7 @@ impl OxidizeApp {
         };
 
         let goes = match self.confirm.as_ref().unwrap() {
-            Confirm::Complete(_, _, shown) => goes_completely(shown),
+            Confirm::Complete(_, _, shown, _) => goes_completely(shown),
             Confirm::Documents(_, _, _, o) => documents_list(&o.documents),
             Confirm::WithoutUninstaller(_, items, ..) => items
                 .iter()
@@ -1562,7 +1598,7 @@ impl OxidizeApp {
                 Confirm::Documents(items, label, safety, left) => {
                     self.start_remove_documents(ctx, items, label, safety, left)
                 }
-                Confirm::Complete(p, safety, shown) => {
+                Confirm::Complete(p, safety, shown, _) => {
                     self.start_remove_completely(ctx, p, safety, shown.items)
                 }
                 Confirm::Clean(choice, _) => self.start_clean(ctx, choice),
@@ -1653,8 +1689,8 @@ fn goes_completely(shown: &ScanReport) -> Vec<String> {
 }
 
 /// The question "Remove completely" asks, worded from the window's settings.
-fn complete_confirm_text(name: &str, ctx: &SafetyContext) -> String {
-    if ctx.dry_run {
+fn complete_confirm_text(name: &str, ctx: &SafetyContext, not_there: Option<&Path>) -> String {
+    let question = if ctx.dry_run {
         format!(
             "Preview removing {name} completely? Dry run is on: nothing is closed or removed, \
              what is listed here would go, also data its own uninstaller offers to keep, and a \
@@ -1673,6 +1709,10 @@ fn complete_confirm_text(name: &str, ctx: &SafetyContext) -> String {
              here goes permanently, also data its own uninstaller offers to keep, and a folder or \
              key of the vendor's that is empty then. No backup is kept."
         )
+    };
+    match not_there {
+        Some(dir) => format!("{question}\n\n{}", complete::not_there_line(dir)),
+        None => question,
     }
 }
 
@@ -1757,6 +1797,9 @@ fn complete_log(name: &str, out: &Outcome, dry_run: bool) -> Vec<String> {
         return vec![complete_status(name, out, true)];
     }
     if dry_run {
+        if let Some(dir) = &out.not_there {
+            lines.push(complete::not_there_line(dir));
+        }
         if !out.would_close.is_empty() {
             lines.push(format!(
                 "dry run: would close {}",
@@ -2157,7 +2200,12 @@ impl OxidizeApp {
                                 && self.scan_for.as_deref() == Some(id.as_str()) =>
                         {
                             let shown = report.clone();
-                            self.confirm = Some(Confirm::Complete(p, self.safety_ctx(), shown));
+                            self.confirm = Some(Confirm::Complete(
+                                p,
+                                self.safety_ctx(),
+                                shown,
+                                self.scan_not_there.clone(),
+                            ));
                         }
                         // The question shows what goes, so the scan comes first.
                         _ => {
@@ -4372,6 +4420,7 @@ mod tests {
     fn app() -> OxidizeApp {
         let mut app = OxidizeApp::blank(cleanup::Cleanup::from_file(Ok(stand_in_list())));
         app.scan_program = stand_in_scan;
+        app.not_there = |_| None;
         app.read_programs = stand_in_programs;
         // Neither its file nor the protected list keeps an uninstaller from starting.
         app.dry_run_refusal = |_| None;
@@ -4962,6 +5011,7 @@ mod tests {
         app.select("another-program");
         Msg::Scan {
             id: pick(program),
+            not_there: None,
             report: ScanReport {
                 machine_only: false,
                 program_name: program.display_name.clone(),
@@ -5117,6 +5167,7 @@ mod tests {
         app.tx
             .send(Msg::Scan {
                 id: pick(&program),
+                not_there: None,
                 report,
             })
             .unwrap();
@@ -5280,6 +5331,7 @@ mod tests {
             would_close: Vec::new(),
             would_end: Vec::new(),
             would_stop: None,
+            not_there: None,
             vendor: VendorStep::Skip {
                 reason: "installed for this user only".to_string(),
             },
@@ -5508,19 +5560,27 @@ mod tests {
             make_backups,
         };
         assert_eq!(
-            complete_confirm_text("Example Player", &ctx(false, true)),
+            complete_confirm_text("Example Player", &ctx(false, true), None),
             "Remove Example Player completely? Running copies are asked to close and what is \
              listed here goes, also data its own uninstaller offers to keep, and a folder or key \
              of the vendor's that is empty then. A backup is kept. What its own uninstaller removes, if it runs, is not in the backup."
         );
         assert_eq!(
-            complete_confirm_text("Example Player", &ctx(false, false)),
+            complete_confirm_text("Example Player", &ctx(false, false), None),
             "Remove Example Player completely? Running copies are asked to close and what is \
              listed here goes permanently, also data its own uninstaller offers to keep, and a \
              folder or key of the vendor's that is empty then. No backup is kept."
         );
-        assert!(complete_confirm_text("Example Player", &ctx(true, true))
-            .contains("nothing is closed or removed"));
+        assert!(
+            complete_confirm_text("Example Player", &ctx(true, true), None)
+                .contains("nothing is closed or removed")
+        );
+        // One that is not in its folder is told with the question, a dry run too.
+        let home = Path::new(r"D:\Apps\Example Player");
+        for (dry_run, backup) in [(true, true), (false, true), (false, false)] {
+            let text = complete_confirm_text("Example Player", &ctx(dry_run, backup), Some(home));
+            assert!(text.ends_with(&complete::not_there_line(home)), "{text}");
+        }
     }
 
     #[test]
@@ -5757,10 +5817,14 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = app();
         app.scan_program = installed;
+        app.not_there = |_| Some(PathBuf::from(r"D:\Apps\Example Player"));
         app.act(&ctx, Action::RemoveCompletely(example_program()));
         assert!(app.confirm.is_none() && app.ask_after_scan.is_some());
         wait(&mut app, &ctx);
-        assert!(matches!(app.confirm, Some(Confirm::Complete(..))));
+        assert!(matches!(
+            app.confirm,
+            Some(Confirm::Complete(_, _, _, Some(_)))
+        ));
         // With its scan there it asks at once, and a scan alone never asks.
         app.confirm = None;
         app.act(&ctx, Action::RemoveCompletely(example_program()));
@@ -6588,6 +6652,7 @@ mod tests {
         app.tx
             .send(Msg::Scan {
                 id: ids[0].clone(),
+                not_there: None,
                 report,
             })
             .unwrap();
@@ -6757,6 +6822,7 @@ mod tests {
         app.tx
             .send(Msg::Scan {
                 id: pick(&program),
+                not_there: None,
                 report,
             })
             .unwrap();
@@ -7438,6 +7504,7 @@ mod tests {
         app.tx
             .send(Msg::Scan {
                 id: pick(&program),
+                not_there: None,
                 report: ScanReport {
                     machine_only: false,
                     program_name: "Example Player".to_string(),

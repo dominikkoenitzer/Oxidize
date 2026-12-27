@@ -363,7 +363,7 @@ impl Serialize for Refusal {
 }
 
 /// Said of a sparse package that may go.
-pub const LEFT_BEHIND: &str = "Its program is gone: the program's folder is not there and no installed program claims it. This package is what it left.";
+pub const LEFT_BEHIND: &str = "Its program is not there: its folder is gone and no installed program claims it. This package is what is left.";
 
 /// Identity names of packages Windows or the Store relies on even though
 /// they are not signed as part of Windows.
