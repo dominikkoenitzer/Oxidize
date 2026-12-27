@@ -873,12 +873,30 @@ fn icon_folder(program: &Program, target: &ScanTarget) -> Option<PathBuf> {
     (!foreign).then(|| dir.to_path_buf())
 }
 
+/// Is this where installers keep their own files? It says nothing of where the program is.
+fn in_installer_cache(dir: &Path) -> bool {
+    scanner::path_within_shared_dir(dir)
+        || dir.components().any(|c| {
+            c.as_os_str()
+                .eq_ignore_ascii_case("InstallShield Installation Information")
+        })
+}
+
 /// The folders the program itself is in, as its entry and its uninstall command name them; never one that holds other programs.
 fn homes(program: &Program, target: &ScanTarget, plan: &UninstallPlan) -> Vec<PathBuf> {
-    scanner::recorded_install_folder(program)
-        .or_else(|| icon_folder(program, target))
+    let recorded = scanner::recorded_install_folder(program);
+    let icon = recorded
+        .is_none()
+        .then(|| icon_folder(program, target))
+        .flatten();
+    // Only what the entry itself records may lie in a shared place.
+    let told = icon
         .into_iter()
         .chain(crate::uninstall::command_folders(plan))
+        .filter(|dir| !in_installer_cache(dir));
+    recorded
+        .into_iter()
+        .chain(told)
         .filter(|dir| dir.is_absolute() && !scanner::is_kept_folder(dir))
         .collect()
 }
@@ -1792,6 +1810,46 @@ mod tests {
             remove_completely(&pc, &p, &target(), &msi, &opts);
             assert_eq!(*pc.installed.borrow(), stands || away);
             assert_eq!(paths(&pc.items.borrow()).contains(&DATA), away);
+        }
+    }
+
+    #[test]
+    fn an_installers_own_cache_does_not_tell_where_the_program_is() {
+        for (cache, there) in [
+            (r"C:\ProgramData\Package Cache\{1}", false),
+            (r"C:\Users\me\AppData\Roaming\Microsoft\Installer\{1}", true),
+            (
+                r"C:\Program Files (x86)\InstallShield Installation Information\{1}",
+                false,
+            ),
+        ] {
+            let mut p = program(Hive::CurrentUser);
+            p.install_location = None;
+            p.display_icon = Some(format!(r"{cache}\setup.exe,0"));
+            let mut setup = plan(false);
+            setup.argv = vec![format!(r"{cache}\setup.exe"), "/uninstall".to_string()];
+            let list = vec![entry(), dir(DATA, Confidence::High)];
+            let mut pc = FakePc::new(list.clone());
+            pc.uninstaller_gone = true;
+            pc.folder_unlisted = there;
+            let first = Options {
+                use_uninstaller: true,
+                ..opts(Confidence::High)
+            };
+            let first = remove_completely(&pc, &p, &target(), &setup, &first);
+            let lead = first.lead.expect("the list is shown");
+            assert!(!lead.program_gone && !lead.place_known, "{cache}");
+            let yes = Options {
+                shown: Some(list),
+                without_uninstaller: Some(FailureKind::Missing),
+                ..opts(Confidence::High)
+            };
+            let out = remove_completely(&pc, &p, &target(), &setup, &yes);
+            assert_eq!(out.error.as_deref(), Some(PLACE_UNKNOWN));
+            nothing_went(&pc);
+            // A folder the entry records itself counts wherever it is.
+            p.install_location = Some(cache.to_string());
+            assert_eq!(homes(&p, &target(), &setup), [Path::new(cache)]);
         }
     }
 
