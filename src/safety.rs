@@ -1137,9 +1137,10 @@ mod tests {
     #[test]
     fn a_link_that_leads_nowhere_goes_as_a_link() {
         let base = crate::backup::TestDir::new("oxidize_dangling_item_test");
-        std::fs::create_dir_all(&*base).unwrap();
         let link = base.join("Lumen");
         for make_backups in [false, true] {
+            // The removal before took the emptied folder along.
+            std::fs::create_dir_all(&*base).unwrap();
             system::tests::junction_unchecked(&link, &base.join("Nowhere"));
             let ctx = removal(false, make_backups);
             let item = folder_item(&link, Confidence::High);
