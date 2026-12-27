@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::protect::{self, Protected};
 use crate::model::Hive;
-use crate::{orphans, registry, util};
+use crate::{registry, util};
 
 /// What a policy says of the place of the cache.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -40,11 +40,8 @@ impl Moved {
         if written.is_empty() {
             return None;
         }
-        // The service reads the value as an account of its own, so a variable of this user says nothing.
-        let raw = written.to_lowercase();
         let expanded = util::expand_env_vars(written).replace('/', "\\");
-        if orphans::per_user(&raw)
-            || raw.contains("%homedrive%")
+        if !same_for_all(written)
             || expanded.contains('%')
             || expanded.split('\\').any(|part| part == "..")
         {
@@ -60,6 +57,27 @@ impl Moved {
             _ => Place::Unclear,
         })
     }
+}
+
+/// The variables Windows sets alike for every account.
+const FOR_ALL: [&str; 9] = [
+    "systemdrive",
+    "systemroot",
+    "windir",
+    "programdata",
+    "allusersprofile",
+    "programfiles",
+    "programfiles(x86)",
+    "programw6432",
+    "public",
+];
+
+/// Does `value` name no variable but those? The service reads it as an account of its own, so any other says nothing here.
+fn same_for_all(value: &str) -> bool {
+    let named = value.split('%').skip(1).step_by(2);
+    named
+        .into_iter()
+        .all(|v| FOR_ALL.contains(&v.to_lowercase().as_str()))
 }
 
 /// Folders the cache is reported in on a drive a policy names.

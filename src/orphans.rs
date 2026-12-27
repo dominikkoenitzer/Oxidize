@@ -345,7 +345,7 @@ fn while_gone(mut item: Leftover, gone: &std::path::Path) -> Leftover {
 }
 
 /// Does a command or folder of the whole machine name a per-user folder? Windows expands it for each account, so it can be there for another one.
-pub(crate) fn per_user(raw: &str) -> bool {
+fn per_user(raw: &str) -> bool {
     const PER_USER: &[&str] = &[
         "%localappdata%",
         "%appdata%",
