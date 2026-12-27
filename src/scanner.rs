@@ -3617,6 +3617,9 @@ fn scan_filesystem(target: &ScanTarget, snap: &Snapshot) -> Vec<Leftover> {
             out
         }));
     }
+    jobs.push(Box::new(move || {
+        scan_common_files(&common_files(), target, other_installs, roots)
+    }));
     let mut out: Vec<Leftover> = run_all(jobs).into_iter().flatten().collect();
     demote_vendor_folders_in_use(&mut out, snap);
     ask_about_install_folder(&mut out, target);
@@ -4396,6 +4399,90 @@ fn match_exe_item(
     score_product(name, target).map(|hit| graded(hit, stands_alone(name, target), target))
 }
 
+/// The service as a leftover, when it is the program's.
+fn match_service(svc: &system::ServiceInfo, target: &ScanTarget) -> Option<Leftover> {
+    let exe = svc.exe.as_deref();
+    if exe.is_some_and(windows_hosted_service) {
+        return None;
+    }
+    let label = svc.display_name.as_deref().unwrap_or(&svc.name);
+    let theirs = exe.is_some_and(|e| in_others_folder(&locate_exe(e), target));
+    let (conf, mut reason) = match_exe_item(&svc.name, exe, target).or_else(|| {
+        (!theirs)
+            .then(|| match_exe_item(label, None, target))
+            .flatten()
+    })?;
+    if exe.is_some_and(system::in_windows_dir) {
+        reason.push_str("; its file stays, as nothing in the Windows folder is removed");
+    }
+    let image = exe
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Some(Leftover::service(svc.name.clone(), &image, conf, reason))
+}
+
+/// Folders named exactly like the program in `Common Files`, where programs keep what they share. Others may use one, so it is worth a look first.
+fn scan_common_files(
+    places: &[PathBuf],
+    target: &ScanTarget,
+    other_installs: &[PathBuf],
+    roots: &[PathBuf],
+) -> Vec<Leftover> {
+    let folders = places
+        .iter()
+        .filter_map(|place| fs::read_dir(place).ok())
+        .flat_map(|entries| entries.flatten())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            !fs_denied(&name)
+                && !path_within_shared_dir(Path::new(&name))
+                && is_exact_product(&name, target)
+        })
+        .map(|e| e.path())
+        .filter(|path| {
+            let key = norm_path_key(path);
+            !is_protected_path_in(path, roots)
+                && !other_installs
+                    .iter()
+                    .any(|o| holds_install(&key, &norm_path_key(o)))
+        });
+    let mut out: Vec<Leftover> = Vec::new();
+    for path in folders {
+        if out
+            .iter()
+            .any(|l| system::path_under(&path, Path::new(&l.path)))
+        {
+            continue;
+        }
+        let size = dir_size(&path);
+        out.push(Leftover::fs(
+            LeftoverKind::Directory,
+            path,
+            Confidence::Medium,
+            "named after the program, in the folder programs share",
+            Some(size),
+            false,
+        ));
+    }
+    out
+}
+
+/// The `Common Files` folders of this PC.
+fn common_files() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for var in [
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "CommonProgramW6432",
+    ] {
+        if let Some(dir) = env_dir(var).filter(|dir| !out.contains(dir)) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
 /// Tasks and autostart values that start a file in `dirs`, the folders that
 /// go with the program, but not in another program's install folder: once
 /// those folders are gone they start nothing. Whatever they are called, an
@@ -4510,32 +4597,7 @@ fn scan_system(target: &ScanTarget, snap: &Snapshot) -> Vec<Leftover> {
     ]);
 
     for svc in snap.services() {
-        if svc
-            .exe
-            .as_deref()
-            .map(windows_hosted_service)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let label = svc.display_name.as_deref().unwrap_or(&svc.name);
-        let theirs = svc
-            .exe
-            .as_deref()
-            .is_some_and(|e| in_others_folder(&locate_exe(e), target));
-        let hit = match_exe_item(&svc.name, svc.exe.as_deref(), target).or_else(|| {
-            (!theirs)
-                .then(|| match_exe_item(label, None, target))
-                .flatten()
-        });
-        if let Some((conf, reason)) = hit {
-            let image = svc
-                .exe
-                .as_deref()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            out.push(Leftover::service(svc.name.clone(), &image, conf, reason));
-        }
+        out.extend(match_service(svc, target));
     }
 
     for task in snap.tasks() {
@@ -5848,6 +5910,51 @@ mod tests {
                 names[0]
             );
         }
+    }
+
+    #[test]
+    fn a_service_with_its_file_in_the_windows_folder_is_the_programs() {
+        let t = name_target("Example Wall", Some("Example Studio"));
+        let file = system::windows_dir()
+            .join("SysWOW64")
+            .join("examplewall32.exe");
+        let svc = |name: &str, exe: &Path| system::ServiceInfo {
+            name: name.to_string(),
+            display_name: None,
+            image_path: exe.display().to_string(),
+            exe: Some(exe.to_path_buf()),
+        };
+        let found = match_service(&svc("Example Wall Service", &file), &t).expect("its service");
+        assert_eq!(found.kind, LeftoverKind::Service);
+        assert!(found.reason.contains("its file stays"), "{}", found.reason);
+        // Another's, and one Windows hosts, are not.
+        assert!(match_service(&svc("Other Service", &file), &t).is_none());
+        let host = system::windows_dir().join("System32").join("svchost.exe");
+        assert!(match_service(&svc("Example Wall Service", &host), &t).is_none());
+    }
+
+    #[test]
+    fn a_folder_of_the_programs_name_in_common_files_is_worth_a_look() {
+        let base = crate::backup::TestDir::new("oxidize_common_files_test");
+        let place = base.join("Common Files");
+        for name in [
+            "Example Wall",
+            "Example Studio",
+            "Example Wall Tools",
+            "Microsoft",
+        ] {
+            fs::create_dir_all(place.join(name)).unwrap();
+        }
+        fs::write(place.join("Example Wall").join("driver.bin"), "1234").unwrap();
+        let t = name_target("Example Wall", Some("Example Studio"));
+        let places = [place.clone(), place.clone()];
+        let found = scan_common_files(&places, &t, &[], &[]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(Path::new(&found[0].path), place.join("Example Wall"));
+        assert_eq!(found[0].confidence, Confidence::Medium);
+        // One another program is installed in is shared.
+        let theirs = [place.join("Example Wall").join("Other Tool")];
+        assert!(scan_common_files(&places, &t, &theirs, &[]).is_empty());
     }
 
     #[test]
