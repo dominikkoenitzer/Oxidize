@@ -1,7 +1,6 @@
 {
   "slug": "oxidize",
   "name": "Oxidize",
-  "url": "https://get-oxidize.vercel.app/",
   "description": "Uninstall programs from your PC and clear out what they leave behind, with one button. Turn on backups and every removal can be undone.",
   "colours": {
     "light": {

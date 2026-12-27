@@ -1,6 +1,6 @@
 # Download page
 
-The page behind https://get-oxidize.vercel.app: static files, no build step on the server.
+The app's own page: static files, no build step. It is not hosted on its own any more.
 It names no author and does not link to this repository.
 
 - `page.json` holds every word on the page and which screenshots it shows.
@@ -55,5 +55,4 @@ It names no author and does not link to this repository.
   The baselines are taken in CI's container (`.github/workflows/site.yml`), so the fonts match from run
   to run. A new screenshot fails CI once; its picture is in the run's snapshots artifact.
 
-Vercel deploys this folder whenever a push to main changes it. `.vercelignore` keeps this README,
-`build.py`, `page.json` and `test/` off the site.
+Nothing deploys this folder.

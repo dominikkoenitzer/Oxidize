@@ -386,12 +386,12 @@ def build(page):
     w(f'<meta name="description" content="{esc(page["description"])}">')
     w(f'<meta property="og:title" content="{esc(name)}">')
     w(f'<meta property="og:description" content="{esc(page["description"])}">')
+    w(f'<meta property="og:site_name" content="{esc(name)}">')
     if page.get("url"):
         # The link preview a chat app shows when someone shares the page.
         url = page["url"]
         w(f'<meta property="og:url" content="{esc(url)}">')
         w('<meta property="og:type" content="website">')
-        w(f'<meta property="og:site_name" content="{esc(name)}">')
         w(f'<meta property="og:image" content="{esc(url)}og.png">')
         w('<meta property="og:image:width" content="1200">')
         w('<meta property="og:image:height" content="630">')
