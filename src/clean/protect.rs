@@ -36,6 +36,8 @@ pub struct Protected {
     keys: Vec<String>,
     /// The lines of the file it was read from, in order, so a save keeps what the user wrote.
     lines: Vec<Line>,
+    /// The keys of the entries `load_for_clean_from` put on it, which no user wrote.
+    ours: Vec<String>,
 }
 
 /// One line of the file, as written.
@@ -674,7 +676,9 @@ pub fn load_for_clean_from(path: &Path) -> Result<Protected> {
     let mut list = load_for_removal_from(path)?;
     for file in std::iter::once(path.to_path_buf()).chain(lists_beside(path)) {
         if let Some(dir) = file.parent() {
-            list.add(&dir.display().to_string());
+            if list.add(&dir.display().to_string()) {
+                list.ours.extend(list.keys.last().cloned());
+            }
         }
     }
     Ok(list)
@@ -682,16 +686,9 @@ pub fn load_for_clean_from(path: &Path) -> Result<Protected> {
 
 /// The entries of `list` without the folders `load_for_clean_from` adds: those of the user's.
 pub fn users_entries(list: &Protected) -> Vec<&str> {
-    let own = file_path().ok();
-    let beside = own.as_deref().map_or_else(users_list_files, lists_beside);
-    let ours: Vec<String> = own
-        .iter()
-        .chain(&beside)
-        .filter_map(|file| file.parent().map(key_of))
-        .collect();
     let written = list.entries.iter().zip(&list.keys);
     written
-        .filter(|(_, key)| !ours.contains(key))
+        .filter(|(_, key)| !list.ours.contains(key))
         .map(|(entry, _)| entry.as_str())
         .collect()
 }
@@ -1252,6 +1249,28 @@ pub(crate) fn under(p: &str, dir: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_for_a_clean_knows_the_users_entries_in_every_thread() {
+        let root = crate::backup::TestDir::new("oxidize_users_entries_test");
+        let file = root.join("Oxidize").join(FILE_NAME);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        use_test_list(&file);
+        let own = file.parent().unwrap().display().to_string();
+        let keep = root.join("Keep").display().to_string();
+        // Oxidize's own folder counts as the user's only where the user wrote it.
+        for lines in [vec![], vec![keep.clone()], vec![own, keep]] {
+            std::fs::write(&file, lines.join("\r\n")).unwrap();
+            let list = load_for_clean().unwrap();
+            assert!(list.covers(&file));
+            assert_eq!(users_entries(&list), lines);
+            // The analysis asks in a thread of its own.
+            std::thread::scope(|s| {
+                let there = s.spawn(|| users_entries(&list) == lines);
+                assert!(there.join().unwrap(), "{lines:?}");
+            });
+        }
+    }
 
     #[test]
     fn an_entry_through_this_machines_admin_share_covers_the_local_folder() {
