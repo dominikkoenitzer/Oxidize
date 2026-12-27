@@ -68,6 +68,7 @@ Enum values, exactly as printed:
 | `version` | string |
 | `signature` | see above |
 | `is_framework`, `is_resource`, `is_bundle`, `is_sparse` | bool |
+| `program_gone` | only on a package with `is_sparse`, and only when it can be told: bool, whether the program it belongs to is gone. With true the package can be removed |
 | `installed_path` | string or null |
 | `installed_date` | string `YYYY-MM-DD` or null |
 | `dependencies` | array of family names |

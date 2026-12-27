@@ -15,6 +15,16 @@
 - A game that its store's launcher uninstalls can be removed without that
   launcher when the game's folder is gone or the launcher is missing or does
   not start. For a game whose folder is gone the launcher is no longer opened.
+- A program installed for you alone whose folder is on a drive that is not
+  connected keeps its entry and its settings. The run, its dry run, the window
+  and the assistant server say so and remove nothing.
+- A package that only gives a program its place in Windows, as for an entry in
+  the right-click menu, can be removed once that program is gone: its folder is
+  not there and no installed program claims the package. Where that cannot be
+  told it stays.
+- A folder with the program's exact name in `Common Files` is listed. Other
+  programs may use it, so it is Medium.
+- A service whose file is in the Windows folder says that the file stays.
 
 ## 0.2.24, 2026-12-27
 

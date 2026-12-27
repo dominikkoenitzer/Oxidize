@@ -165,7 +165,8 @@ Enter means no, and neither `--yes` nor `--json` answers it. The program's own
 entry goes last, and only when its folder is gone. Where its entry names no
 folder at all, the program counts as still installed: the list is shown, and
 nothing of it can go. While the drive of the program is not connected, the run
-ends with an error and lists nothing. A program with no uninstall command never
+ends with an error and lists nothing, also for a program Oxidize would remove
+without its uninstaller. A program with no uninstall command never
 goes without this question; one that Oxidize removes without its uninstaller
 (see `uninstaller_step`) does not, as nothing is run for it. A program
 installed for all users whose uninstaller ended with an error needs an elevated
@@ -282,4 +283,6 @@ and one that stays, a helper without a window too, stops the removal. A data fol
 `%LOCALAPPDATA%\Packages` afterwards is a high-confidence leftover, name
 matches elsewhere are medium at most, and both go like any other leftover,
 into a backup with `--backup`. A protected app is never removed, and Windows may bring back an app
-it installs for every new account.
+it installs for every new account. A package that only gives an installed
+program its place in Windows goes with that program; once the program is proven
+gone, the package can be removed by itself, and the dry run says so.

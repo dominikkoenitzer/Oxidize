@@ -172,4 +172,4 @@ Registry keys and values under `SOFTWARE` in HKCU and HKLM, in both the 32- and 
 - A vendor folder that also holds other products.
 - Subkeys of the vendor's key that name another program's files or hold what other programs registered there.
 - Scheduled tasks under `\Microsoft`.
-- Store apps that are part of Windows, frameworks, resource packages, bundles, packages that belong to a normal program, apps other apps depend on, and the ones on its keep list: the Store, its helpers, Windows components and app runtimes. `list` shows these as `protected` with the reason.
+- Store apps that are part of Windows, frameworks, resource packages, bundles, packages that belong to a normal program unless that program is proven gone, apps other apps depend on, and the ones on its keep list: the Store, its helpers, Windows components and app runtimes. `list` shows these as `protected` with the reason.
