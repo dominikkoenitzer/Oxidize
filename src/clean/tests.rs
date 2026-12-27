@@ -150,6 +150,8 @@ impl Pc {
             local_appdata: Some(local),
             roaming_appdata: Some(root.join("Roaming")),
             windows_old: Some(root.join("Windows.old")),
+            component_store: Some(root.join(r"Windows\WinSxS")),
+            delivery_cache: Some(root.join(r"Windows\DeliveryOptimization")),
             system_drive: Some(root.to_path_buf()),
             build_roots: vec![root.to_path_buf()],
             machine_only: false,
@@ -808,6 +810,56 @@ fn windows_old_counts_as_removed_only_once_it_is_gone() {
     let done = clean_with(&pc, &a, &choice, &Protected::default(), true, &tools);
     assert_eq!(done[0].removed, 1);
     assert!(!done[0].failed());
+}
+
+#[test]
+fn a_protected_component_store_or_delivery_cache_is_not_cleaned() {
+    let pc = Pc::new("tools-protected");
+    let store = pc.places.component_store.clone().unwrap();
+    let cache = pc.places.delivery_cache.clone().unwrap();
+    // The tools clear all a folder holds, so one protected inside it keeps it too.
+    for (name, listed) in [
+        ("the folders", [store.clone(), cache.clone()]),
+        (
+            "a folder in each",
+            [store.join("Keep"), cache.join(r"Cache\Keep")],
+        ),
+    ] {
+        for d in &listed {
+            fs::create_dir_all(d).unwrap();
+        }
+        let protected = Protected::new(listed.iter().map(|d| d.display().to_string()));
+        let tools = FakeTools::default();
+        *tools.delivery.lock().unwrap() = (4, 900);
+        let a = analyse_with(&pc, &protected, true, &[], &tools, &no_orphans);
+        let both = [Category::ComponentStore, Category::DeliveryOptimization];
+        assert!(
+            a.choice(&both, Confidence::High).categories.is_empty(),
+            "{name}"
+        );
+        // Chosen by hand, though the analysis offers nothing to choose.
+        let chosen = Choice {
+            categories: both.to_vec(),
+            folders: Vec::new(),
+            outright: Vec::new(),
+        };
+        let done = clean_with(&pc, &a, &chosen, &protected, true, &tools);
+        let calls = tools.calls();
+        assert!(!calls.contains(&"component_cleanup"), "{name}: {calls:?}");
+        assert!(
+            !calls.contains(&"delete_delivery_cache"),
+            "{name}: {calls:?}"
+        );
+        assert_eq!(done.len(), 2, "{name}");
+        for d in &done {
+            assert_eq!((d.removed, d.freed), (0, 0), "{name}: {:?}", d.category);
+            assert!(
+                d.kept.iter().any(|k| k.reason == KeptReason::Protected),
+                "{name}: {:?}",
+                d.category
+            );
+        }
+    }
 }
 
 #[test]

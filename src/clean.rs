@@ -710,6 +710,9 @@ pub struct Places {
     pub local_appdata: Option<PathBuf>,
     pub roaming_appdata: Option<PathBuf>,
     pub windows_old: Option<PathBuf>,
+    /// The folders the component store and Delivery Optimization cleanups work in.
+    pub component_store: Option<PathBuf>,
+    pub delivery_cache: Option<PathBuf>,
     /// The drive Windows is on, for measuring what a Windows tool freed.
     pub system_drive: Option<PathBuf>,
     /// Where stale build output is looked for: the user's profile.
@@ -800,6 +803,10 @@ impl Places {
             local_appdata: local,
             roaming_appdata: env("APPDATA"),
             windows_old: windows::windows_old(),
+            component_store: Some(windir.join("WinSxS")),
+            delivery_cache: Some(windir.join(
+                r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization",
+            )),
             system_drive: windir.ancestors().last().map(Path::to_path_buf),
             build_roots: env("USERPROFILE").into_iter().collect(),
             machine_only: false,
@@ -841,8 +848,8 @@ pub fn analyse(places: &Places, opts: &Options) -> Analysis {
             s.spawn(|| crash_dumps(places, opts)),
             s.spawn(|| recycle_bin(places, opts)),
             s.spawn(|| browser_cache(places, opts)),
-            s.spawn(|| component_store(opts)),
-            s.spawn(|| delivery_optimization(opts)),
+            s.spawn(|| component_store(places, opts)),
+            s.spawn(|| delivery_optimization(places, opts)),
             s.spawn(|| windows_old(places, opts)),
             s.spawn(|| orphans(opts)),
             s.spawn(|| build_output(places, opts)),
@@ -1065,9 +1072,17 @@ fn browser_cache(places: &Places, opts: &Options) -> Finding {
     f
 }
 
-fn component_store(opts: &Options) -> Finding {
+fn component_store(places: &Places, opts: &Options) -> Finding {
     let mut f = Finding::new(Category::ComponentStore);
     f.size_known = false;
+    if places
+        .component_store
+        .as_ref()
+        .is_some_and(|d| opts.protected.touches(d))
+    {
+        f.keep(KeptReason::Protected, 0, 0);
+        return f;
+    }
     if !opts.elevated {
         f.needs_admin = true;
         f.keep(KeptReason::NeedsAdmin, 0, 0);
@@ -1100,11 +1115,17 @@ fn component_store(opts: &Options) -> Finding {
     f
 }
 
-fn delivery_optimization(opts: &Options) -> Finding {
+fn delivery_optimization(places: &Places, opts: &Options) -> Finding {
     let mut f = Finding::new(Category::DeliveryOptimization);
     match opts.tools.delivery_cache() {
         Ok((count, bytes)) => {
-            if opts.elevated {
+            if places
+                .delivery_cache
+                .as_ref()
+                .is_some_and(|d| opts.protected.touches(d))
+            {
+                f.keep(KeptReason::Protected, count, bytes);
+            } else if opts.elevated {
                 f.count = count;
                 f.bytes = bytes;
                 if count > 0 {
