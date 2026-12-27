@@ -1078,7 +1078,7 @@ fn uninstall_program(program: &Program, how: &How, levels: &LevelOpts, g: &Globa
     // One reading of the machine for the target and the first scan.
     let snap = scanner::Snapshot::new();
     let target = scanner::build_target_with(program, &snap);
-    let plan = uninstall::plan(program, how.silent)?;
+    let plan = uninstall::plan_or_none(program, how.silent)?;
 
     let running = if how.keep {
         Vec::new()
@@ -1088,7 +1088,11 @@ fn uninstall_program(program: &Program, how: &How, levels: &LevelOpts, g: &Globa
     let ends = ends_for(&target, &running, &system::has_window, how);
     if !g.json {
         println!("{}", program_head(program));
-        println!("  {}", term::dim(&plan.display()));
+        if plan.argv.is_empty() {
+            println!("  {}", term::dim(uninstall::NO_COMMAND));
+        } else {
+            println!("  {}", term::dim(&plan.display()));
+        }
         for line in ends_in_plan(&ends) {
             println!("  {}", term::dim(&line));
         }
@@ -1394,14 +1398,29 @@ fn run_uninstall(
         wait,
         first: std::cell::RefCell::new(snap),
         ends,
+        agreed: false,
     };
     let opts = complete::Options {
         level,
         dry_run: g.dry_run,
         use_uninstaller: how.use_uninstaller,
         shown: None,
+        without_uninstaller: None,
     };
-    let out = complete::remove_completely(&pc, program, target, plan, &opts);
+    let mut out = complete::remove_completely(&pc, program, target, plan, &opts);
+    if let Some(lead) = out.lead.clone().filter(|_| !g.json) {
+        let shown = selected_leftovers(&lead.report, levels);
+        if show_lead(name, &lead, &shown, g) {
+            // A second run of its own, for the list that was just agreed to.
+            let pc = CliPc { agreed: true, ..pc };
+            let opts = complete::Options {
+                shown: Some(shown),
+                without_uninstaller: Some(lead.why.kind),
+                ..opts
+            };
+            out = complete::remove_completely(&pc, program, target, plan, &opts);
+        }
+    }
     let v = &out.verdict;
 
     let mut json_out = complete_json(program, plan, &out, level, g.dry_run);
@@ -1431,6 +1450,74 @@ fn run_uninstall(
             .count(),
         end: out.end,
     })
+}
+
+/// What a failed or missing uninstaller leaves to do: why, and how the program stands.
+fn lead_lines(name: &str, lead: &complete::Lead) -> [String; 2] {
+    let stands = if lead.program_gone {
+        format!("The files of {name} are gone. What is left of it is listed here.")
+    } else {
+        format!("{name} is still installed. What it has on this PC is listed here.")
+    };
+    [lead.why.why.clone(), stands]
+}
+
+/// The question that is only about removing the list of a failed uninstaller.
+fn lead_question(name: &str, items: usize, lead: &complete::Lead, backup: bool) -> String {
+    let what = plural(items, "item", "items");
+    let how = if lead.program_gone {
+        format!("Remove {what}")
+    } else {
+        format!("Remove {what} of {name} without its own uninstaller")
+    };
+    if backup {
+        format!("{how}? Backups are kept for restore.")
+    } else {
+        format!("{how} permanently?")
+    }
+}
+
+/// Show the list a failed or missing uninstaller leads to and ask about it. The yes to the uninstall never covers it and neither does `-y`; Enter means no.
+fn show_lead(name: &str, lead: &complete::Lead, shown: &[Leftover], g: &Global) -> bool {
+    println!();
+    for line in lead_lines(name, lead) {
+        term::warn(&line);
+    }
+    // Only what the question is about, so the yes is to exactly this list.
+    render_report(&ScanReport {
+        items: shown.to_vec(),
+        ..lead.report.clone()
+    });
+    if shown.is_empty() || !lead_asks(g) {
+        println!();
+        term::info(if g.dry_run {
+            "dry run: the real run asks before it removes any of these."
+        } else {
+            "Nothing of it was removed. Without -y, Oxidize asks whether to remove these items."
+        });
+        return false;
+    }
+    if safety::needs_elevation(shown) && !safety::is_elevated() {
+        term::warn(
+            "some items need administrator rights; run from an elevated terminal or add --elevate",
+        );
+    }
+    let ctx = g.safety();
+    print_documents(&documents::in_items(shown));
+    let (folders, keys) = safety::would_empty(shown, ctx.keep_emptied_parents);
+    let emptied = print_emptied(&folders, &keys);
+    println!();
+    let question = lead_question(name, shown.len() + emptied, lead, ctx.make_backups);
+    let yes = term::confirm(&question, false);
+    if !yes {
+        term::info("Nothing of it was removed.");
+    }
+    yes
+}
+
+/// May the question about a failed uninstaller's list be asked? Nobody answers it for the person.
+fn lead_asks(g: &Global) -> bool {
+    !g.yes && !g.json && !g.dry_run
 }
 
 /// A complete removal as JSON. Stable fields for scripts: `nothing_left`,
@@ -1493,8 +1580,21 @@ fn complete_json(
     if let Some(e) = &out.error {
         json_out["error"] = json!(e);
     }
+    if let Some(lead) = &out.lead {
+        json_out["uninstaller_failed"] = lead_json(lead);
+    }
     set_error_chain(&mut json_out, out.error_chain.clone());
     json_out
+}
+
+/// A failed or missing uninstaller in a new field: which it is, and the list a person can say yes to in a terminal or the window. Nothing of it was removed.
+fn lead_json(lead: &complete::Lead) -> serde_json::Value {
+    json!({
+        "kind": lead.why.kind,
+        "why": lead.why.why,
+        "program_gone": lead.program_gone,
+        "items": lead.report.items,
+    })
 }
 
 /// The end of a complete removal in words.
@@ -1530,7 +1630,8 @@ fn print_complete(name: &str, out: &complete::Outcome, dry_run: bool) {
             c.error.as_deref().unwrap_or("unknown error")
         ));
     }
-    if let Some(e) = &out.error {
+    // A failed uninstaller's reason stands above its list already.
+    if let Some(e) = out.error.as_ref().filter(|_| out.lead.is_none()) {
         term::error(e);
     }
     println!();
@@ -1540,9 +1641,13 @@ fn print_complete(name: &str, out: &complete::Outcome, dry_run: bool) {
             term::green("Nothing left."),
             term::dim(&format!("{:.1} s", out.seconds))
         );
-    } else if out.uninstaller_left_it_registered() {
+    } else if out.uninstaller_left_it_registered() && out.lead.is_none() {
         term::warn(&format!(
             "{name} is still registered. The uninstaller may have been cancelled or is still running."
+        ));
+    } else if out.entry_stays() {
+        term::warn(&format!(
+            "{name} stays in the list of installed programs, as a part of it is still there."
         ));
     }
     say_part(out.report.machine_only);
@@ -1602,6 +1707,8 @@ struct CliPc<'a> {
     first: std::cell::RefCell<Option<scanner::Snapshot>>,
     /// The windowless processes the confirmed plan named to end.
     ends: Vec<complete::Running>,
+    /// The list was shown and agreed to by its own question, so no other one is asked.
+    agreed: bool,
 }
 
 impl complete::Pc for CliPc<'_> {
@@ -1691,6 +1798,9 @@ impl complete::Pc for CliPc<'_> {
     }
 
     fn remove(&self, items: &[Leftover], label: &str) -> Result<DeletionOutcome> {
+        if self.agreed {
+            return remove_agreed(items, label, self.g);
+        }
         if !self.g.json {
             render_report(&ScanReport {
                 machine_only: false,
@@ -1727,7 +1837,7 @@ impl complete::Pc for CliPc<'_> {
     ) -> Result<DeletionOutcome> {
         // The removal was agreed to already; these are Windows' records of
         // what it took, which only show once it is gone.
-        if !self.g.json {
+        if !self.g.json && !self.agreed {
             println!();
             println!("{}", term::dim("found once the files were gone"));
             render_report(&ScanReport {
@@ -1823,12 +1933,15 @@ fn run_uninstall_keep(
         } else {
             (std::process::Stdio::inherit, None)
         };
-        let ran = uninstall::start(plan, io(), io(), max, || {
+        let ran = match uninstall::start(plan, io(), io(), max, || {
             format!(
                 "was still running after {} s",
                 complete::VENDOR_WAIT.as_secs()
             )
-        })?;
+        }) {
+            Ok(ran) => ran,
+            Err(e) => return keep_without_uninstaller(program, target, plan, e, g),
+        };
         if !g.json {
             println!("Uninstaller {}.", ran.said);
         }
@@ -1884,6 +1997,36 @@ fn run_uninstall_keep(
         left: 0,
         end: uninstall::End::Ran,
     })
+}
+
+/// `--keep` with a missing uninstaller: the list it leads to is shown and nothing is asked. Any other error stays one.
+fn keep_without_uninstaller(
+    program: &Program,
+    target: &ScanTarget,
+    plan: &uninstall::UninstallPlan,
+    e: anyhow::Error,
+    g: &Global,
+) -> Result<ProgramRun> {
+    let pc = complete::ThisPc {
+        safety: g.safety(),
+        quiet: true,
+    };
+    let lead = uninstall::failure_of(&e)
+        .and_then(|why| complete::lead_on(&pc, program, target, plan, why, None));
+    let Some(lead) = lead else {
+        return Err(e);
+    };
+    if !g.json {
+        for line in lead_lines(&program.display_name, &lead) {
+            term::warn(&line);
+        }
+        render_report(&lead.report);
+    }
+    let mut run = ProgramRun::stopped(program, plan, &e);
+    run.found = lead.report.total();
+    run.json["still_installed"] = json!(true);
+    run.json["uninstaller_failed"] = lead_json(&lead);
+    Ok(run)
 }
 
 /// Said before any Store app is removed, whatever the flags.
@@ -3658,6 +3801,12 @@ fn remove_items(selected: &[Leftover], label: &str, g: &Global) -> Result<Deleti
         return Ok(DeletionOutcome::default());
     }
 
+    remove_agreed(selected, label, g)
+}
+
+/// Remove what a question was answered yes for, then ask about the documents in it.
+fn remove_agreed(selected: &[Leftover], label: &str, g: &Global) -> Result<DeletionOutcome> {
+    let ctx = g.safety();
     let mut outcome = safety::remove_leftovers(selected, label, &ctx)?;
     if !g.json {
         print_outcome(&outcome);
@@ -4913,6 +5062,7 @@ mod tests {
             error_chain: None,
             refused: None,
             end: uninstall::End::Ran,
+            lead: None,
             seconds: 1.234,
         }
     }
@@ -4958,6 +5108,70 @@ mod tests {
             assert_eq!(run.json["error_chain"], chain.as_str());
             assert_eq!(run.error.as_deref(), Some(error));
         }
+    }
+
+    fn lead(program_gone: bool) -> complete::Lead {
+        complete::Lead {
+            why: uninstall::Failure::missing(uninstall::NO_COMMAND).unwrap(),
+            report: outcome(false).report,
+            program_gone,
+        }
+    }
+
+    #[test]
+    fn no_flag_answers_the_question_about_a_failed_uninstallers_list() {
+        let run = |yes, json, dry_run| Global {
+            dry_run,
+            yes,
+            json,
+            backup: false,
+        };
+        assert!(lead_asks(&run(false, false, false)));
+        for g in [
+            run(true, false, false),
+            run(false, true, false),
+            run(true, true, false),
+            run(false, false, true),
+        ] {
+            assert!(!lead_asks(&g));
+        }
+    }
+
+    #[test]
+    fn a_failed_uninstaller_is_told_with_how_the_program_stands() {
+        let [why, stands] = lead_lines("Example Player", &lead(false));
+        assert_eq!(why, "No uninstall command is recorded for this program.");
+        assert!(stands.contains("is still installed"), "{stands}");
+        let [_, stands] = lead_lines("Example Player", &lead(true));
+        assert!(stands.contains("are gone"), "{stands}");
+
+        let ask = |gone, backup| lead_question("Example Player", 2, &lead(gone), backup);
+        assert_eq!(
+            ask(false, false),
+            "Remove 2 items of Example Player without its own uninstaller permanently?"
+        );
+        assert_eq!(ask(true, false), "Remove 2 items permanently?");
+        assert!(!ask(false, true).contains("permanently"));
+    }
+
+    #[test]
+    fn a_failed_uninstaller_as_json_names_which_it_is_and_the_list() {
+        let p = program("A", "A", Some("x.exe"));
+        let plan = uninstall::plan(&p, true).unwrap();
+        let mut out = outcome(false);
+        let j = complete_json(&p, &plan, &out, Confidence::High, false);
+        assert!(j.get("uninstaller_failed").is_none());
+        out.removal = None;
+        out.lead = Some(lead(false));
+        let j = complete_json(&p, &plan, &out, Confidence::High, false);
+        let failed = &j["uninstaller_failed"];
+        assert_eq!(failed["kind"], "missing");
+        assert_eq!(failed["program_gone"], false);
+        assert_eq!(
+            failed["items"][0]["path"],
+            r"C:\Users\me\AppData\Local\ExamplePlayer"
+        );
+        assert!(j.get("removal").is_none());
     }
 
     #[test]

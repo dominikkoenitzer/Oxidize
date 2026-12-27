@@ -15,7 +15,7 @@ use crate::model::{
     Confidence, Hive, Leftover, LeftoverKind, Package, Program, ScanReport, ScanTarget,
 };
 use crate::safety::{BackupRefused, DeletionOutcome, SafetyContext};
-use crate::uninstall::{Done, Ran, Started, UninstallPlan};
+use crate::uninstall::{Done, Failure, FailureKind, Ran, Started, UninstallPlan};
 use crate::{scanner, system};
 
 /// How long a program gets to close its windows before the flow stops.
@@ -374,6 +374,14 @@ pub trait Pc {
         earlier: &DeletionOutcome,
     ) -> anyhow::Result<DeletionOutcome>;
     fn machine_dirs(&self) -> Vec<PathBuf>;
+    /// Does this run hold administrator rights?
+    fn elevated(&self) -> bool {
+        crate::safety::is_elevated()
+    }
+    /// Is the folder there? One that cannot be read counts as there.
+    fn there(&self, dir: &Path) -> bool {
+        !std::fs::metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
     /// Told whether the vendor's uninstaller runs, before anything changes.
     fn decided(&self, _vendor: &VendorStep) {}
 }
@@ -387,6 +395,18 @@ pub struct Options {
     pub use_uninstaller: bool,
     /// The list the person said yes to, where it was shown before the start. Without it the first scan is the list.
     pub shown: Option<Vec<Leftover>>,
+    /// Take what was `shown` without the uninstaller, which failed this way: the second run, after the yes to the list of a [`Lead`]. The program's own entry goes only when it is on that list, and last.
+    pub without_uninstaller: Option<FailureKind>,
+}
+
+/// Where a run leads when the program's own uninstaller failed or is missing: the list of what the program has here, which nothing of has been removed from. It goes only after a yes of its own.
+#[derive(Debug, Clone)]
+pub struct Lead {
+    pub why: Failure,
+    /// The program's footprint with its own entry, at the usual confidence. The program counts as installed.
+    pub report: ScanReport,
+    /// Its files are gone; what is left is its entry and what it left behind.
+    pub program_gone: bool,
 }
 
 /// What one complete removal did.
@@ -420,6 +440,8 @@ pub struct Outcome {
     pub refused: Option<BackupRefused>,
     /// How the run ended for what runs after it: a listed entry gone or a wait that ran out ends a batch.
     pub end: crate::uninstall::End,
+    /// Set when the uninstaller failed or is missing and the program is still registered.
+    pub lead: Option<Lead>,
     pub seconds: f64,
 }
 
@@ -434,11 +456,23 @@ impl Outcome {
                 .is_none_or(|o| o.failed == 0 && o.kept == 0 && o.documents.is_empty())
     }
 
+    /// A removal without the uninstaller went through and left the program's entry, since the program still stands or its entry was not on the list.
+    pub fn entry_stays(&self) -> bool {
+        !self.vendor.runs()
+            && self.verdict.still_installed
+            && self.error.is_none()
+            && self.removal.is_some()
+    }
+
     /// The vendor's uninstaller ran without error and the program is still registered.
     pub fn uninstaller_left_it_registered(&self) -> bool {
         self.vendor.runs() && self.verdict.still_installed && self.error.is_none()
     }
 }
+
+/// Why the second run stops when the file whose absence led to it is there again.
+const THERE_AGAIN: &str =
+    "The uninstaller is there again, so nothing was removed. Uninstall the program with it.";
 
 /// Why a dry run stops when the removal under it would really remove.
 const NOT_A_DRY_RUN: &str = "Nothing was removed: this dry run was set up to remove for real.";
@@ -462,7 +496,7 @@ pub fn remove_completely(
         Some(report) => scanner::as_footprint(report, target),
         None => pc.scan(target, true),
     };
-    let whole = footprint.items.clone();
+    let whole = footprint.clone();
     let footprint = match &opts.shown {
         Some(shown) => as_shown(footprint, shown),
         None => footprint,
@@ -472,6 +506,10 @@ pub fn remove_completely(
         VendorStep::Skip {
             reason: "no longer registered".to_string(),
         }
+    } else if opts.without_uninstaller.is_some() {
+        VendorStep::Skip {
+            reason: "it failed or is missing".to_string(),
+        }
     } else if opts.use_uninstaller {
         VendorStep::Run {
             silent: runs_silently(program, plan),
@@ -479,7 +517,7 @@ pub fn remove_completely(
         }
     } else {
         // By all that is there now, not only by what the list had.
-        vendor_step(program, plan, target, &whole, &pc.machine_dirs())
+        vendor_step(program, plan, target, &whole.items, &pc.machine_dirs())
     };
     pc.decided(&vendor);
     let mut out = Outcome {
@@ -501,17 +539,30 @@ pub fn remove_completely(
         error_chain: None,
         refused: None,
         end: crate::uninstall::End::Ran,
+        lead: None,
         seconds: 0.0,
     };
 
     let dirs = owned_dirs(target, &footprint.items);
     let picked = processes_in(&pc.running(), &dirs, std::process::id());
 
+    // The list was shown because the file was gone; a program that was installed again since is not taken by it.
+    if registered
+        && opts.without_uninstaller == Some(FailureKind::Missing)
+        && pc.uninstaller_missing(plan).is_some_and(|w| w.is_empty())
+    {
+        out.error = Some(THERE_AGAIN.to_string());
+        out.seconds = start.elapsed().as_secs_f64();
+        return out;
+    }
+
     // An uninstaller that would not start stops the dry run as it stops the run: nothing is listed to go.
     if let Some(e) = (opts.dry_run && out.vendor.runs())
         .then(|| pc.uninstaller_missing(plan))
         .flatten()
     {
+        out.lead = Failure::missing(&e)
+            .and_then(|why| lead_on(pc, program, target, plan, why, Some(whole)));
         out.error = Some(e);
         out.verdict.still_installed = pc.still_installed(program);
         out.seconds = start.elapsed().as_secs_f64();
@@ -533,6 +584,9 @@ pub fn remove_completely(
             .then(|| pc.uninstaller_stop(plan))
             .flatten();
         out.report = match &opts.shown {
+            Some(shown) if opts.without_uninstaller.is_some() => {
+                as_agreed(footprint, target, shown)
+            }
             // The own entry is on no list of a program that is installed, and goes with it.
             Some(_) if registered => with_own_entry(footprint, target),
             Some(_) => footprint,
@@ -555,6 +609,8 @@ pub fn remove_completely(
         .then(|| pc.uninstaller_missing(plan))
         .flatten()
     {
+        out.lead = Failure::missing(&e)
+            .and_then(|why| lead_on(pc, program, target, plan, why, Some(whole)));
         out.error = Some(e);
         out.verdict.still_installed = pc.still_installed(program);
         out.seconds = start.elapsed().as_secs_f64();
@@ -586,6 +642,8 @@ pub fn remove_completely(
             Ok(ran) => ran,
             Err(e) => {
                 set_error(&mut out, &e);
+                out.lead = crate::uninstall::failure_of(&e)
+                    .and_then(|why| lead_on(pc, program, target, plan, why, Some(whole)));
                 out.verdict.still_installed = pc.still_installed(program);
                 out.seconds = start.elapsed().as_secs_f64();
                 return out;
@@ -603,7 +661,10 @@ pub fn remove_completely(
             }
         };
         if installed {
-            // The scan would list the live install; leave it alone.
+            // The scan would list the live install; leave it alone, but lead on where the uninstaller failed.
+            out.lead = ran
+                .failure
+                .and_then(|why| lead_after(pc, program, target, plan, why, &whole));
             out.verdict.still_installed = true;
             out.seconds = start.elapsed().as_secs_f64();
             return out;
@@ -624,6 +685,8 @@ pub fn remove_completely(
         }
         shown_before = footprint.items;
         as_shown(after, &shown_before)
+    } else if let (Some(_), Some(shown)) = (opts.without_uninstaller, &opts.shown) {
+        as_agreed(footprint, target, shown)
     } else if registered {
         with_own_entry(footprint, target)
     } else {
@@ -633,9 +696,29 @@ pub fn remove_completely(
         }
     };
     out.selected = at_level(&out.report, opts.level);
-    if !out.selected.is_empty() {
-        match pc.remove(&out.selected, &program.display_name) {
+    // Without the uninstaller the entry waits until the program is seen to be gone.
+    let (own_entry, first): (Vec<Leftover>, Vec<Leftover>) = out
+        .selected
+        .iter()
+        .cloned()
+        .partition(|l| opts.without_uninstaller.is_some() && is_own_entry(l, target));
+    if !first.is_empty() {
+        match pc.remove(&first, &program.display_name) {
             Ok(o) => out.removal = Some(o),
+            Err(e) => stopped(&mut out, &e),
+        }
+    }
+    if !own_entry.is_empty() && out.error.is_none() {
+        let name = &program.display_name;
+        let went = match &out.removal {
+            Some(earlier) => pc.remove_more(&own_entry, name, earlier),
+            None => pc.remove(&own_entry, name),
+        };
+        match went {
+            Ok(o) => match &mut out.removal {
+                Some(earlier) => earlier.absorb(o),
+                None => out.removal = Some(o),
+            },
             Err(e) => stopped(&mut out, &e),
         }
     }
@@ -674,6 +757,119 @@ pub fn remove_completely(
     out.verdict = verdict(installed, &rescan, opts.level);
     out.seconds = start.elapsed().as_secs_f64();
     out
+}
+
+/// The lead a failed or missing uninstaller leaves, or None where the program is no longer registered. `before` is a scan made since anything last changed, else the PC is scanned now.
+pub fn lead_on(
+    pc: &dyn Pc,
+    program: &Program,
+    target: &ScanTarget,
+    plan: &UninstallPlan,
+    why: Failure,
+    before: Option<ScanReport>,
+) -> Option<Lead> {
+    // One that wants administrator rights ends with an error code, too, and does its work once it has them.
+    let wants_rights = why.kind == FailureKind::Failed
+        && program.source.hive == Hive::LocalMachine
+        && !pc.elevated();
+    if wants_rights || pc.still_installed(program) || !pc.still_installed(program) {
+        return None;
+    }
+    let footprint = before.unwrap_or_else(|| pc.scan(target, true));
+    let homes = homes(program, plan);
+    let program_gone = why.kind == FailureKind::Missing
+        && !homes.is_empty()
+        && !homes.iter().any(|dir| pc.there(dir))
+        && !holds_program(&footprint.items, &homes);
+    let mut report = with_own_entry(footprint, target);
+    report.installed = true;
+    Some(Lead {
+        why,
+        report,
+        program_gone,
+    })
+}
+
+/// [`lead_on`] after an uninstaller that ran: what it took is off the list, and what was proven before it ran stays so.
+pub fn lead_after(
+    pc: &dyn Pc,
+    program: &Program,
+    target: &ScanTarget,
+    plan: &UninstallPlan,
+    why: Failure,
+    before: &ScanReport,
+) -> Option<Lead> {
+    let mut lead = lead_on(pc, program, target, plan, why, None)?;
+    keep_proven(&mut lead.report, before);
+    Some(lead)
+}
+
+/// The folders the program itself is in, as its entry and its uninstall command name them; never one that holds other programs.
+fn homes(program: &Program, plan: &UninstallPlan) -> Vec<PathBuf> {
+    scanner::recorded_install_folder(program)
+        .into_iter()
+        .chain(crate::uninstall::command_folders(plan))
+        .filter(|dir| dir.is_absolute() && !scanner::is_kept_folder(dir))
+        .collect()
+}
+
+/// Does the list still hold the program's own folder? Where none is known, any folder it has for sure counts.
+fn holds_program(items: &[Leftover], homes: &[PathBuf]) -> bool {
+    items
+        .iter()
+        .filter(|l| l.kind == LeftoverKind::Directory && l.confidence == Confidence::High)
+        .any(|l| {
+            let dir = Path::new(&l.path);
+            homes.is_empty()
+                || homes
+                    .iter()
+                    .any(|home| system::path_under(home, dir) || system::path_under(dir, home))
+        })
+}
+
+/// Does the program still stand after a removal without its uninstaller? Then it stays registered.
+fn stands(
+    pc: &dyn Pc,
+    program: &Program,
+    target: &ScanTarget,
+    plan: &UninstallPlan,
+    out: &Outcome,
+) -> bool {
+    let stayed = out
+        .removal
+        .as_ref()
+        .is_some_and(|o| o.failed > 0 || o.kept > 0 || !o.documents.is_empty());
+    // Nothing of the rest went, as when its question was answered no.
+    let declined = out
+        .removal
+        .as_ref()
+        .is_some_and(|o| o.attempted == 0 && o.items.is_empty());
+    stayed || declined || holds_program(&pc.scan(target, true).items, &homes(program, plan))
+}
+
+/// The footprint as the yes covers it: what was `shown`, the program's own entry only when it was among it.
+fn as_agreed(footprint: ScanReport, target: &ScanTarget, shown: &[Leftover]) -> ScanReport {
+    if shown.iter().any(|l| is_own_entry(l, target)) {
+        with_own_entry(footprint, target)
+    } else {
+        ScanReport {
+            installed: false,
+            ..footprint
+        }
+    }
+}
+
+/// Is this the program's own entry in the list of installed programs?
+pub fn is_own_entry(item: &Leftover, target: &ScanTarget) -> bool {
+    target.registry.as_ref().is_some_and(|(key, source)| {
+        let own = format!("{}\\{}", source.view.uninstall_base(), key);
+        item.kind == LeftoverKind::RegistryKey
+            && item.hive == Some(source.hive)
+            && item
+                .subpath
+                .as_deref()
+                .is_some_and(|sub| sub.eq_ignore_ascii_case(&own))
+    })
 }
 
 /// What of `report` was on the list `shown`, or lies in a folder or key of it. Each item keeps the more careful of its two grades.
@@ -982,6 +1178,12 @@ mod tests {
         stop: Option<String>,
         /// The uninstaller's file is gone.
         uninstaller_gone: bool,
+        /// The uninstaller ends with this code and leaves the program registered.
+        exits: Option<i32>,
+        /// This run holds administrator rights.
+        elevated: bool,
+        /// The program's own folder is there.
+        folder_there: bool,
         /// Processes that stay when they are asked to close.
         stays: Vec<u32>,
         /// Processes with no window, so they are not asked and stay.
@@ -1015,6 +1217,9 @@ mod tests {
                 takes_listed: Vec::new(),
                 stop: None,
                 uninstaller_gone: false,
+                exits: None,
+                elevated: true,
+                folder_there: true,
                 stays: Vec::new(),
                 windowless: Vec::new(),
                 may_end: Vec::new(),
@@ -1145,8 +1350,22 @@ mod tests {
                 .collect()
         }
 
-        fn run_uninstaller(&self, _plan: &UninstallPlan) -> anyhow::Result<Ran> {
+        fn elevated(&self) -> bool {
+            self.elevated
+        }
+
+        fn there(&self, _dir: &Path) -> bool {
+            self.folder_there
+        }
+
+        fn run_uninstaller(&self, plan: &UninstallPlan) -> anyhow::Result<Ran> {
             self.calls.borrow_mut().push("uninstall".to_string());
+            if let Some(code) = self.exits {
+                self.items
+                    .borrow_mut()
+                    .retain(|l| !self.vendor_takes.contains(&l.path));
+                return Ok(Ran::exited(code, plan.is_msi));
+            }
             if self.uninstaller_gone {
                 anyhow::bail!("{}: uninstall.exe", crate::uninstall::UNINSTALLER_MISSING);
             }
@@ -1184,6 +1403,9 @@ mod tests {
         ) -> Done {
             if self.copy_outlives_wait {
                 return Done::Running;
+            }
+            if self.exits.is_some() {
+                return Done::Registered;
             }
             *self.installed.borrow_mut() = false;
             Done::Gone
@@ -1264,7 +1486,219 @@ mod tests {
             dry_run: false,
             use_uninstaller: false,
             shown: None,
+            without_uninstaller: None,
         }
+    }
+
+    /// The first run of a program whose uninstaller does not do its work.
+    fn failing(pc: &FakePc, hive: Hive, is_msi: bool) -> Outcome {
+        let opts = Options {
+            use_uninstaller: true,
+            ..opts(Confidence::High)
+        };
+        remove_completely(pc, &program(hive), &target(), &plan(is_msi), &opts)
+    }
+
+    /// The second run, after the yes to `shown`.
+    fn agreed(pc: &FakePc, kind: FailureKind, shown: Vec<Leftover>) -> Outcome {
+        let opts = Options {
+            shown: Some(shown),
+            without_uninstaller: Some(kind),
+            ..opts(Confidence::High)
+        };
+        let p = program(Hive::CurrentUser);
+        remove_completely(pc, &p, &target(), &plan(false), &opts)
+    }
+
+    fn nothing_went(pc: &FakePc) {
+        assert!(
+            !pc.calls().iter().any(|c| c.starts_with("remove")),
+            "{:?}",
+            pc.calls()
+        );
+    }
+
+    #[test]
+    fn a_failed_uninstaller_leads_on_to_the_list_and_removes_nothing() {
+        for (code, is_msi, kind) in [
+            (1, false, FailureKind::Failed),
+            (1603, true, FailureKind::Failed),
+            (1612, true, FailureKind::InstallerCache),
+        ] {
+            let mut pc = FakePc::new(per_user_footprint());
+            pc.exits = Some(code);
+            let out = failing(&pc, Hive::CurrentUser, is_msi);
+            nothing_went(&pc);
+            assert!(out.removal.is_none() && out.verdict.still_installed);
+            assert!(!out.complete());
+            let lead = out.lead.expect("a list to go on with");
+            assert_eq!(lead.why.kind, kind);
+            assert!(lead.report.installed && !lead.program_gone);
+            // Its own entry and everything the scan has, each as sure as it is.
+            assert_eq!(paths(&lead.report.items), paths(&per_user_footprint()));
+            assert_eq!(lead.report.items[2].confidence, Confidence::Medium);
+        }
+    }
+
+    #[test]
+    fn what_the_failed_uninstaller_took_is_off_the_list() {
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.exits = Some(2);
+        pc.vendor_takes = vec![per_user_footprint()[1].path.clone()];
+        let lead = failing(&pc, Hive::CurrentUser, false).lead.unwrap();
+        let left = [
+            per_user_footprint()[0].clone(),
+            per_user_footprint()[2].clone(),
+        ];
+        assert_eq!(paths(&lead.report.items), paths(&left));
+    }
+
+    #[test]
+    fn a_missing_uninstaller_leads_on_before_anything_closes() {
+        for dry_run in [false, true] {
+            let mut pc = FakePc::new(per_user_footprint());
+            pc.uninstaller_gone = true;
+            pc.dry_run = dry_run;
+            let opts = Options {
+                dry_run,
+                use_uninstaller: true,
+                ..opts(Confidence::High)
+            };
+            let p = program(Hive::CurrentUser);
+            let out = remove_completely(&pc, &p, &target(), &plan(false), &opts);
+            assert_eq!(pc.calls().len(), 1, "{:?}", pc.calls());
+            assert!(out.error.is_some() && out.selected.is_empty());
+            assert!(out.verdict.still_installed);
+            let lead = out.lead.expect("a list to go on with");
+            assert_eq!(lead.why.kind, FailureKind::Missing);
+            assert_eq!(paths(&lead.report.items), paths(&per_user_footprint()));
+        }
+    }
+
+    #[test]
+    fn a_program_without_a_command_counts_as_one_whose_uninstaller_is_missing() {
+        let pc = FakePc::new(per_user_footprint());
+        let p = program(Hive::LocalMachine);
+        let none = UninstallPlan::without_command(&p);
+        assert_eq!(none.display(), "");
+        let why = crate::uninstall::missing_program(&none).expect("nothing to start");
+        let kind = Failure::missing(&why).map(|f| f.kind);
+        assert_eq!(kind, Some(FailureKind::Missing));
+        nothing_went(&pc);
+    }
+
+    #[test]
+    fn a_stop_that_is_no_failure_leads_nowhere() {
+        // Finished, cancelled, or another installation in progress.
+        for code in [0, 1602, 1618] {
+            let mut pc = FakePc::new(per_user_footprint());
+            pc.exits = Some(code);
+            assert!(failing(&pc, Hive::CurrentUser, true).lead.is_none());
+            nothing_went(&pc);
+        }
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.exits = Some(1);
+        pc.copy_outlives_wait = true;
+        assert!(failing(&pc, Hive::CurrentUser, false).lead.is_none());
+        nothing_went(&pc);
+    }
+
+    #[test]
+    fn an_uninstaller_that_may_only_want_rights_leads_on_once_it_has_them() {
+        for (elevated, hive, leads) in [
+            (false, Hive::LocalMachine, false),
+            (true, Hive::LocalMachine, true),
+            (false, Hive::CurrentUser, true),
+        ] {
+            let mut pc = FakePc::new(per_user_footprint());
+            pc.exits = Some(5);
+            pc.elevated = elevated;
+            assert_eq!(failing(&pc, hive, false).lead.is_some(), leads);
+        }
+    }
+
+    #[test]
+    fn after_the_yes_the_list_goes_and_the_programs_entry_last() {
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.uninstaller_gone = true;
+        let shown = per_user_footprint()[..2].to_vec();
+        let out = agreed(&pc, FailureKind::Missing, shown);
+        assert_eq!(
+            pc.calls(),
+            [
+                "scan true",
+                "close 100",
+                "remove 1",
+                "scan true",
+                "remove 1 more into backup 1",
+                "scan false"
+            ]
+        );
+        assert!(out.complete(), "{out:?}");
+        assert_eq!(out.verdict.below_level, 1);
+    }
+
+    #[test]
+    fn a_program_that_still_stands_stays_registered() {
+        let home = per_user_footprint()[1].clone();
+        // Its folder could not go, or was left out of the yes.
+        let cases = [
+            (vec![home.path.clone()], per_user_footprint()[..2].to_vec()),
+            (Vec::new(), vec![entry()]),
+        ];
+        for (stuck, shown) in cases {
+            let mut pc = FakePc::new(per_user_footprint());
+            pc.uninstaller_gone = true;
+            pc.stuck = stuck;
+            let out = agreed(&pc, FailureKind::Missing, shown);
+            assert!(*pc.installed.borrow());
+            assert!(out.verdict.still_installed && !out.complete(), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn a_protected_folder_stays_and_so_does_the_entry() {
+        let mut items = per_user_footprint();
+        items[1].protected = Some("on the protected list".to_string());
+        let mut pc = FakePc::new(items.clone());
+        pc.uninstaller_gone = true;
+        let lead = failing(&pc, Hive::CurrentUser, false).lead.unwrap();
+        let out = agreed(&pc, FailureKind::Missing, lead.report.items);
+        assert!(!paths(&out.selected).contains(&items[1].path.as_str()));
+        assert_eq!(paths(&pc.items.borrow()), paths(&items));
+        assert!(out.verdict.still_installed);
+    }
+
+    #[test]
+    fn a_dead_entry_is_told_and_goes_alone() {
+        let data = dir(DATA, Confidence::High);
+        let mut pc = FakePc::new(vec![entry(), data]);
+        pc.uninstaller_gone = true;
+        pc.folder_there = false;
+        let lead = failing(&pc, Hive::CurrentUser, false).lead.unwrap();
+        assert!(lead.program_gone);
+        let out = agreed(&pc, FailureKind::Missing, vec![entry()]);
+        assert_eq!(paths(&out.selected), [entry().path]);
+        assert!(!out.verdict.still_installed, "{out:?}");
+        assert_eq!(paths(&pc.items.borrow()), [DATA]);
+    }
+
+    #[test]
+    fn an_entry_left_out_of_the_yes_stays() {
+        let mut pc = FakePc::new(per_user_footprint());
+        pc.uninstaller_gone = true;
+        let home = per_user_footprint()[1].clone();
+        let out = agreed(&pc, FailureKind::Missing, vec![home.clone()]);
+        assert_eq!(paths(&out.selected), [home.path]);
+        assert!(out.verdict.still_installed);
+    }
+
+    #[test]
+    fn a_list_from_before_the_uninstaller_came_back_takes_nothing() {
+        let pc = FakePc::new(per_user_footprint());
+        let out = agreed(&pc, FailureKind::Missing, per_user_footprint());
+        assert_eq!(out.error.as_deref(), Some(THERE_AGAIN));
+        nothing_went(&pc);
     }
 
     #[test]

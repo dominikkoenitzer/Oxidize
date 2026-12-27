@@ -19,6 +19,8 @@ use crate::{registry, system, util};
 pub const NEEDS_ADMIN: &str =
     "the uninstaller needs administrator rights. Add --elevate or use an elevated terminal.";
 pub const UNINSTALLER_MISSING: &str = "the uninstaller file is missing";
+/// Neither the uninstall command nor its quiet variant is recorded.
+pub const NO_COMMAND: &str = "no uninstall command recorded for this program";
 /// A quoted program that is there, but no kind of file Oxidize starts.
 pub const NOT_STARTED: &str = "the uninstall entry names a file Oxidize does not start";
 /// A line whose program cannot be told; the whole line follows it.
@@ -26,10 +28,12 @@ pub const UNREADABLE: &str =
     "The uninstall command could not be read with certainty, so nothing was started.";
 
 mod end;
+mod failure;
 mod launch;
 pub(crate) mod wait;
 
 pub use end::{run_until_stopped, End};
+pub use failure::{failure_of, Failure, FailureKind, Missing};
 pub use wait::Done;
 
 #[derive(Debug, Clone)]
@@ -52,6 +56,19 @@ pub struct UninstallPlan {
 }
 
 impl UninstallPlan {
+    /// The plan of a program that has no uninstall command recorded: nothing to start, so its uninstaller counts as missing.
+    pub fn without_command(program: &Program) -> Self {
+        UninstallPlan {
+            argv: Vec::new(),
+            quoted: false,
+            is_msi: false,
+            source: "none".to_string(),
+            unattended: true,
+            folders: Vec::new(),
+            program: Some(Box::new(program.clone())),
+        }
+    }
+
     pub fn display(&self) -> String {
         self.argv
             .iter()
@@ -119,13 +136,14 @@ pub fn plan(program: &Program, silent: bool) -> Result<UninstallPlan> {
                 )
             }
             (None, Some(u)) => (u.clone(), "UninstallString, no quiet variant".to_string()),
-            (None, None) => bail!("no uninstall command recorded for this program"),
+            (None, None) => return Err(Missing(NO_COMMAND.to_string()).into()),
         }
     } else {
-        let u = program
-            .uninstall_string
-            .clone()
-            .context("no uninstall command recorded for this program")?;
+        let u = match (&program.uninstall_string, &program.quiet_uninstall_string) {
+            (Some(u), _) => u.clone(),
+            (None, Some(_)) => bail!(NO_COMMAND),
+            (None, None) => return Err(Missing(NO_COMMAND.to_string()).into()),
+        };
         (u, "UninstallString".to_string())
     };
 
@@ -156,6 +174,14 @@ pub fn plan(program: &Program, silent: bool) -> Result<UninstallPlan> {
     })
 }
 
+/// `plan`, or the plan without a command where none is recorded: what a run that can go on without the uninstaller starts from.
+pub fn plan_or_none(program: &Program, silent: bool) -> Result<UninstallPlan> {
+    plan(program, silent).or_else(|e| match failure_of(&e) {
+        Some(_) => Ok(UninstallPlan::without_command(program)),
+        None => Err(e),
+    })
+}
+
 /// The install folder and the program's data folders at any confidence, for
 /// an uninstaller that no scan went before: it looks for them itself.
 fn uninstaller_folders(program: &Program) -> Vec<std::path::PathBuf> {
@@ -177,7 +203,7 @@ fn uninstaller_folders(program: &Program) -> Vec<std::path::PathBuf> {
 }
 
 /// The folders an uninstaller works in by its command alone, also where no install folder is recorded: its own folder and the one NSIS's `_?=` names; never a folder of Windows.
-fn command_folders(plan: &UninstallPlan) -> Vec<std::path::PathBuf> {
+pub(crate) fn command_folders(plan: &UninstallPlan) -> Vec<std::path::PathBuf> {
     let own = plan
         .argv
         .first()
@@ -270,7 +296,12 @@ pub fn end_of(e: &anyhow::Error) -> End {
 
 /// Does `e` hold a `T`: as itself, as a cause in its chain, or as a context put on it (the chain shows a context only as its wrapper).
 fn carries<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<T>().is_some() || e.chain().any(|c| c.is::<T>())
+    carried::<T>(e).is_some()
+}
+
+fn carried<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error) -> Option<&T> {
+    e.downcast_ref::<T>()
+        .or_else(|| e.chain().find_map(|c| c.downcast_ref::<T>()))
 }
 
 /// Why the uninstaller must not start: one of `folders` is, holds or lies in
@@ -401,10 +432,16 @@ pub fn start(
     max: Option<Duration>,
     still_running: impl FnOnce() -> String,
 ) -> Result<Ran> {
-    let (exe, args) = plan.argv.split_first().expect("plan argv is never empty");
-    if let Some(missing) = missing_program(plan) {
-        bail!(missing);
+    if let Some(why) = missing_program(plan) {
+        return Err(match Failure::missing(&why) {
+            Some(_) => Missing(why).into(),
+            None => anyhow::anyhow!(why),
+        });
     }
+    let (exe, args) = plan
+        .argv
+        .split_first()
+        .context("the plan names no uninstaller")?;
     let before = listed_before(plan)?;
     let running =
         system::process_tree().map(|tree| tree.iter().map(|p| (p.pid, p.start)).collect());
@@ -472,7 +509,9 @@ impl Eq for Started {}
 /// program ends cannot be told (`launch::launch`). Bare names are left to the
 /// search path.
 pub fn missing_program(plan: &UninstallPlan) -> Option<String> {
-    let exe = plan.argv.first()?;
+    let Some(exe) = plan.argv.first() else {
+        return Some(NO_COMMAND.to_string());
+    };
     if !Path::new(exe).is_absolute() {
         return None;
     }
@@ -509,7 +548,7 @@ fn launch_error(e: std::io::Error, exe: &str) -> anyhow::Error {
     if e.raw_os_error() == Some(740) {
         anyhow::anyhow!(NEEDS_ADMIN)
     } else if e.kind() == std::io::ErrorKind::NotFound {
-        anyhow::anyhow!("{UNINSTALLER_MISSING}: {exe}")
+        Missing(format!("{UNINSTALLER_MISSING}: {exe}")).into()
     } else {
         anyhow::Error::new(e).context(format!("failed to launch {exe}"))
     }
@@ -527,6 +566,8 @@ pub struct Ran {
     pub said: String,
     /// False when it was still running at the end of the wait.
     pub ended: bool,
+    /// Why it did not do its work, told by its exit code.
+    pub failure: Option<Failure>,
     /// The note made before the start, for the look once it is done.
     before: Vec<(String, crate::clean::protect::FileId)>,
     /// What counts as the uninstaller while the wait looks for it.
@@ -540,12 +581,14 @@ impl Ran {
             Some(status) => Ran {
                 said: describe_exit(status, is_msi),
                 ended: true,
+                failure: Failure::of_exit(status.code(), is_msi, &describe_exit(status, is_msi)),
                 before: Vec::new(),
                 started: Started::default(),
             },
             None => Ran {
                 said: running(),
                 ended: false,
+                failure: None,
                 before: Vec::new(),
                 started: Started::default(),
             },
@@ -562,8 +605,20 @@ impl Ran {
         Ran {
             said: said.to_string(),
             ended,
+            failure: None,
             before,
             started: Started::default(),
+        }
+    }
+
+    /// A run that ended with `code`, for a test double.
+    #[cfg(test)]
+    pub(crate) fn exited(code: i32, is_msi: bool) -> Ran {
+        let said = format!("exited with code {code}");
+        let failure = Failure::of_exit(Some(code), is_msi, &said);
+        Ran {
+            failure,
+            ..Ran::noted(&said, true, Vec::new())
         }
     }
 
@@ -732,6 +787,9 @@ pub fn describe_exit(status: ExitStatus, is_msi: bool) -> String {
         Some(1605) if is_msi => "reported the product as not installed (1605)".to_string(),
         Some(1602) if is_msi => "was cancelled (1602)".to_string(),
         Some(1618) if is_msi => "found another installation in progress (1618)".to_string(),
+        Some(code @ (1612 | 1619)) if is_msi => {
+            format!("found that its own installer file is gone ({code})")
+        }
         Some(code) => format!("exited with code {code}"),
         None => "ended without an exit code".to_string(),
     }

@@ -16,7 +16,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use chrono::NaiveDate;
 use eframe::egui::{self, Color32, RichText};
 
-use oxidize::complete::{self, CloseHow, Outcome, VendorStep};
+use oxidize::complete::{self, CloseHow, Lead, Outcome, VendorStep};
 use oxidize::documents::{self, Document};
 use oxidize::model::{Confidence, Hive, Leftover, LeftoverKind, Program, ScanReport};
 use oxidize::restore::RestoreItem;
@@ -161,6 +161,11 @@ enum Msg {
         still_installed: bool,
     },
     Removed(DeletionOutcome),
+    /// A program's own uninstaller failed or is missing: the list it leads to.
+    LedOn {
+        program: Program,
+        lead: Box<Lead>,
+    },
     /// The dry run of an uninstaller ended; its line.
     UninstallDryRun(String),
     /// A complete removal ended.
@@ -207,6 +212,8 @@ enum Tab {
 enum Confirm {
     Uninstall(Program, bool),
     Remove(Vec<Leftover>, String, SafetyContext),
+    /// Remove these items of a program whose own uninstaller failed or is missing.
+    WithoutUninstaller(Program, Vec<Leftover>, SafetyContext, Stands),
     /// The documents of a person's that the removal of these items left.
     Documents(Vec<Leftover>, String, SafetyContext, DeletionOutcome),
     /// With what the scan lists: the question shows it, and nothing else goes.
@@ -215,6 +222,13 @@ enum Confirm {
     Clean(clean::Choice, String),
     /// Clear the usage traces; the question that asks about it.
     Traces(String),
+}
+
+/// How a program whose uninstaller failed stands: why it failed, and whether its files are gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stands {
+    kind: uninstall::FailureKind,
+    gone: bool,
 }
 
 /// The last complete removal, shown for its program until the user moves on.
@@ -254,6 +268,8 @@ struct OxidizeApp {
     scan: Option<ScanReport>,
     /// Hive, view and id of the program the scan belongs to (`pick`).
     scan_for: Option<String>,
+    /// Why the list in `scan` is there, when a failed or missing uninstaller led to it: the sentence above it, and how the program stands.
+    led: Option<(String, Stands)>,
     checked: Vec<bool>,
     /// The program whose uninstaller ran last. Once it leaves the installed
     /// list it can only be reached through this, for its leftovers.
@@ -359,6 +375,7 @@ impl OxidizeApp {
             icons: HashMap::new(),
             scan: None,
             scan_for: None,
+            led: None,
             checked: Vec::new(),
             uninstalled: None,
             complete: None,
@@ -512,6 +529,7 @@ impl OxidizeApp {
         // A newer scan says what it finds, whatever an earlier removal held.
         self.keep_status_for = None;
         self.ask_after_scan = None;
+        self.led = None;
         self.status = scanning_status(&program.display_name);
         let scan_program = self.scan_program;
         self.spawn(ctx, move || Msg::Scan {
@@ -523,40 +541,64 @@ impl OxidizeApp {
     fn start_uninstall(&mut self, ctx: &egui::Context, program: Program, silent: bool) {
         // The uninstaller replaces the result of a complete removal.
         self.complete = None;
+        self.drop_lead();
         self.status = format!("Running the uninstaller for {}...", program.display_name);
         // Off the window's thread: the uninstaller, the wait until it is done and the second look.
-        self.spawn(ctx, move || match uninstall::plan(&program, silent) {
-            Ok(plan) => {
-                let io = std::process::Stdio::inherit;
-                let ran = uninstall::start(&plan, io(), io(), None, String::new);
-                let done = ran.and_then(|ran| {
-                    let gone = ran.gone(|| {
-                        uninstall::wait_for_completion(
-                            &program,
-                            &plan,
-                            complete::VENDOR_WAIT,
-                            ran.started(),
-                        )
-                    })?;
-                    Ok((ran.said, gone))
-                });
-                match done {
-                    Ok((said, gone)) => Msg::Uninstalled {
-                        message: format!("{}: uninstaller {said}", program.display_name),
-                        still_installed: !gone,
-                        program,
-                    },
-                    Err(e) => Msg::Error(window_error(&format!(
-                        "Uninstall failed: {}",
+        self.spawn(ctx, move || {
+            let name = program.display_name.clone();
+            let plan = match uninstall::plan_or_none(&program, silent) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    return Msg::Error(format!(
+                        "Cannot uninstall {name}: {}",
                         util::plain_error(e.as_ref())
-                    ))),
+                    ))
                 }
+            };
+            // Read before the uninstaller can take a part of it.
+            let target = scanner::build_target(&program);
+            let pc = complete::ThisPc {
+                safety: SafetyContext {
+                    dry_run: true,
+                    make_backups: false,
+                    keep_emptied_parents: false,
+                },
+                quiet: true,
+            };
+            let io = std::process::Stdio::inherit;
+            let ran = uninstall::start(&plan, io(), io(), None, String::new);
+            let done = ran.and_then(|ran| {
+                let gone = ran.gone(|| {
+                    uninstall::wait_for_completion(
+                        &program,
+                        &plan,
+                        complete::VENDOR_WAIT,
+                        ran.started(),
+                    )
+                })?;
+                Ok((ran, gone))
+            });
+            let why = match &done {
+                Ok((ran, gone)) => ran.failure.clone().filter(|_| !gone),
+                Err(e) => uninstall::failure_of(e),
+            };
+            let lead =
+                why.and_then(|why| complete::lead_on(&pc, &program, &target, &plan, why, None));
+            match (lead, done) {
+                (Some(lead), _) => Msg::LedOn {
+                    program,
+                    lead: Box::new(lead),
+                },
+                (None, Ok((ran, gone))) => Msg::Uninstalled {
+                    message: format!("{name}: uninstaller {}", ran.said),
+                    still_installed: !gone,
+                    program,
+                },
+                (None, Err(e)) => Msg::Error(window_error(&format!(
+                    "Uninstall failed: {}",
+                    util::plain_error(e.as_ref())
+                ))),
             }
-            Err(e) => Msg::Error(format!(
-                "Cannot uninstall {}: {}",
-                program.display_name,
-                util::plain_error(e.as_ref())
-            )),
         });
     }
 
@@ -646,6 +688,7 @@ impl OxidizeApp {
         shown: Vec<Leftover>,
     ) {
         self.complete = None;
+        self.drop_lead();
         let dry_run = safety_ctx.dry_run;
         let line = if dry_run {
             format!("dry run: removing {} completely...", program.display_name)
@@ -657,7 +700,7 @@ impl OxidizeApp {
         self.spawn(ctx, move || {
             // The footprint and the uninstaller are read before anything runs.
             let target = scanner::build_target(&program);
-            let plan = match uninstall::plan(&program, true) {
+            let plan = match uninstall::plan_or_none(&program, true) {
                 Ok(plan) => plan,
                 Err(e) => {
                     return Msg::Error(format!(
@@ -676,6 +719,7 @@ impl OxidizeApp {
                 dry_run,
                 use_uninstaller: false,
                 shown: Some(shown),
+                without_uninstaller: None,
             };
             let outcome = complete::remove_completely(&pc, &program, &target, &plan, &opts);
             Msg::Completed {
@@ -684,6 +728,83 @@ impl OxidizeApp {
                 dry_run,
             }
         });
+    }
+
+    /// Remove the ticked items of a program without its own uninstaller, after the question that names it.
+    fn start_without_uninstaller(
+        &mut self,
+        ctx: &egui::Context,
+        program: Program,
+        items: Vec<Leftover>,
+        safety_ctx: SafetyContext,
+        kind: uninstall::FailureKind,
+    ) {
+        let label = program.display_name.clone();
+        self.removal_for = Some(pick(&program));
+        self.removal_of = Some((items.clone(), label.clone(), safety_ctx));
+        // Keeps it selected once it leaves the installed list.
+        self.uninstalled = Some(program.clone());
+        self.status = format!("Removing {}...", count(items.len(), "item", "items"));
+        self.spawn(ctx, move || {
+            let target = scanner::build_target(&program);
+            let plan = match uninstall::plan_or_none(&program, true) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    return Msg::Error(format!(
+                        "Cannot remove {label}: {}",
+                        util::plain_error(e.as_ref())
+                    ))
+                }
+            };
+            let dry_run = safety_ctx.dry_run;
+            let pc = complete::ThisPc {
+                safety: safety_ctx,
+                quiet: true,
+            };
+            let opts = complete::Options {
+                // The ticks chose already.
+                level: Confidence::Low,
+                dry_run,
+                use_uninstaller: false,
+                shown: Some(items),
+                without_uninstaller: Some(kind),
+            };
+            without_uninstaller_answer(complete::remove_completely(
+                &pc, &program, &target, &plan, &opts,
+            ))
+        });
+    }
+
+    /// Forget the list an uninstaller led to, since it is run once more.
+    fn drop_lead(&mut self) {
+        if self.led.take().is_some() {
+            self.scan = None;
+            self.scan_for = None;
+        }
+    }
+
+    /// Show the list a failed or missing uninstaller leads to. Nothing of it has been removed.
+    fn show_lead(&mut self, program: &Program, lead: Lead) {
+        let stands = Stands {
+            kind: lead.why.kind,
+            gone: lead.program_gone,
+        };
+        self.complete = None;
+        self.log.push(lead.why.why.clone());
+        self.status = lead_status(&program.display_name, stands);
+        // The user has moved on to another program.
+        if self.selected.as_deref() != Some(pick(program).as_str()) {
+            return;
+        }
+        self.checked = lead
+            .report
+            .all()
+            .map(|l| l.confidence == Confidence::High && l.protected.is_none())
+            .collect();
+        self.say_part(lead.report.machine_only);
+        self.scan_for = Some(pick(program));
+        self.led = Some((lead_text(&program.display_name, &lead), stands));
+        self.scan = Some(lead.report);
     }
 
     fn not_elevated(&mut self, e: anyhow::Error) {
@@ -867,7 +988,7 @@ impl OxidizeApp {
 
     /// Take in a finished complete removal. True when the program list
     /// should be read again because something changed.
-    fn on_completed(&mut self, program: Program, outcome: Outcome, dry_run: bool) -> bool {
+    fn on_completed(&mut self, program: Program, mut outcome: Outcome, dry_run: bool) -> bool {
         self.log.extend(with_tool_lines(
             complete_log(&program.display_name, &outcome, dry_run),
             system::take_tool_log(),
@@ -882,6 +1003,10 @@ impl OxidizeApp {
             };
             let label = program.display_name.clone();
             self.ask_about_documents(outcome.selected.clone(), label, safety_ctx, removal);
+        }
+        if let Some(lead) = outcome.lead.take() {
+            self.show_lead(&program, lead);
+            return !dry_run;
         }
         if !dry_run {
             // Keeps it selected once it leaves the installed list.
@@ -1090,6 +1215,12 @@ impl OxidizeApp {
                     self.job_done();
                     self.reload_programs(ctx);
                 }
+                Msg::LedOn { program, lead } => {
+                    self.job_done();
+                    self.log.extend(system::take_tool_log());
+                    self.show_lead(&program, *lead);
+                    self.reload_programs(ctx);
+                }
                 Msg::UninstallDryRun(line) => {
                     self.log.push(line.clone());
                     self.status = line;
@@ -1237,6 +1368,7 @@ impl OxidizeApp {
             self.selected = Some(id.to_string());
             self.scan = None;
             self.scan_for = None;
+            self.led = None;
         }
     }
 
@@ -1304,6 +1436,9 @@ impl OxidizeApp {
                     )
                 }
             }
+            Confirm::WithoutUninstaller(p, items, ctx, stands) => {
+                without_uninstaller_text(&p.display_name, items.len(), *stands, ctx.make_backups)
+            }
             Confirm::Documents(_, _, ctx, o) => {
                 documents::question(&o.documents, ctx.make_backups).unwrap_or_default()
             }
@@ -1314,7 +1449,7 @@ impl OxidizeApp {
         // The button says what happens, and is red when it cannot be undone.
         let (verb, for_good) = match self.confirm.as_ref().unwrap() {
             Confirm::Uninstall(..) => ("Run uninstaller".to_string(), false),
-            Confirm::Remove(items, _, ctx) => (
+            Confirm::Remove(items, _, ctx) | Confirm::WithoutUninstaller(_, items, ctx, _) => (
                 format!("Remove {}", count(items.len(), "item", "items")),
                 !ctx.make_backups,
             ),
@@ -1342,6 +1477,10 @@ impl OxidizeApp {
         let goes = match self.confirm.as_ref().unwrap() {
             Confirm::Complete(_, _, shown) => goes_completely(shown),
             Confirm::Documents(_, _, _, o) => documents_list(&o.documents),
+            Confirm::WithoutUninstaller(_, items, ..) => items
+                .iter()
+                .map(|l| format!("{} ({})", l.path, l.reason))
+                .collect(),
             _ => Vec::new(),
         };
 
@@ -1396,6 +1535,9 @@ impl OxidizeApp {
                 Confirm::Remove(items, label, safety) => {
                     self.start_remove(ctx, items, label, safety)
                 }
+                Confirm::WithoutUninstaller(p, items, safety, stands) => {
+                    self.start_without_uninstaller(ctx, p, items, safety, stands.kind)
+                }
                 Confirm::Documents(items, label, safety, left) => {
                     self.start_remove_documents(ctx, items, label, safety, left)
                 }
@@ -1408,6 +1550,58 @@ impl OxidizeApp {
             Some(false) => self.confirm = None,
             None => {}
         }
+    }
+}
+
+/// The sentence above the list a failed or missing uninstaller leads to.
+fn lead_text(name: &str, lead: &Lead) -> String {
+    let stands = if lead.program_gone {
+        format!("The files of {name} are gone. What is left of it is listed here.")
+    } else {
+        format!("{name} is still installed. What it has on this PC is listed here.")
+    };
+    format!(
+        "{} {stands} Oxidize has removed nothing of it.",
+        lead.why.why
+    )
+}
+
+/// The status line beside that list.
+fn lead_status(name: &str, stands: Stands) -> String {
+    let what = match stands.kind {
+        uninstall::FailureKind::Failed => "the uninstaller failed",
+        uninstall::FailureKind::Missing => "the uninstaller is missing",
+        uninstall::FailureKind::InstallerCache => {
+            "Windows Installer no longer has the file it needs"
+        }
+    };
+    format!("{name}: {what}. Oxidize has removed nothing.")
+}
+
+/// The question about the ticked items of that list. The yes to the uninstall does not cover them.
+fn without_uninstaller_text(name: &str, items: usize, stands: Stands, backup: bool) -> String {
+    let what = count(items, "item", "items");
+    let how = if stands.gone {
+        format!("Remove {what} of {name}")
+    } else {
+        format!("{name} is still installed. Remove {what} without its own uninstaller")
+    };
+    if backup {
+        format!("{how}? A backup is kept, so this can be undone.")
+    } else {
+        format!("{how} permanently?")
+    }
+}
+
+/// What a removal without the uninstaller sends: what went, so the list is scanned again, or why nothing did.
+fn without_uninstaller_answer(out: Outcome) -> Msg {
+    match (out.removal, out.refused, out.error) {
+        (Some(removal), _, _) => Msg::Removed(removal),
+        (None, Some(refused), _) => {
+            Msg::Error(format!("Nothing was removed. {}", refused.window_text()))
+        }
+        (None, None, Some(e)) => Msg::Error(e),
+        (None, None, None) => Msg::Removed(DeletionOutcome::default()),
     }
 }
 
@@ -1909,7 +2103,16 @@ impl OxidizeApp {
                     }
                 }
                 Action::Remove(items, label) if self.confirm.is_none() => {
-                    if self.dry_run {
+                    let led: Option<Stands> = None;
+                    if let Some((stands, p)) = led.zip(self.selected_program().cloned()) {
+                        let safety = self.safety_ctx();
+                        if self.dry_run {
+                            self.start_without_uninstaller(ctx, p, items, safety, stands.kind);
+                        } else {
+                            self.confirm =
+                                Some(Confirm::WithoutUninstaller(p, items, safety, stands));
+                        }
+                    } else if self.dry_run {
                         let safety = self.safety_ctx();
                         self.start_remove(ctx, items, label, safety);
                     } else {
@@ -1922,6 +2125,7 @@ impl OxidizeApp {
                         // A list from before the program was installed again shows less than what goes.
                         Some(report)
                             if report.installed
+                                && self.led.is_none()
                                 && self.scan_for.as_deref() == Some(id.as_str()) =>
                         {
                             let shown = report.clone();
@@ -2428,6 +2632,7 @@ impl OxidizeApp {
         };
         // Taken for the frame and put back, so the report is not copied.
         let scan = self.scan.take();
+        let led = self.led.take();
         let mut checked = std::mem::take(&mut self.checked);
         egui::ScrollArea::vertical()
             .id_salt("details_scroll")
@@ -2452,7 +2657,16 @@ impl OxidizeApp {
                 let belongs = self.scan_for.as_deref() == Some(pick(&program).as_str());
                 match (&scan, belongs) {
                     (Some(report), true) => {
-                        scan_results(ui, t, &program, report, &mut checked, self.dry_run, action)
+                        let led = led.as_ref().map(|(why, _)| why.as_str());
+                        scan_results(
+                            ui,
+                            t,
+                            &program,
+                            (report, led),
+                            &mut checked,
+                            self.dry_run,
+                            action,
+                        )
                     }
                     _ => {
                         ui.label(
@@ -2466,6 +2680,7 @@ impl OxidizeApp {
                 }
             });
         self.scan = scan;
+        self.led = led;
         self.checked = checked;
     }
 
@@ -2583,21 +2798,16 @@ fn scan_results(
     ui: &mut egui::Ui,
     t: &Tint,
     program: &Program,
-    report: &ScanReport,
+    (report, led): (&ScanReport, Option<&str>),
     checked: &mut [bool],
     dry_run: bool,
     action: &mut Option<Action>,
 ) {
-    if report.installed {
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "Still installed. These items are its current footprint, not leftovers.",
-                )
-                .color(t.amber),
-            )
-            .wrap(),
-        );
+    let above = led.or(report
+        .installed
+        .then_some("Still installed. These items are its current footprint, not leftovers."));
+    if let Some(above) = above {
+        ui.add(egui::Label::new(RichText::new(above).color(t.amber)).wrap());
         ui.add_space(4.0);
     }
     let reclaim = report.reclaimable_bytes();
@@ -5064,6 +5274,7 @@ mod tests {
             error_chain: None,
             refused: None,
             end: oxidize::uninstall::End::Ran,
+            lead: None,
             seconds: 4.2,
         }
     }
@@ -5305,6 +5516,151 @@ mod tests {
         // Once it is gone there is no entry of its own left.
         shown.installed = false;
         assert_eq!(goes_completely(&shown).len(), 1);
+    }
+
+    /// The list a missing uninstaller leads to: its folder, a guess and what the protected list keeps.
+    fn example_lead(program_gone: bool) -> Lead {
+        let item = |path: &str, confidence| {
+            Leftover::fs(
+                LeftoverKind::Directory,
+                std::path::PathBuf::from(path),
+                confidence,
+                "named after the program",
+                None,
+                false,
+            )
+        };
+        let mut kept = item(r"D:\Kept\Example Player", Confidence::High);
+        kept.protected = Some("on the protected list".to_string());
+        Lead {
+            why: uninstall::Failure::missing(uninstall::NO_COMMAND).unwrap(),
+            report: ScanReport {
+                installed: true,
+                items: vec![
+                    item(r"D:\Apps\Example Player", Confidence::High),
+                    item(r"D:\Data\Example Player", Confidence::Medium),
+                    kept,
+                ],
+                ..stand_in_scan(&example_program())
+            },
+            program_gone,
+        }
+    }
+
+    fn led_app(ctx: &egui::Context, program_gone: bool) -> OxidizeApp {
+        let mut app = app();
+        app.programs = vec![example_program()];
+        app.selected = Some(pick(&example_program()));
+        app.jobs = 1;
+        let msg = Msg::LedOn {
+            program: example_program(),
+            lead: Box::new(example_lead(program_gone)),
+        };
+        app.tx.send(msg).unwrap();
+        app.drain_messages(ctx);
+        app
+    }
+
+    #[test]
+    fn a_missing_uninstaller_leads_to_the_list_with_only_the_sure_items_ticked() {
+        let app = led_app(&egui::Context::default(), false);
+        assert_eq!(app.checked, [true, false, false]);
+        assert_eq!(app.scan_for, app.selected);
+        assert!(app.confirm.is_none(), "nothing is asked before a click");
+        let (above, _) = app.led.as_ref().expect("the reason stands above the list");
+        assert!(
+            above.contains("No uninstall command is recorded"),
+            "{above}"
+        );
+        assert!(above.contains("is still installed"), "{above}");
+        assert!(app.status.contains("Oxidize has removed nothing"));
+    }
+
+    #[test]
+    fn a_complete_removal_whose_uninstaller_failed_shows_that_list_too() {
+        for dry_run in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = app();
+            app.programs = vec![example_program()];
+            app.selected = Some(pick(&example_program()));
+            app.jobs = 1;
+            let mut out = finished(None);
+            out.removal = None;
+            out.verdict.still_installed = true;
+            out.lead = Some(example_lead(false));
+            assert_eq!(app.on_completed(example_program(), out, dry_run), !dry_run);
+            assert!(app.shown_complete().is_none() && app.led.is_some());
+            assert_eq!(app.checked, [true, false, false]);
+            app.act(&ctx, Action::Refresh);
+        }
+    }
+
+    #[test]
+    fn the_list_of_a_failed_uninstaller_goes_only_after_a_question_of_its_own() {
+        let ctx = egui::Context::default();
+        for gone in [false, true] {
+            let mut app = led_app(&ctx, gone);
+            app.jobs = 0;
+            let items = vec![example_lead(gone).report.items[0].clone()];
+            let name = example_program().display_name;
+            app.act(&ctx, Action::Remove(items, name));
+            assert_eq!(app.jobs, 0, "nothing runs before the yes");
+            let Some(Confirm::WithoutUninstaller(p, items, safety, stands)) = &app.confirm else {
+                panic!("a question of its own");
+            };
+            let asked = without_uninstaller_text(
+                &p.display_name,
+                items.len(),
+                *stands,
+                safety.make_backups,
+            );
+            assert!(asked.ends_with("permanently?"), "{asked}");
+            assert_eq!(asked.contains("is still installed"), !gone, "{asked}");
+        }
+    }
+
+    #[test]
+    fn a_new_scan_or_another_program_ends_the_list_of_a_failed_uninstaller() {
+        let ctx = egui::Context::default();
+        let mut app = led_app(&ctx, false);
+        app.start_scan(&ctx, example_program());
+        assert!(app.led.is_none());
+        let mut app = led_app(&ctx, false);
+        app.select("another");
+        assert!(app.led.is_none() && app.scan.is_none());
+        // One that comes in for a program the user has left shows nowhere.
+        app.show_lead(&example_program(), example_lead(false));
+        assert!(app.led.is_none() && app.scan.is_none());
+    }
+
+    #[test]
+    fn a_standing_program_is_removable_from_the_list_only_when_its_uninstaller_failed() {
+        let report = example_lead(false).report;
+        for (led, works) in [(None, false), (Some("The uninstaller failed."), true)] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut checked = [true, false, false];
+            let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let t = Tint::for_ui(ui);
+                scan_results(
+                    ui,
+                    &t,
+                    &example_program(),
+                    (&report, led),
+                    &mut checked,
+                    false,
+                    &mut None,
+                );
+            });
+            full.textures_delta.clear();
+            let nodes = full.platform_output.accesskit_update.expect("a tree").nodes;
+            let button = nodes
+                .iter()
+                .map(|(_, node)| node)
+                .find(|n| n.label() == Some("Remove 1 checked item"))
+                .expect("the button");
+            assert_eq!(!button.is_disabled(), works);
+        }
     }
 
     #[test]
