@@ -197,11 +197,11 @@
     }
   },
   "new": {
-    "version": "0.2.27",
+    "version": "0.2.28",
     "items": [
-      "The protected list also holds for the two clean-ups Windows does itself: the component store and the Delivery Optimization cache.",
-      "A file or folder that cannot be looked at, as on a drive that dropped out, no longer counts as gone.",
-      "A restore refuses an item whose folder in the backup is a link to another place."
+      "New backups carry no date; the ones you already have are listed and restored as before.",
+      "The questions before a restore and before deleting a backup name the program.",
+      "The protected list keeps the Delivery Optimization cache where device management puts it too."
     ]
   },
   "requirements": [

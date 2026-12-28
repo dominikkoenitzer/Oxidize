@@ -1,6 +1,6 @@
 # Changelog
 
-## Next
+## 0.2.28, 2026-12-28
 
 - New backups carry no date: they are named after the program, with a number
   that is never used again. The list still shows the newest first. The questions
