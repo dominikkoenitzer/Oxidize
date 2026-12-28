@@ -1609,7 +1609,7 @@ mod tests {
         let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
         let session = made("Oxidize Dateless Test");
         mark_restored(session.root()).unwrap();
-        assert_eq!(session.name(), "Oxidize Dateless Test");
+        assert_eq!(session.name(), "Oxidize Dateless Test (1)");
         let info = list_backups().unwrap().remove(0);
         assert!(info.restored.is_some());
         let manifest = fs::read_to_string(session.root().join(MANIFEST)).unwrap();
@@ -1639,8 +1639,8 @@ mod tests {
             listed_names(),
             [
                 "Oxidize Order B (2)",
-                "Oxidize Order A",
-                "Oxidize Order B",
+                "Oxidize Order A (1)",
+                "Oxidize Order B (1)",
                 "2099-01-02 120000 Oxidize Order B",
             ]
         );
@@ -1653,7 +1653,7 @@ mod tests {
     fn a_backups_name_is_never_given_again() {
         let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
         let program = "Oxidize Number Test";
-        let first = made(program);
+        assert_eq!(made(program).name(), "Oxidize Number Test (1)");
         assert_eq!(made(program).name(), "Oxidize Number Test (2)");
         // Deleted here, or by hand in Explorer.
         delete_backup(&find_backup("Oxidize Number Test (2)").unwrap()).unwrap();
@@ -1661,14 +1661,91 @@ mod tests {
         fs::remove_dir_all(backups_base().unwrap()).unwrap();
         assert_eq!(made(program).name(), "Oxidize Number Test (4)");
         assert_eq!(
-            made(&first.name().to_uppercase()).name(),
+            made(&program.to_uppercase()).name(),
             "OXIDIZE NUMBER TEST (5)"
         );
         // A program that is called like a numbered backup.
         assert_eq!(
             made("Oxidize Number Test (2)").name(),
-            "Oxidize Number Test (2) (2)"
+            "Oxidize Number Test (2) (1)"
         );
+    }
+
+    #[test]
+    fn a_programs_name_finds_its_only_backup_and_never_picks_one_of_several() {
+        let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
+        let program = "Oxidize Bare Name Test";
+        let first = made(program).name();
+        assert_eq!(find_backup(program).unwrap().name, first);
+        made(program);
+        let err = find_backup(program).unwrap_err();
+        assert_eq!(crate::exit::outcome(&err).code, "ambiguous");
+        assert_eq!(find_backup(&first).unwrap().name, first);
+    }
+
+    fn read_only(file: &Path, on: bool) {
+        let mut rights = fs::metadata(file).unwrap().permissions();
+        rights.set_readonly(on);
+        fs::set_permissions(file, rights).unwrap();
+    }
+
+    #[test]
+    fn a_names_file_that_turns_read_only_costs_no_entry() {
+        let root = test_path("oxidize_names_file_test");
+        let mut cleanup = TestCleanup(vec![root.clone(), backups_base().unwrap()]);
+        made("Oxidize Names File Test");
+        let mut session = BackupSession::new("Oxidize Names File Test").unwrap();
+        cleanup.0.push(session.root().to_path_buf());
+        let names = backups_base().unwrap().with_file_name(USED_NAMES);
+        read_only(&names, true);
+
+        // The copy in the backup is the only whole version of a folder that went in part.
+        let (src, held) = folder_with_a_locked_file(&root);
+        let moved = session.quarantine(LeftoverKind::Directory, &src);
+        let kept = read_manifest(session.root());
+        read_only(&names, false);
+        drop(held);
+        moved.unwrap_err();
+        let kept = kept.unwrap().entries;
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(matches!(kept[0].undo, Undo::MoveBack { partial: true, .. }));
+
+        // The name is noted when the backup goes, so no other backup gets it.
+        delete_backup(&find_backup(&session.name()).unwrap()).unwrap();
+        assert_eq!(
+            made("Oxidize Names File Test").name(),
+            "Oxidize Names File Test (3)"
+        );
+    }
+
+    #[test]
+    fn a_names_file_that_cannot_be_written_refuses_the_backup_at_its_start() {
+        let base = backups_base().unwrap();
+        let _cleanup = TestCleanup(vec![base.clone()]);
+        made("Oxidize Names Refused Test");
+        let names = base.with_file_name(USED_NAMES);
+        read_only(&names, true);
+        let begun = BackupSession::new("Oxidize Names Refused Test").map(|s| s.name());
+        read_only(&names, false);
+        assert!(begun.is_err(), "{begun:?}");
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn two_backups_open_at_once_are_listed_by_their_first_entry() {
+        let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
+        let mut a = BackupSession::new("Oxidize Open A").unwrap();
+        let mut b = BackupSession::new("Oxidize Open B").unwrap();
+        for session in [&mut b, &mut a] {
+            let undo = Undo::TaskImport {
+                name: "x".into(),
+                file: "x".into(),
+            };
+            session
+                .record(LeftoverKind::ScheduledTask, "x", undo)
+                .unwrap();
+        }
+        assert_eq!(listed_names(), [a.name(), b.name()]);
     }
 
     #[test]
@@ -1676,7 +1753,7 @@ mod tests {
         let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
         for _ in 0..2 {
             let session = BackupSession::new("Oxidize Unused Test").unwrap();
-            assert_eq!(session.name(), "Oxidize Unused Test");
+            assert_eq!(session.name(), "Oxidize Unused Test (1)");
             session.discard_if_unused();
             assert!(!session.root().exists());
         }
@@ -2243,17 +2320,17 @@ mod tests {
         let err = pick_backup(&all, "Nothing").unwrap_err();
         assert_eq!(crate::exit::outcome(&err).code, "not_found");
 
-        // Without a date the program's own name is a backup's whole name.
+        // Without a date the first one has a number as well, so the program's name alone never picks the oldest.
         let all = vec![
             info("Example Player (12)", "Example Player", ""),
             info("Example Player (2)", "Example Player", ""),
-            info("Example Player", "Example Player", ""),
+            info("Example Player (1)", "Example Player", ""),
         ];
         for b in &all {
             let typed = b.name.to_uppercase();
             assert_eq!(pick_backup(&all, &typed).unwrap().name, b.name);
         }
-        for part in ["Example", "Example Player (", "2)"] {
+        for part in ["Example", "Example Player", "Example Player (", "2)"] {
             let err = pick_backup(&all, part).unwrap_err();
             assert_eq!(crate::exit::outcome(&err).code, "ambiguous", "{part}");
         }
