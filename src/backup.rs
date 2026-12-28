@@ -1486,29 +1486,115 @@ mod tests {
         }
     }
 
-    #[test]
-    fn two_sessions_in_one_second_get_their_own_folder() {
-        // The clock decides whether two real sessions share a stamp, so the
-        // numbering is checked on a stamp that is taken for certain.
-        let taken = test_path("oxidize_taken_root_test");
-        let _ = fs::remove_dir_all(&taken);
-        let mut cleanup = TestCleanup(vec![taken.clone()]);
-        fs::create_dir_all(taken.join("2026-01-01 120000 X")).unwrap();
-        assert_eq!(
-            unused_root(&taken, "2026-01-01 120000 X"),
-            taken.join("2026-01-01 120000 X (2)")
-        );
-        fs::create_dir_all(taken.join("2026-01-01 120000 X (2)")).unwrap();
-        assert_eq!(
-            unused_root(&taken, "2026-01-01 120000 X"),
-            taken.join("2026-01-01 120000 X (3)")
-        );
+    /// A backup of `program` that holds one entry, as a removal leaves it.
+    fn made(program: &str) -> BackupSession {
+        let mut session = BackupSession::new(program).unwrap();
+        let undo = Undo::TaskImport {
+            name: "x".into(),
+            file: "x".into(),
+        };
+        session
+            .record(LeftoverKind::ScheduledTask, "x", undo)
+            .unwrap();
+        session
+    }
 
-        let first = BackupSession::new("Oxidize Session Test").unwrap();
-        cleanup.0.push(first.root().to_path_buf());
-        let second = BackupSession::new("Oxidize Session Test").unwrap();
-        cleanup.0.push(second.root().to_path_buf());
-        assert_ne!(first.root(), second.root());
+    fn listed_names() -> Vec<String> {
+        list_backups()
+            .unwrap()
+            .into_iter()
+            .map(|b| b.name)
+            .collect()
+    }
+
+    #[test]
+    fn a_backup_carries_no_date() {
+        let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
+        let session = made("Oxidize Dateless Test");
+        mark_restored(session.root()).unwrap();
+        assert_eq!(session.name(), "Oxidize Dateless Test");
+        let info = list_backups().unwrap().remove(0);
+        assert!(info.restored.is_some());
+        let manifest = fs::read_to_string(session.root().join(MANIFEST)).unwrap();
+        let json = serde_json::to_string(&info).unwrap();
+        // The path holds the test's process id, which may read like a year.
+        let json = json.replace(&std::process::id().to_string(), "");
+        let year = chrono::Local::now().format("%Y").to_string();
+        for text in [&manifest, &json] {
+            assert!(!text.contains(&year), "{text}");
+        }
+    }
+
+    #[test]
+    fn dateless_backups_list_newest_first_and_before_the_dated_ones() {
+        let base = backups_base().unwrap();
+        let _cleanup = TestCleanup(vec![base.clone()]);
+        // As versions with a date in the name wrote it.
+        let old = base.join("2099-01-02 120000 Oxidize Order B");
+        fs::create_dir_all(&old).unwrap();
+        let text = r#"{"program":"Oxidize Order B","created":"2099-01-02T12:00:00+01:00",
+            "entries":[],"restored":"2099-01-03T12:00:00+01:00"}"#;
+        fs::write(old.join(MANIFEST), text).unwrap();
+        for program in ["Oxidize Order B", "Oxidize Order A", "Oxidize Order B"] {
+            made(program);
+        }
+        assert_eq!(
+            listed_names(),
+            [
+                "Oxidize Order B (2)",
+                "Oxidize Order A",
+                "Oxidize Order B",
+                "2099-01-02 120000 Oxidize Order B",
+            ]
+        );
+        let found = find_backup("2099-01-02 120000 oxidize order b").unwrap();
+        assert_eq!(found.created, "2099-01-02T12:00:00+01:00");
+        assert_eq!(found.restored.as_deref(), Some("2099-01-03T12:00:00+01:00"));
+    }
+
+    #[test]
+    fn a_backups_name_is_never_given_again() {
+        let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
+        let program = "Oxidize Number Test";
+        let first = made(program);
+        assert_eq!(made(program).name(), "Oxidize Number Test (2)");
+        // Deleted here, or by hand in Explorer.
+        delete_backup(&find_backup("Oxidize Number Test (2)").unwrap()).unwrap();
+        assert_eq!(made(program).name(), "Oxidize Number Test (3)");
+        fs::remove_dir_all(backups_base().unwrap()).unwrap();
+        assert_eq!(made(program).name(), "Oxidize Number Test (4)");
+        assert_eq!(
+            made(&first.name().to_uppercase()).name(),
+            "OXIDIZE NUMBER TEST (5)"
+        );
+        // A program that is called like a numbered backup.
+        assert_eq!(
+            made("Oxidize Number Test (2)").name(),
+            "Oxidize Number Test (2) (2)"
+        );
+    }
+
+    #[test]
+    fn a_name_nothing_was_kept_under_stays_free() {
+        let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
+        for _ in 0..2 {
+            let session = BackupSession::new("Oxidize Unused Test").unwrap();
+            assert_eq!(session.name(), "Oxidize Unused Test");
+            session.discard_if_unused();
+            assert!(!session.root().exists());
+        }
+    }
+
+    #[test]
+    fn a_program_named_like_a_device_or_a_folder_above_gets_a_folder_of_its_own() {
+        let base = backups_base().unwrap();
+        let _cleanup = TestCleanup(vec![base.clone()]);
+        for program in ["CON", "nul.txt", "Com1 .old", "LPT\u{b9}", "..", ". ."] {
+            let session = made(program);
+            assert_eq!(session.root().parent(), Some(base.as_path()), "{program}");
+            assert!(listed_names().contains(&session.name()), "{program}");
+            assert_eq!(read_manifest(session.root()).unwrap().program, program);
+        }
     }
 
     #[test]
@@ -2056,6 +2142,23 @@ mod tests {
         let err = pick_backup(&all, "Example Player").unwrap_err();
         assert_eq!(crate::exit::outcome(&err).code, "ambiguous");
         let err = pick_backup(&all, "Nothing").unwrap_err();
+        assert_eq!(crate::exit::outcome(&err).code, "not_found");
+
+        // Without a date the program's own name is a backup's whole name.
+        let all = vec![
+            info("Example Player (12)", "Example Player", ""),
+            info("Example Player (2)", "Example Player", ""),
+            info("Example Player", "Example Player", ""),
+        ];
+        for b in &all {
+            let typed = b.name.to_uppercase();
+            assert_eq!(pick_backup(&all, &typed).unwrap().name, b.name);
+        }
+        for part in ["Example", "Example Player (", "2)"] {
+            let err = pick_backup(&all, part).unwrap_err();
+            assert_eq!(crate::exit::outcome(&err).code, "ambiguous", "{part}");
+        }
+        let err = pick_backup(&all, "Example Player (3)").unwrap_err();
         assert_eq!(crate::exit::outcome(&err).code, "not_found");
 
         let json = serde_json::to_value(&all[0]).unwrap();

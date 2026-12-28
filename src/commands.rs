@@ -6428,7 +6428,10 @@ mod tests {
         };
         let (fresh, yes) = restore_question(&info);
         assert!(yes && fresh.starts_with("Restore 3 items from"), "{fresh}");
-        // The stamp as `mark_restored` writes it.
+        info.restored = Some("yes".into());
+        let (again, yes) = restore_question(&info);
+        assert!(!yes && again.contains("was already restored. "), "{again}");
+        // The stamp as versions before 0.2.28 wrote it.
         info.restored = Some("2026-11-21T09:00:12.3456789+01:00".into());
         let (again, yes) = restore_question(&info);
         assert!(!yes, "a second restore must not be the default");
