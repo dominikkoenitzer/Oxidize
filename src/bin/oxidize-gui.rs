@@ -5128,8 +5128,8 @@ mod tests {
             failed: 1,
             ..DeletionOutcome::default()
         };
-        app.tx.send(Msg::Removed(outcome)).unwrap();
-        app.drain_messages(&ctx);
+        // Not through the channel: the answers of the jobs it starts must stay there.
+        app.on_removed(&ctx, outcome, None);
         assert_eq!(app.status, "1 removed, 1 failed");
 
         // The re-scan and the list reload it started both answer. Only the
@@ -5195,8 +5195,8 @@ mod tests {
             failed: 1,
             ..DeletionOutcome::default()
         };
-        app.tx.send(Msg::Removed(outcome)).unwrap();
-        app.drain_messages(&ctx);
+        // Not through the channel: the answers of the jobs it starts must stay there.
+        app.on_removed(&ctx, outcome, None);
         assert_eq!(app.status, "1 removed, 1 failed");
 
         // Another program is picked while the re-scan runs, so its answer is
