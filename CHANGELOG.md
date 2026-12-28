@@ -1,5 +1,14 @@
 # Changelog
 
+## Next
+
+- New backups carry no date: they are named after the program, with a number
+  that is never used again. The list still shows the newest first. The questions
+  before a restore and before deleting a backup name the program. Backups you
+  already have keep their names and dates, and are listed and restored as before.
+- When device management, not a group policy, moves the Delivery Optimization
+  cache, the protected list now keeps it at that place too.
+
 ## 0.2.27, 2026-12-27
 
 - The two clean-ups that Windows does itself, the component store and the

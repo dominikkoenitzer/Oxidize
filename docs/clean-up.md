@@ -45,8 +45,8 @@ cmdlet; both need administrator rights. When a policy moves that cache, an
 entry of the protected list keeps it there too: on, above or in the folder
 the policy names, on the drive it names when the entry lies in a folder
 called `DeliveryOptimization` or `SoftwareDistribution`, and any entry when
-the place cannot be told. A setting that device management keeps in a place of
-its own is not seen. A previous Windows installation
+the place cannot be told. A place that device management set counts the same;
+if it and a group policy name two places, any entry does. A previous Windows installation
 (`Windows.old`) is shown with its size and removed only when you name it,
 through Disk Cleanup: after that there is no going back to the Windows you
 upgraded from. It can hold the only copy of a person's documents, and they

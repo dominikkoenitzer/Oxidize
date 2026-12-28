@@ -105,7 +105,7 @@ Enum values, exactly as printed:
   "failed": 0,
   "changed": 0,
   "documents": { "count": 0, "bytes": 0, "paths": [] },
-  "backup": "2026-01-01 120000 Example Player",
+  "backup": "Example Player (1)",
   "permanent": false,
   "emptied_folders": [],
   "emptied_keys": [],
@@ -127,7 +127,7 @@ Enum values, exactly as printed:
 
 ### Backup
 
-`{ "id", "name", "path", "program", "created", "items", "size_bytes", "restored" }`. `id` is the backup's folder name, the same as `name`, and `oxidize restore <id>` takes it as an exact match. `created` is an RFC 3339 time, or `""` if the backup's manifest cannot be read. `restored` is the RFC 3339 time a restore put back every item, or null; `items` still counts what the backup recorded.
+`{ "id", "name", "path", "program", "created", "items", "size_bytes", "restored" }`. `id` is the backup's folder name, the same as `name`, and `oxidize restore <id>` takes it as an exact match. `created` is `""`: a backup carries no date. Only one made before 0.2.28 has an RFC 3339 time there. `restored` is null until a restore put back every item, then `"yes"`, or an RFC 3339 time when a version before 0.2.28 restored it; `items` still counts what the backup recorded.
 
 ## list
 

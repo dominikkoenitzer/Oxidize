@@ -2704,16 +2704,7 @@ fn cmd_backups(args: &BackupsArgs, g: &Global) -> Result<()> {
 
     if let Some(name) = &args.delete {
         let b = backup::find_backup(name)?;
-        if !g.dry_run
-            && !g.confirm(
-                &format!(
-                    "Delete backup {} ({})?",
-                    b.name,
-                    util::human_size(b.size_bytes)
-                ),
-                false,
-            )
-        {
+        if !g.dry_run && !g.confirm(&delete_question(&b), false) {
             return report_cancelled(g);
         }
         if !g.dry_run {
@@ -2828,22 +2819,37 @@ fn report_deleted_or_cancelled(names: &[String], cancelled: bool, g: &Global) ->
     Ok(())
 }
 
+/// " of" and the program a backup is from: a program may be called like a numbered backup of another.
+fn of_program(info: &backup::BackupInfo) -> String {
+    match info.program.as_str() {
+        "" => String::new(),
+        program => format!(" of {program}"),
+    }
+}
+
+fn delete_question(info: &backup::BackupInfo) -> String {
+    format!(
+        "Delete backup {}{} ({})?",
+        info.name,
+        of_program(info),
+        util::human_size(info.size_bytes)
+    )
+}
+
 /// The question `restore` asks, and its default answer. A backup restored
 /// before is asked about plainly and defaults to no: restoring it again
 /// writes its registry keys and values back over whatever changed since.
 fn restore_question(info: &backup::BackupInfo) -> (String, bool) {
-    let items = plural(info.items, "item", "items");
+    let items = plural(info.items, "item", "items") + &of_program(info);
     match &info.restored {
         Some(stamp) => {
-            // `mark_restored` writes an RFC 3339 stamp; the question shows
-            // its date and time, or the stamp as it is if it does not parse.
-            let when = chrono::DateTime::parse_from_rfc3339(stamp).map_or_else(
-                |_| stamp.clone(),
-                |t| t.format("%Y-%m-%d %H:%M").to_string(),
-            );
+            // Older versions kept the time of the restore.
+            let when = chrono::DateTime::parse_from_rfc3339(stamp)
+                .map(|t| t.format(" (%Y-%m-%d %H:%M)").to_string())
+                .unwrap_or_default();
             (
                 format!(
-                    "{} was already restored ({when}). What was changed since stays as it is. Restore {items} again?",
+                    "{} was already restored{when}. What was changed since stays as it is. Restore {items} again?",
                     info.name
                 ),
                 false,
@@ -6422,13 +6428,17 @@ mod tests {
             path: PathBuf::from("b"),
             program: "Example".into(),
             created: String::new(),
+            seq: 0,
             items: 3,
             size_bytes: 0,
             restored: None,
         };
         let (fresh, yes) = restore_question(&info);
-        assert!(yes && fresh.starts_with("Restore 3 items from"), "{fresh}");
-        // The stamp as `mark_restored` writes it.
+        assert!(yes && fresh.starts_with("Restore 3 items"), "{fresh}");
+        info.restored = Some("yes".into());
+        let (again, yes) = restore_question(&info);
+        assert!(!yes && again.contains("was already restored. "), "{again}");
+        // The stamp as versions before 0.2.28 wrote it.
         info.restored = Some("2026-11-21T09:00:12.3456789+01:00".into());
         let (again, yes) = restore_question(&info);
         assert!(!yes, "a second restore must not be the default");
@@ -6436,6 +6446,38 @@ mod tests {
             again.contains("already restored (2026-11-21 09:00)") && again.contains("again"),
             "{again}"
         );
+    }
+
+    #[test]
+    fn a_question_about_a_backup_names_its_program() {
+        // Someone who types this name may mean a program called "Example (2)".
+        let mut info = backup::BackupInfo {
+            id: "Example (2)".into(),
+            name: "Example (2)".into(),
+            path: PathBuf::from("b"),
+            program: "Example".into(),
+            created: String::new(),
+            seq: 2,
+            items: 3,
+            size_bytes: 0,
+            restored: None,
+        };
+        let asked = restore_question(&info).0;
+        assert_eq!(asked, "Restore 3 items of Example from Example (2)?");
+        let asked = delete_question(&info);
+        assert!(
+            asked.starts_with("Delete backup Example (2) of Example ("),
+            "{asked}"
+        );
+        info.restored = Some("yes".into());
+        let asked = restore_question(&info).0;
+        assert!(
+            asked.ends_with("Restore 3 items of Example again?"),
+            "{asked}"
+        );
+        // A backup whose manifest cannot be read has no program to name.
+        info.program.clear();
+        assert!(!delete_question(&info).contains(" of "));
     }
 
     #[test]
@@ -6479,11 +6521,8 @@ mod tests {
         let manifest = std::fs::metadata(session.root().join(backup::MANIFEST)).unwrap();
         assert_eq!(j["backup"]["size_bytes"], manifest.len());
 
-        let base = backup::backups_base().unwrap();
-        let _ = std::fs::remove_dir_all(session.root());
         let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir(&base);
-        let _ = std::fs::remove_dir(base.parent().unwrap());
+        drop(backup::TestCleanup(vec![backup::backups_base().unwrap()]));
     }
 
     #[test]
@@ -6552,6 +6591,7 @@ mod tests {
                 path: PathBuf::from(name),
                 program: name.to_string(),
                 created: String::new(),
+                seq: 0,
                 items: 1,
                 size_bytes: 0,
                 restored: None,

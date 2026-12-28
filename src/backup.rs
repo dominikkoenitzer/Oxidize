@@ -1,5 +1,5 @@
 //! Reversible removal. Each removal run gets a folder under
-//! `%LOCALAPPDATA%\Oxidize\backups\<timestamp> <program>` with:
+//! `%LOCALAPPDATA%\Oxidize\backups\<program> (n)` with:
 //!
 //! * `registry\*.reg`: keys exported with `reg.exe export` and validated
 //!   before the delete is allowed;
@@ -10,8 +10,10 @@
 //!   `oxidize restore` reads.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -90,9 +92,13 @@ pub struct ManifestEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Manifest {
     pub program: String,
+    /// The time it was made, in a backup of a version that kept it; empty since.
     pub created: String,
+    /// One higher than in any backup before it. Zero where `created` holds the time.
+    #[serde(default)]
+    pub seq: u64,
     pub entries: Vec<ManifestEntry>,
-    /// When everything in it was put back, if it was.
+    /// Set once everything in it was put back: to `RESTORED`, or to the time by a version that kept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<String>,
     /// The entries, by position, whose copy a restore moved back home. A copy
@@ -106,29 +112,39 @@ pub struct BackupSession {
     manifest: Manifest,
     /// This run made the folder, so it may take it away again while it holds no entry.
     made: bool,
+    /// Its name is among the used ones.
+    noted: bool,
+}
+
+/// What a manifest says once everything in it was put back.
+const RESTORED: &str = "yes";
+
+/// One more than the highest count in any backup under `base`.
+fn next_seq(base: &Path) -> u64 {
+    let counts = fs::read_dir(base).into_iter().flatten().flatten();
+    let highest = counts
+        .filter_map(|e| read_manifest(&e.path()).ok())
+        .map(|m| m.seq)
+        .max();
+    highest.unwrap_or(0).saturating_add(1)
 }
 
 impl BackupSession {
     pub fn new(program_label: &str) -> Result<BackupSession> {
         let base = backups_base()?;
-        let now = chrono::Local::now();
-        let stem = format!(
-            "{} {}",
-            now.format("%Y-%m-%d %H%M%S"),
-            sanitize(program_label)
-        );
-        let root = unused_root(&base, &stem);
-        fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        fs::create_dir_all(&base).with_context(|| format!("creating {}", base.display()))?;
+        let used = used_names()?;
+        // Before anything is touched: a name that cannot be noted could be given again.
+        open_used_names()?;
+        let root = new_root(&base, &folder_name(program_label), &used)?;
         Ok(BackupSession {
             root,
             manifest: Manifest {
                 program: program_label.to_string(),
-                created: now.to_rfc3339(),
-                entries: Vec::new(),
-                restored: None,
-                home: Vec::new(),
+                ..Manifest::default()
             },
             made: true,
+            noted: false,
         })
     }
 
@@ -145,16 +161,14 @@ impl BackupSession {
             fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
             Manifest {
                 program: program_label.to_string(),
-                created: chrono::Local::now().to_rfc3339(),
-                entries: Vec::new(),
-                restored: None,
-                home: Vec::new(),
+                ..Manifest::default()
             }
         };
         Ok(BackupSession {
             root: root.to_path_buf(),
             manifest,
             made,
+            noted: false,
         })
     }
 
@@ -213,7 +227,14 @@ impl BackupSession {
             path: path.to_string(),
             undo,
         });
-        write_manifest(&self.root, &self.manifest)
+        // Counted at the first entry, not when the folder is made: two may be open at once.
+        if self.manifest.seq == 0 && self.manifest.created.is_empty() {
+            self.manifest.seq = self.root.parent().map_or(1, next_seq);
+        }
+        write_manifest(&self.root, &self.manifest)?;
+        // The folder itself holds the name as long as it is there, so a failed note costs no entry.
+        self.noted = self.noted || note_used(&self.name()).is_ok();
+        Ok(())
     }
 
     /// Record, and take the entry back when it did not reach disk, so no later write carries it.
@@ -441,17 +462,74 @@ pub(crate) fn remove_empty_folders(dir: &Path) {
     let _ = fs::remove_dir(dir);
 }
 
-/// The stamp is only accurate to the second, and two removals of the same
-/// program can fall inside one. Sharing a folder would overwrite the first
-/// manifest and strand what it holds.
-fn unused_root(base: &Path, stem: &str) -> PathBuf {
-    let mut root = base.join(stem);
-    let mut n = 2;
-    while root.exists() {
-        root = base.join(format!("{stem} ({n})"));
+/// Makes the folder of a new backup: `name` with the first number that is free. A name a backup had
+/// before is not free: whoever noted it, to restore or delete that backup, would hit this one. The
+/// first has a number too, or the program's name alone would be its exact name and pick the oldest.
+fn new_root(base: &Path, name: &str, used: &HashSet<String>) -> Result<PathBuf> {
+    let mut n = 1u64;
+    loop {
+        let name = format!("{name} ({n})");
         n += 1;
+        if used.contains(&name_hash(&name)) {
+            continue;
+        }
+        let root = base.join(name);
+        match fs::create_dir(&root) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            made => made.with_context(|| format!("creating {}", root.display()))?,
+        }
+        return Ok(root);
     }
-    root
+}
+
+/// The names backups had, beside the backups folder. It holds hashes: a deleted backup leaves no program's name behind.
+const USED_NAMES: &str = "used-backup-names.txt";
+
+/// FNV-1a of the name in lower case, as Windows takes `A` and `a` for one folder. Two names that share a hash only skip a number.
+fn name_hash(name: &str) -> String {
+    let hash = name
+        .to_lowercase()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("{hash:016x}")
+}
+
+fn used_names() -> Result<HashSet<String>> {
+    let file = backups_base()?.with_file_name(USED_NAMES);
+    match fs::read(&file) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(str::to_string)
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
+    }
+}
+
+/// The file of the used names, made when missing, open to add one.
+fn open_used_names() -> Result<fs::File> {
+    let file = backups_base()?.with_file_name(USED_NAMES);
+    let open = || {
+        if let Some(dir) = file.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::OpenOptions::new().create(true).append(true).open(&file)
+    };
+    open().with_context(|| format!("writing {}", file.display()))
+}
+
+/// Adds `name` to the used ones. A line feed goes first, so a line a crash cut short spoils no other.
+fn note_used(name: &str) -> Result<()> {
+    let hash = name_hash(name);
+    if used_names()?.contains(&hash) {
+        return Ok(());
+    }
+    let line = format!("\n{hash}\n");
+    open_used_names()?
+        .write_all(line.as_bytes())
+        .context("noting a backup's name")
 }
 
 /// `%LOCALAPPDATA%\Oxidize\backups`.
@@ -492,6 +570,7 @@ impl Drop for TestCleanup {
             let _ = fs::remove_dir_all(path);
         }
         if let Ok(base) = backups_base() {
+            let _ = fs::remove_file(base.with_file_name(USED_NAMES));
             let _ = fs::remove_dir(&base);
             if let Some(run) = base.parent() {
                 let _ = fs::remove_dir(run);
@@ -552,10 +631,13 @@ pub struct BackupInfo {
     pub name: String,
     pub path: PathBuf,
     pub program: String,
+    /// The time it was made, or empty: only older versions kept it.
     pub created: String,
+    #[serde(skip)]
+    pub seq: u64,
     pub items: usize,
     pub size_bytes: u64,
-    /// When everything in it was put back, or null.
+    /// Not null once everything in it was put back.
     pub restored: Option<String>,
 }
 
@@ -582,6 +664,7 @@ pub fn list_backups() -> Result<Vec<BackupInfo>> {
                 .as_ref()
                 .map(|m| m.created.clone())
                 .unwrap_or_default(),
+            seq: manifest.as_ref().map_or(0, |m| m.seq),
             items: manifest.as_ref().map(|m| m.entries.len()).unwrap_or(0),
             restored: manifest.as_ref().and_then(|m| m.restored.clone()),
             size_bytes: crate::scanner::dir_size(&path),
@@ -594,11 +677,15 @@ pub fn list_backups() -> Result<Vec<BackupInfo>> {
     Ok(out)
 }
 
-/// Newest first by the time in the manifest, then by name. The name starts
-/// with the time too, but only to the second.
+/// Newest first by the count in the manifest. Those of versions without the
+/// count come after, by the time they hold, then by name.
 fn sort_newest_first(backups: &mut [BackupInfo]) {
     let time = |b: &BackupInfo| chrono::DateTime::parse_from_rfc3339(&b.created).ok();
-    backups.sort_by(|a, b| time(b).cmp(&time(a)).then_with(|| b.name.cmp(&a.name)));
+    backups.sort_by(|a, b| {
+        (b.seq.cmp(&a.seq))
+            .then_with(|| time(b).cmp(&time(a)))
+            .then_with(|| b.name.cmp(&a.name))
+    });
 }
 
 /// Write a backup's manifest. It goes beside the real file and is renamed
@@ -627,7 +714,7 @@ pub fn record_home(dir: &Path, entries: &[usize]) -> Result<()> {
 /// Note in a backup's manifest that everything in it was put back.
 pub fn mark_restored(dir: &Path) -> Result<()> {
     let mut manifest = read_manifest(dir)?;
-    manifest.restored = Some(chrono::Local::now().to_rfc3339());
+    manifest.restored = Some(RESTORED.to_string());
     write_manifest(dir, &manifest)
 }
 
@@ -721,6 +808,10 @@ pub fn delete_backup(info: &BackupInfo) -> Result<()> {
     // The backups folder is Oxidize's own; only what the user listed counts.
     if let Some(why) = crate::clean::protect::refusal(&info.path, true) {
         bail!(why);
+    }
+    // Its folder held the name; an older backup's date does that by itself.
+    if info.created.is_empty() {
+        let _ = note_used(&info.name);
     }
     fs::remove_dir_all(&info.path).with_context(|| format!("deleting {}", info.path.display()))
 }
@@ -1272,6 +1363,22 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The name of a program's backup folder. Windows takes some names for a device, whatever follows a dot.
+fn folder_name(program: &str) -> String {
+    let name = sanitize(program);
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.trim_end().to_ascii_uppercase();
+    let port = |p: &str| {
+        let n = stem.strip_prefix(p).unwrap_or_default();
+        n.chars().count() == 1 && n.contains(|c| "0123456789\u{b9}\u{b2}\u{b3}".contains(c))
+    };
+    let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str());
+    if device || port("COM") || port("LPT") {
+        return format!("_{name}");
+    }
+    name
+}
+
 /// Replace characters that are invalid in Windows file names, bound length.
 fn sanitize(s: &str) -> String {
     let mut out: String = s
@@ -1486,29 +1593,192 @@ mod tests {
         }
     }
 
-    #[test]
-    fn two_sessions_in_one_second_get_their_own_folder() {
-        // The clock decides whether two real sessions share a stamp, so the
-        // numbering is checked on a stamp that is taken for certain.
-        let taken = test_path("oxidize_taken_root_test");
-        let _ = fs::remove_dir_all(&taken);
-        let mut cleanup = TestCleanup(vec![taken.clone()]);
-        fs::create_dir_all(taken.join("2026-01-01 120000 X")).unwrap();
-        assert_eq!(
-            unused_root(&taken, "2026-01-01 120000 X"),
-            taken.join("2026-01-01 120000 X (2)")
-        );
-        fs::create_dir_all(taken.join("2026-01-01 120000 X (2)")).unwrap();
-        assert_eq!(
-            unused_root(&taken, "2026-01-01 120000 X"),
-            taken.join("2026-01-01 120000 X (3)")
-        );
+    /// A backup of `program` that holds one entry, as a removal leaves it.
+    fn made(program: &str) -> BackupSession {
+        let mut session = BackupSession::new(program).unwrap();
+        let undo = Undo::TaskImport {
+            name: "x".into(),
+            file: "x".into(),
+        };
+        session
+            .record(LeftoverKind::ScheduledTask, "x", undo)
+            .unwrap();
+        session
+    }
 
-        let first = BackupSession::new("Oxidize Session Test").unwrap();
-        cleanup.0.push(first.root().to_path_buf());
-        let second = BackupSession::new("Oxidize Session Test").unwrap();
-        cleanup.0.push(second.root().to_path_buf());
-        assert_ne!(first.root(), second.root());
+    fn listed_names() -> Vec<String> {
+        list_backups()
+            .unwrap()
+            .into_iter()
+            .map(|b| b.name)
+            .collect()
+    }
+
+    #[test]
+    fn a_backup_carries_no_date() {
+        let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
+        let session = made("Oxidize Dateless Test");
+        mark_restored(session.root()).unwrap();
+        assert_eq!(session.name(), "Oxidize Dateless Test (1)");
+        let info = list_backups().unwrap().remove(0);
+        assert!(info.restored.is_some());
+        let manifest = fs::read_to_string(session.root().join(MANIFEST)).unwrap();
+        let json = serde_json::to_string(&info).unwrap();
+        // The path holds the test's process id, which may read like a year.
+        let json = json.replace(&std::process::id().to_string(), "");
+        let year = chrono::Local::now().format("%Y").to_string();
+        for text in [&manifest, &json] {
+            assert!(!text.contains(&year), "{text}");
+        }
+    }
+
+    #[test]
+    fn dateless_backups_list_newest_first_and_before_the_dated_ones() {
+        let base = backups_base().unwrap();
+        let _cleanup = TestCleanup(vec![base.clone()]);
+        // As versions with a date in the name wrote it.
+        let old = base.join("2099-01-02 120000 Oxidize Order B");
+        fs::create_dir_all(&old).unwrap();
+        let text = r#"{"program":"Oxidize Order B","created":"2099-01-02T12:00:00+01:00",
+            "entries":[],"restored":"2099-01-03T12:00:00+01:00"}"#;
+        fs::write(old.join(MANIFEST), text).unwrap();
+        for program in ["Oxidize Order B", "Oxidize Order A", "Oxidize Order B"] {
+            made(program);
+        }
+        assert_eq!(
+            listed_names(),
+            [
+                "Oxidize Order B (2)",
+                "Oxidize Order A (1)",
+                "Oxidize Order B (1)",
+                "2099-01-02 120000 Oxidize Order B",
+            ]
+        );
+        let found = find_backup("2099-01-02 120000 oxidize order b").unwrap();
+        assert_eq!(found.created, "2099-01-02T12:00:00+01:00");
+        assert_eq!(found.restored.as_deref(), Some("2099-01-03T12:00:00+01:00"));
+    }
+
+    #[test]
+    fn a_backups_name_is_never_given_again() {
+        let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
+        let program = "Oxidize Number Test";
+        assert_eq!(made(program).name(), "Oxidize Number Test (1)");
+        assert_eq!(made(program).name(), "Oxidize Number Test (2)");
+        // Deleted here, or by hand in Explorer.
+        delete_backup(&find_backup("Oxidize Number Test (2)").unwrap()).unwrap();
+        assert_eq!(made(program).name(), "Oxidize Number Test (3)");
+        fs::remove_dir_all(backups_base().unwrap()).unwrap();
+        assert_eq!(made(program).name(), "Oxidize Number Test (4)");
+        assert_eq!(
+            made(&program.to_uppercase()).name(),
+            "OXIDIZE NUMBER TEST (5)"
+        );
+        // A program that is called like a numbered backup.
+        assert_eq!(
+            made("Oxidize Number Test (2)").name(),
+            "Oxidize Number Test (2) (1)"
+        );
+    }
+
+    #[test]
+    fn a_programs_name_finds_its_only_backup_and_never_picks_one_of_several() {
+        let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
+        let program = "Oxidize Bare Name Test";
+        let first = made(program).name();
+        assert_eq!(find_backup(program).unwrap().name, first);
+        made(program);
+        let err = find_backup(program).unwrap_err();
+        assert_eq!(crate::exit::outcome(&err).code, "ambiguous");
+        assert_eq!(find_backup(&first).unwrap().name, first);
+    }
+
+    fn read_only(file: &Path, on: bool) {
+        let mut rights = fs::metadata(file).unwrap().permissions();
+        rights.set_readonly(on);
+        fs::set_permissions(file, rights).unwrap();
+    }
+
+    #[test]
+    fn a_names_file_that_turns_read_only_costs_no_entry() {
+        let root = test_path("oxidize_names_file_test");
+        let mut cleanup = TestCleanup(vec![root.clone(), backups_base().unwrap()]);
+        made("Oxidize Names File Test");
+        let mut session = BackupSession::new("Oxidize Names File Test").unwrap();
+        cleanup.0.push(session.root().to_path_buf());
+        let names = backups_base().unwrap().with_file_name(USED_NAMES);
+        read_only(&names, true);
+
+        // The copy in the backup is the only whole version of a folder that went in part.
+        let (src, held) = folder_with_a_locked_file(&root);
+        let moved = session.quarantine(LeftoverKind::Directory, &src);
+        let kept = read_manifest(session.root());
+        read_only(&names, false);
+        drop(held);
+        moved.unwrap_err();
+        let kept = kept.unwrap().entries;
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(matches!(kept[0].undo, Undo::MoveBack { partial: true, .. }));
+
+        // The name is noted when the backup goes, so no other backup gets it.
+        delete_backup(&find_backup(&session.name()).unwrap()).unwrap();
+        assert_eq!(
+            made("Oxidize Names File Test").name(),
+            "Oxidize Names File Test (3)"
+        );
+    }
+
+    #[test]
+    fn a_names_file_that_cannot_be_written_refuses_the_backup_at_its_start() {
+        let base = backups_base().unwrap();
+        let _cleanup = TestCleanup(vec![base.clone()]);
+        made("Oxidize Names Refused Test");
+        let names = base.with_file_name(USED_NAMES);
+        read_only(&names, true);
+        let begun = BackupSession::new("Oxidize Names Refused Test").map(|s| s.name());
+        read_only(&names, false);
+        assert!(begun.is_err(), "{begun:?}");
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn two_backups_open_at_once_are_listed_by_their_first_entry() {
+        let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
+        let mut a = BackupSession::new("Oxidize Open A").unwrap();
+        let mut b = BackupSession::new("Oxidize Open B").unwrap();
+        for session in [&mut b, &mut a] {
+            let undo = Undo::TaskImport {
+                name: "x".into(),
+                file: "x".into(),
+            };
+            session
+                .record(LeftoverKind::ScheduledTask, "x", undo)
+                .unwrap();
+        }
+        assert_eq!(listed_names(), [a.name(), b.name()]);
+    }
+
+    #[test]
+    fn a_name_nothing_was_kept_under_stays_free() {
+        let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
+        for _ in 0..2 {
+            let session = BackupSession::new("Oxidize Unused Test").unwrap();
+            assert_eq!(session.name(), "Oxidize Unused Test (1)");
+            session.discard_if_unused();
+            assert!(!session.root().exists());
+        }
+    }
+
+    #[test]
+    fn a_program_named_like_a_device_or_a_folder_above_gets_a_folder_of_its_own() {
+        let base = backups_base().unwrap();
+        let _cleanup = TestCleanup(vec![base.clone()]);
+        for program in ["CON", "nul.txt", "Com1 .old", "LPT\u{b9}", "..", ". ."] {
+            let session = made(program);
+            assert_eq!(session.root().parent(), Some(base.as_path()), "{program}");
+            assert!(listed_names().contains(&session.name()), "{program}");
+            assert_eq!(read_manifest(session.root()).unwrap().program, program);
+        }
     }
 
     #[test]
@@ -1948,7 +2218,8 @@ mod tests {
     fn manifest_round_trips() {
         let m = Manifest {
             program: "X".into(),
-            created: "now".into(),
+            created: String::new(),
+            seq: 7,
             restored: None,
             home: Vec::new(),
             entries: vec![ManifestEntry {
@@ -1963,7 +2234,7 @@ mod tests {
         };
         let json = serde_json::to_string(&m).unwrap();
         let back: Manifest = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.entries.len(), 1);
+        assert_eq!((back.entries.len(), back.seq), (1, 7));
     }
 
     #[test]
@@ -1991,6 +2262,7 @@ mod tests {
             path: PathBuf::from(name),
             program: program.to_string(),
             created: created.to_string(),
+            seq: 0,
             items: 1,
             size_bytes: 0,
             restored: None,
@@ -2056,6 +2328,23 @@ mod tests {
         let err = pick_backup(&all, "Example Player").unwrap_err();
         assert_eq!(crate::exit::outcome(&err).code, "ambiguous");
         let err = pick_backup(&all, "Nothing").unwrap_err();
+        assert_eq!(crate::exit::outcome(&err).code, "not_found");
+
+        // Without a date the first one has a number as well, so the program's name alone never picks the oldest.
+        let all = vec![
+            info("Example Player (12)", "Example Player", ""),
+            info("Example Player (2)", "Example Player", ""),
+            info("Example Player (1)", "Example Player", ""),
+        ];
+        for b in &all {
+            let typed = b.name.to_uppercase();
+            assert_eq!(pick_backup(&all, &typed).unwrap().name, b.name);
+        }
+        for part in ["Example", "Example Player", "Example Player (", "2)"] {
+            let err = pick_backup(&all, part).unwrap_err();
+            assert_eq!(crate::exit::outcome(&err).code, "ambiguous", "{part}");
+        }
+        let err = pick_backup(&all, "Example Player (3)").unwrap_err();
         assert_eq!(crate::exit::outcome(&err).code, "not_found");
 
         let json = serde_json::to_value(&all[0]).unwrap();

@@ -106,7 +106,7 @@ Lists the backups of earlier removals, newest first. Reads only unless a delete 
 
 `oxidize restore NAME`
 
-Puts back everything a backup holds, in reverse order of removal, after the question "Restore N items from NAME?", which defaults to yes; a backup restored before is asked about again, and that question defaults to no. `-y` skips either; with `--json` it needs `-y`, or nothing is restored.
+Puts back everything a backup holds, in reverse order of removal, after the question "Restore N items of PROGRAM from NAME?", which defaults to yes; a backup restored before is asked about again, and that question defaults to no. `-y` skips either; with `--json` it needs `-y`, or nothing is restored.
 
 - `NAME`: the backup's `id` or name as shown by `oxidize backups`, which matches exactly, or a part of it or of the program name that matches exactly one backup. Case does not matter. A part that matches several backups is refused.
 - With `--dry-run` it asks nothing, checks that the saved copies are still in the backup and restores nothing.
@@ -148,7 +148,7 @@ Reads only. Without `--check` it prints the protected list; with `--json`, its `
 
 ## Backup folder
 
-`%LOCALAPPDATA%\Oxidize\backups\<YYYY-MM-DD HHMMSS> <program>\`, in local time. A second backup in the same second gets ` (2)`, ` (3)` and so on.
+`%LOCALAPPDATA%\Oxidize\backups\<program> (1)\`. The next backups of the same program get ` (2)`, ` (3)` and so on, and a number is never used again, also after its backup was deleted. The name holds no date. Backups made before 0.2.28 keep theirs: `<YYYY-MM-DD HHMMSS> <program>`.
 
 | removed item | what the backup keeps |
 |---|---|
