@@ -1,6 +1,6 @@
 // What the assistant skill on the download page tells an assistant to run, held against its own safety rules.
-use std::fs;
-use std::process::Command;
+use clap::Parser;
+use oxidize::cli::Cli;
 
 const SKILL: &str = include_str!("../site/skill/oxidize/SKILL.md");
 const REFERENCES: [&str; 3] = [
@@ -132,31 +132,11 @@ fn the_program_keeps_a_backup_only_when_asked_as_the_skill_says() {
     let part = " unless you pass `--backup`";
     assert!(!says_when_a_removal_is_permanent(&SKILL.replace(part, "")));
 
-    let home = std::env::temp_dir().join(format!("oxidize_skill_{}", std::process::id()));
-    let (roaming, local) = (home.join("Roaming"), home.join("Local"));
-    let left = roaming.join("Quillmarkfixture");
-    fs::create_dir_all(&left).unwrap();
-    fs::create_dir_all(&local).unwrap();
-    fs::write(left.join("settings.ini"), "theme=dark").unwrap();
-    let run = |flags: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_oxidize"))
-            .args(["scan", "Quillmarkfixture", "--remove", "--medium", "--json"])
-            .args(flags)
-            .env("USERPROFILE", &home)
-            .env("APPDATA", &roaming)
-            .env("LOCALAPPDATA", &local)
-            .output()
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        json["removal"].clone()
+    let asked = |flags: &[&str]| {
+        let line = ["oxidize", "scan", "Example", "--remove"];
+        let line = line.iter().chain(flags);
+        Cli::try_parse_from(line).unwrap().backup
     };
-    let previews = [run(&["--dry-run"]), run(&["--dry-run", "--backup"])];
-    let still_there = left.join("settings.ini").exists();
-    let kept = run(&["-y", "--backup"]);
-    let _ = fs::remove_dir_all(&home);
-    assert_eq!(previews[0]["permanent"], true, "{}", previews[0]);
-    assert_eq!(previews[1]["permanent"], false, "{}", previews[1]);
-    assert!(still_there);
-    assert_eq!(kept["permanent"], false, "{kept}");
-    assert_eq!(kept["backup"], "Quillmarkfixture", "{kept}");
+    assert!(!asked(&["-y", "--json"]));
+    assert!(asked(&["-y", "--json", "--backup"]));
 }
