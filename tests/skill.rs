@@ -140,7 +140,7 @@ fn the_program_keeps_a_backup_only_when_asked_as_the_skill_says() {
     fs::write(left.join("settings.ini"), "theme=dark").unwrap();
     let run = |flags: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_oxidize"))
-            .args(["scan", "Quillmarkfixture", "--remove", "--json"])
+            .args(["scan", "Quillmarkfixture", "--remove", "--medium", "--json"])
             .args(flags)
             .env("USERPROFILE", &home)
             .env("APPDATA", &roaming)
