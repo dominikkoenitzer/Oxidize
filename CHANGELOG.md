@@ -6,6 +6,8 @@
   of the same program gets a number, which is never used again. The list still
   shows the newest first. Backups you already have keep their names and dates,
   and are listed and restored as before.
+- When device management, not a group policy, moves the Delivery Optimization
+  cache, the protected list now keeps it at that place too.
 
 ## 0.2.27, 2026-12-27
 

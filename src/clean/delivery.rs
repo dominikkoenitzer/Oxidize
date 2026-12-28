@@ -131,8 +131,15 @@ pub fn moved() -> Moved {
     moved_by(Hive::LocalMachine, [POLICY, MANAGED])
 }
 
+/// What the keys agree on. Two that name different places leave it open which one Windows follows.
 fn moved_by(hive: Hive, keys: [&str; 2]) -> Moved {
-    moved_in(hive, keys[0])
+    let said = keys.map(|key| moved_in(hive, key));
+    let mut said = said.into_iter().filter(|m| m.place().is_some());
+    let first = said.next().unwrap_or_default();
+    if said.any(|other| other.place() != first.place()) {
+        return Moved::Unread;
+    }
+    first
 }
 
 fn moved_in(hive: Hive, key: &str) -> Moved {
