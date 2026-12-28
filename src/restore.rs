@@ -1180,7 +1180,6 @@ mod tests {
         fs::write(app.join("a.txt"), "first").unwrap();
         fs::write(app.join(r"sub\b.txt"), "inner").unwrap();
         fs::write(app.join("z.txt"), "last").unwrap();
-        // A label of its own: two sessions made in one second share a name.
         let mut session = BackupSession::new(&format!("Oxidize Test {name}")).unwrap();
         let guard = cleanup(&session, &[&root]);
         // Read sharing so the copy can read it, no delete sharing.

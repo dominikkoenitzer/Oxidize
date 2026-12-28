@@ -1,5 +1,5 @@
 //! Reversible removal. Each removal run gets a folder under
-//! `%LOCALAPPDATA%\Oxidize\backups\<timestamp> <program>` with:
+//! `%LOCALAPPDATA%\Oxidize\backups\<program>` with:
 //!
 //! * `registry\*.reg`: keys exported with `reg.exe export` and validated
 //!   before the delete is allowed;
@@ -10,8 +10,10 @@
 //!   `oxidize restore` reads.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -90,9 +92,13 @@ pub struct ManifestEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Manifest {
     pub program: String,
+    /// The time it was made, in a backup of a version that kept it; empty since.
     pub created: String,
+    /// One higher than in any backup before it. Zero where `created` holds the time.
+    #[serde(default)]
+    pub seq: u64,
     pub entries: Vec<ManifestEntry>,
-    /// When everything in it was put back, if it was.
+    /// Set once everything in it was put back: to `RESTORED`, or to the time by a version that kept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<String>,
     /// The entries, by position, whose copy a restore moved back home. A copy
@@ -106,29 +112,37 @@ pub struct BackupSession {
     manifest: Manifest,
     /// This run made the folder, so it may take it away again while it holds no entry.
     made: bool,
+    /// Its name is among the used ones.
+    noted: bool,
+}
+
+/// What a manifest says once everything in it was put back.
+const RESTORED: &str = "yes";
+
+/// One more than the highest count in any backup under `base`.
+fn next_seq(base: &Path) -> u64 {
+    let counts = fs::read_dir(base).into_iter().flatten().flatten();
+    let highest = counts
+        .filter_map(|e| read_manifest(&e.path()).ok())
+        .map(|m| m.seq)
+        .max();
+    highest.unwrap_or(0).saturating_add(1)
 }
 
 impl BackupSession {
     pub fn new(program_label: &str) -> Result<BackupSession> {
         let base = backups_base()?;
-        let now = chrono::Local::now();
-        let stem = format!(
-            "{} {}",
-            now.format("%Y-%m-%d %H%M%S"),
-            sanitize(program_label)
-        );
-        let root = unused_root(&base, &stem);
-        fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        fs::create_dir_all(&base).with_context(|| format!("creating {}", base.display()))?;
+        let root = new_root(&base, &folder_name(program_label), &used_names()?)?;
         Ok(BackupSession {
             root,
             manifest: Manifest {
                 program: program_label.to_string(),
-                created: now.to_rfc3339(),
-                entries: Vec::new(),
-                restored: None,
-                home: Vec::new(),
+                seq: next_seq(&base),
+                ..Manifest::default()
             },
             made: true,
+            noted: false,
         })
     }
 
@@ -145,16 +159,15 @@ impl BackupSession {
             fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
             Manifest {
                 program: program_label.to_string(),
-                created: chrono::Local::now().to_rfc3339(),
-                entries: Vec::new(),
-                restored: None,
-                home: Vec::new(),
+                seq: root.parent().map_or(1, next_seq),
+                ..Manifest::default()
             }
         };
         Ok(BackupSession {
             root: root.to_path_buf(),
             manifest,
             made,
+            noted: false,
         })
     }
 
@@ -213,6 +226,10 @@ impl BackupSession {
             path: path.to_string(),
             undo,
         });
+        if !self.noted {
+            note_used(&self.name())?;
+            self.noted = true;
+        }
         write_manifest(&self.root, &self.manifest)
     }
 
@@ -441,17 +458,72 @@ pub(crate) fn remove_empty_folders(dir: &Path) {
     let _ = fs::remove_dir(dir);
 }
 
-/// The stamp is only accurate to the second, and two removals of the same
-/// program can fall inside one. Sharing a folder would overwrite the first
-/// manifest and strand what it holds.
-fn unused_root(base: &Path, stem: &str) -> PathBuf {
-    let mut root = base.join(stem);
-    let mut n = 2;
-    while root.exists() {
-        root = base.join(format!("{stem} ({n})"));
+/// Makes the folder of a new backup: `name`, or with the first number that is free. A name a backup
+/// had before is not free: whoever noted it, to restore or delete that backup, would hit this one.
+fn new_root(base: &Path, name: &str, used: &HashSet<String>) -> Result<PathBuf> {
+    let mut n = 1u64;
+    loop {
+        let name = match n {
+            1 => name.to_string(),
+            n => format!("{name} ({n})"),
+        };
         n += 1;
+        if used.contains(&name_hash(&name)) {
+            continue;
+        }
+        let root = base.join(name);
+        match fs::create_dir(&root) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            made => made.with_context(|| format!("creating {}", root.display()))?,
+        }
+        return Ok(root);
     }
-    root
+}
+
+/// The names backups had, beside the backups folder. It holds hashes: a deleted backup leaves no program's name behind.
+const USED_NAMES: &str = "used-backup-names.txt";
+
+/// FNV-1a of the name in lower case, as Windows takes `A` and `a` for one folder. Two names that share a hash only skip a number.
+fn name_hash(name: &str) -> String {
+    let hash = name
+        .to_lowercase()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("{hash:016x}")
+}
+
+fn used_names() -> Result<HashSet<String>> {
+    let file = backups_base()?.with_file_name(USED_NAMES);
+    match fs::read(&file) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(str::to_string)
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
+    }
+}
+
+/// Adds `name` to the used ones. A line feed goes first, so a line a crash cut short spoils no other.
+fn note_used(name: &str) -> Result<()> {
+    let hash = name_hash(name);
+    if used_names()?.contains(&hash) {
+        return Ok(());
+    }
+    let file = backups_base()?.with_file_name(USED_NAMES);
+    let note = || {
+        if let Some(dir) = file.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut list = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)?;
+        list.write_all(format!("\n{hash}\n").as_bytes())
+    };
+    note().with_context(|| format!("writing {}", file.display()))
 }
 
 /// `%LOCALAPPDATA%\Oxidize\backups`.
@@ -492,6 +564,7 @@ impl Drop for TestCleanup {
             let _ = fs::remove_dir_all(path);
         }
         if let Ok(base) = backups_base() {
+            let _ = fs::remove_file(base.with_file_name(USED_NAMES));
             let _ = fs::remove_dir(&base);
             if let Some(run) = base.parent() {
                 let _ = fs::remove_dir(run);
@@ -552,10 +625,13 @@ pub struct BackupInfo {
     pub name: String,
     pub path: PathBuf,
     pub program: String,
+    /// The time it was made, or empty: only older versions kept it.
     pub created: String,
+    #[serde(skip)]
+    pub seq: u64,
     pub items: usize,
     pub size_bytes: u64,
-    /// When everything in it was put back, or null.
+    /// Not null once everything in it was put back.
     pub restored: Option<String>,
 }
 
@@ -582,6 +658,7 @@ pub fn list_backups() -> Result<Vec<BackupInfo>> {
                 .as_ref()
                 .map(|m| m.created.clone())
                 .unwrap_or_default(),
+            seq: manifest.as_ref().map_or(0, |m| m.seq),
             items: manifest.as_ref().map(|m| m.entries.len()).unwrap_or(0),
             restored: manifest.as_ref().and_then(|m| m.restored.clone()),
             size_bytes: crate::scanner::dir_size(&path),
@@ -594,11 +671,15 @@ pub fn list_backups() -> Result<Vec<BackupInfo>> {
     Ok(out)
 }
 
-/// Newest first by the time in the manifest, then by name. The name starts
-/// with the time too, but only to the second.
+/// Newest first by the count in the manifest. Those of versions without the
+/// count come after, by the time they hold, then by name.
 fn sort_newest_first(backups: &mut [BackupInfo]) {
     let time = |b: &BackupInfo| chrono::DateTime::parse_from_rfc3339(&b.created).ok();
-    backups.sort_by(|a, b| time(b).cmp(&time(a)).then_with(|| b.name.cmp(&a.name)));
+    backups.sort_by(|a, b| {
+        (b.seq.cmp(&a.seq))
+            .then_with(|| time(b).cmp(&time(a)))
+            .then_with(|| b.name.cmp(&a.name))
+    });
 }
 
 /// Write a backup's manifest. It goes beside the real file and is renamed
@@ -627,7 +708,7 @@ pub fn record_home(dir: &Path, entries: &[usize]) -> Result<()> {
 /// Note in a backup's manifest that everything in it was put back.
 pub fn mark_restored(dir: &Path) -> Result<()> {
     let mut manifest = read_manifest(dir)?;
-    manifest.restored = Some(chrono::Local::now().to_rfc3339());
+    manifest.restored = Some(RESTORED.to_string());
     write_manifest(dir, &manifest)
 }
 
@@ -1270,6 +1351,22 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         fs::copy(src, dst)?;
     }
     Ok(())
+}
+
+/// The name of a program's backup folder. Windows takes some names for a device, whatever follows a dot.
+fn folder_name(program: &str) -> String {
+    let name = sanitize(program);
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.trim_end().to_ascii_uppercase();
+    let port = |p: &str| {
+        let n = stem.strip_prefix(p).unwrap_or_default();
+        n.chars().count() == 1 && n.contains(|c| "0123456789\u{b9}\u{b2}\u{b3}".contains(c))
+    };
+    let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str());
+    if device || port("COM") || port("LPT") {
+        return format!("_{name}");
+    }
+    name
 }
 
 /// Replace characters that are invalid in Windows file names, bound length.
@@ -2034,7 +2131,8 @@ mod tests {
     fn manifest_round_trips() {
         let m = Manifest {
             program: "X".into(),
-            created: "now".into(),
+            created: String::new(),
+            seq: 7,
             restored: None,
             home: Vec::new(),
             entries: vec![ManifestEntry {
@@ -2049,7 +2147,7 @@ mod tests {
         };
         let json = serde_json::to_string(&m).unwrap();
         let back: Manifest = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.entries.len(), 1);
+        assert_eq!((back.entries.len(), back.seq), (1, 7));
     }
 
     #[test]
@@ -2077,6 +2175,7 @@ mod tests {
             path: PathBuf::from(name),
             program: program.to_string(),
             created: created.to_string(),
+            seq: 0,
             items: 1,
             size_bytes: 0,
             restored: None,

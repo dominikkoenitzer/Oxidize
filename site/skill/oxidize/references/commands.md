@@ -148,7 +148,7 @@ Reads only. Without `--check` it prints the protected list; with `--json`, its `
 
 ## Backup folder
 
-`%LOCALAPPDATA%\Oxidize\backups\<YYYY-MM-DD HHMMSS> <program>\`, in local time. A second backup in the same second gets ` (2)`, ` (3)` and so on.
+`%LOCALAPPDATA%\Oxidize\backups\<program>\`. The next backups of the same program get ` (2)`, ` (3)` and so on, and a number is never used again, also after its backup was deleted. The name holds no date. Backups made before 0.2.28 keep theirs: `<YYYY-MM-DD HHMMSS> <program>`.
 
 | removed item | what the backup keeps |
 |---|---|

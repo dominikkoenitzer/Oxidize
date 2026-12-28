@@ -5512,8 +5512,7 @@ mod tests {
         let base = crate::backup::backups_base().unwrap();
         let _ = fs::remove_dir_all(session.root());
         let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir(&base);
-        let _ = fs::remove_dir(base.parent().unwrap());
+        drop(crate::backup::TestCleanup(vec![base]));
     }
 
     #[test]

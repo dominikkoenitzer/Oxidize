@@ -1,5 +1,12 @@
 # Changelog
 
+## Next
+
+- New backups carry no date: they are named after the program, and a second one
+  of the same program gets a number, which is never used again. The list still
+  shows the newest first. Backups you already have keep their names and dates,
+  and are listed and restored as before.
+
 ## 0.2.27, 2026-12-27
 
 - The two clean-ups that Windows does itself, the component store and the

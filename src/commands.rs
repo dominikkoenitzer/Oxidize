@@ -2835,15 +2835,13 @@ fn restore_question(info: &backup::BackupInfo) -> (String, bool) {
     let items = plural(info.items, "item", "items");
     match &info.restored {
         Some(stamp) => {
-            // `mark_restored` writes an RFC 3339 stamp; the question shows
-            // its date and time, or the stamp as it is if it does not parse.
-            let when = chrono::DateTime::parse_from_rfc3339(stamp).map_or_else(
-                |_| stamp.clone(),
-                |t| t.format("%Y-%m-%d %H:%M").to_string(),
-            );
+            // Older versions kept the time of the restore.
+            let when = chrono::DateTime::parse_from_rfc3339(stamp)
+                .map(|t| t.format(" (%Y-%m-%d %H:%M)").to_string())
+                .unwrap_or_default();
             (
                 format!(
-                    "{} was already restored ({when}). What was changed since stays as it is. Restore {items} again?",
+                    "{} was already restored{when}. What was changed since stays as it is. Restore {items} again?",
                     info.name
                 ),
                 false,
@@ -6422,6 +6420,7 @@ mod tests {
             path: PathBuf::from("b"),
             program: "Example".into(),
             created: String::new(),
+            seq: 0,
             items: 3,
             size_bytes: 0,
             restored: None,
@@ -6482,11 +6481,8 @@ mod tests {
         let manifest = std::fs::metadata(session.root().join(backup::MANIFEST)).unwrap();
         assert_eq!(j["backup"]["size_bytes"], manifest.len());
 
-        let base = backup::backups_base().unwrap();
-        let _ = std::fs::remove_dir_all(session.root());
         let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir(&base);
-        let _ = std::fs::remove_dir(base.parent().unwrap());
+        drop(backup::TestCleanup(vec![backup::backups_base().unwrap()]));
     }
 
     #[test]
@@ -6555,6 +6551,7 @@ mod tests {
                 path: PathBuf::from(name),
                 program: name.to_string(),
                 created: String::new(),
+                seq: 0,
                 items: 1,
                 size_bytes: 0,
                 restored: None,
