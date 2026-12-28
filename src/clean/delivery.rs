@@ -122,14 +122,20 @@ fn may_hold(entry: &str, drive: &str) -> bool {
 }
 
 const POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization";
+/// Where Windows keeps what device management set.
+const MANAGED: &str = r"SOFTWARE\Microsoft\PolicyManager\current\device\DeliveryOptimization";
 const CACHE_DRIVE: &str = "DOModifyCacheDrive";
 
-/// What the policy of this PC says now.
+/// What the policies of this PC say now.
 pub fn moved() -> Moved {
-    moved_by(Hive::LocalMachine, POLICY)
+    moved_by(Hive::LocalMachine, [POLICY, MANAGED])
 }
 
-fn moved_by(hive: Hive, key: &str) -> Moved {
+fn moved_by(hive: Hive, keys: [&str; 2]) -> Moved {
+    moved_in(hive, keys[0])
+}
+
+fn moved_in(hive: Hive, key: &str) -> Moved {
     if registry::value_absent(hive, key, CACHE_DRIVE) {
         return Moved::No;
     }
@@ -206,7 +212,7 @@ mod tests {
     #[test]
     fn the_policy_is_read_as_text_or_said_to_be_unread() {
         let key = format!(r"Software\OxidizeCacheDriveTest{}", std::process::id());
-        let read = || moved_by(Hive::CurrentUser, &key);
+        let read = || moved_in(Hive::CurrentUser, &key);
         assert_eq!(read(), Moved::No);
         let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
         let (made, _) = hkcu.create_subkey(&key).unwrap();
@@ -219,5 +225,44 @@ mod tests {
         assert_eq!(none, Moved::No);
         assert_eq!(text, Moved::To(r"D:\DOCache".into()));
         assert_eq!(number, Moved::Unread);
+    }
+
+    #[test]
+    fn a_place_set_by_device_management_counts_like_one_of_a_group_policy() {
+        let key = format!(r"Software\OxidizeManagedDriveTest{}", std::process::id());
+        let keys = ["Group", "Managed"].map(|k| format!(r"{key}\{k}"));
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let read = |group: Option<&str>, managed: Option<&str>| {
+            for (key, value) in keys.iter().zip([group, managed]) {
+                let (made, _) = hkcu.create_subkey(key).unwrap();
+                let _ = made.delete_value(CACHE_DRIVE);
+                if let Some(value) = value {
+                    made.set_value(CACHE_DRIVE, &value).unwrap();
+                }
+            }
+            moved_by(Hive::CurrentUser, [&keys[0], &keys[1]]).place()
+        };
+        let folder = |p: &str| Some(Place::Folder(p.into()));
+        let seen = [
+            read(None, None),
+            read(Some(r"D:\DO"), None),
+            read(None, Some(r"E:\DO")),
+            read(Some(""), Some(r"E:\DO")),
+            read(Some(r"D:\DO"), Some(r"D:\DO")),
+            // Which of the two Windows follows is a setting of its own.
+            read(Some(r"D:\DO"), Some(r"E:\DO")),
+        ];
+        hkcu.delete_subkey_all(&key).unwrap();
+        assert_eq!(
+            seen,
+            [
+                None,
+                folder(r"D:\DO"),
+                folder(r"E:\DO"),
+                folder(r"E:\DO"),
+                folder(r"D:\DO"),
+                Some(Place::Unclear),
+            ]
+        );
     }
 }
