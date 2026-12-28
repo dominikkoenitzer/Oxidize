@@ -476,7 +476,7 @@ footer p { margin: 0.3rem 0; }
 <div class="card">
 <div class="num">Your data</div>
 <h3>Backups and protected folders</h3>
-<p>Each removal made with a backup gets one backup folder under <code>%LOCALAPPDATA%\Oxidize\backups</code>, with the exported registry keys, the moved files and a list of every step. Besides them, Oxidize stores only the list of protected folders in <code>%LOCALAPPDATA%\Oxidize\protected.txt</code>.</p>
+<p>Each removal made with a backup gets one backup folder under <code>%LOCALAPPDATA%\Oxidize\backups</code>, with the exported registry keys, the moved files and a list of every step. Besides them, Oxidize stores two lists in <code>%LOCALAPPDATA%\Oxidize</code>: the protected folders in <code>protected.txt</code>, and in <code>used-backup-names.txt</code> a code for each backup name already used, so none is given twice.</p>
 </div>
 </div>
 </section>

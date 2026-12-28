@@ -133,12 +133,14 @@ impl BackupSession {
     pub fn new(program_label: &str) -> Result<BackupSession> {
         let base = backups_base()?;
         fs::create_dir_all(&base).with_context(|| format!("creating {}", base.display()))?;
-        let root = new_root(&base, &folder_name(program_label), &used_names()?)?;
+        let used = used_names()?;
+        // Before anything is touched: a name that cannot be noted could be given again.
+        open_used_names()?;
+        let root = new_root(&base, &folder_name(program_label), &used)?;
         Ok(BackupSession {
             root,
             manifest: Manifest {
                 program: program_label.to_string(),
-                seq: next_seq(&base),
                 ..Manifest::default()
             },
             made: true,
@@ -159,7 +161,6 @@ impl BackupSession {
             fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
             Manifest {
                 program: program_label.to_string(),
-                seq: root.parent().map_or(1, next_seq),
                 ..Manifest::default()
             }
         };
@@ -226,11 +227,14 @@ impl BackupSession {
             path: path.to_string(),
             undo,
         });
-        if !self.noted {
-            note_used(&self.name())?;
-            self.noted = true;
+        // Counted at the first entry, not when the folder is made: two may be open at once.
+        if self.manifest.seq == 0 && self.manifest.created.is_empty() {
+            self.manifest.seq = self.root.parent().map_or(1, next_seq);
         }
-        write_manifest(&self.root, &self.manifest)
+        write_manifest(&self.root, &self.manifest)?;
+        // The folder itself holds the name as long as it is there, so a failed note costs no entry.
+        self.noted = self.noted || note_used(&self.name()).is_ok();
+        Ok(())
     }
 
     /// Record, and take the entry back when it did not reach disk, so no later write carries it.
@@ -458,15 +462,13 @@ pub(crate) fn remove_empty_folders(dir: &Path) {
     let _ = fs::remove_dir(dir);
 }
 
-/// Makes the folder of a new backup: `name`, or with the first number that is free. A name a backup
-/// had before is not free: whoever noted it, to restore or delete that backup, would hit this one.
+/// Makes the folder of a new backup: `name` with the first number that is free. A name a backup had
+/// before is not free: whoever noted it, to restore or delete that backup, would hit this one. The
+/// first has a number too, or the program's name alone would be its exact name and pick the oldest.
 fn new_root(base: &Path, name: &str, used: &HashSet<String>) -> Result<PathBuf> {
     let mut n = 1u64;
     loop {
-        let name = match n {
-            1 => name.to_string(),
-            n => format!("{name} ({n})"),
-        };
+        let name = format!("{name} ({n})");
         n += 1;
         if used.contains(&name_hash(&name)) {
             continue;
@@ -506,24 +508,28 @@ fn used_names() -> Result<HashSet<String>> {
     }
 }
 
+/// The file of the used names, made when missing, open to add one.
+fn open_used_names() -> Result<fs::File> {
+    let file = backups_base()?.with_file_name(USED_NAMES);
+    let open = || {
+        if let Some(dir) = file.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::OpenOptions::new().create(true).append(true).open(&file)
+    };
+    open().with_context(|| format!("writing {}", file.display()))
+}
+
 /// Adds `name` to the used ones. A line feed goes first, so a line a crash cut short spoils no other.
 fn note_used(name: &str) -> Result<()> {
     let hash = name_hash(name);
     if used_names()?.contains(&hash) {
         return Ok(());
     }
-    let file = backups_base()?.with_file_name(USED_NAMES);
-    let note = || {
-        if let Some(dir) = file.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let mut list = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&file)?;
-        list.write_all(format!("\n{hash}\n").as_bytes())
-    };
-    note().with_context(|| format!("writing {}", file.display()))
+    let line = format!("\n{hash}\n");
+    open_used_names()?
+        .write_all(line.as_bytes())
+        .context("noting a backup's name")
 }
 
 /// `%LOCALAPPDATA%\Oxidize\backups`.
@@ -802,6 +808,10 @@ pub fn delete_backup(info: &BackupInfo) -> Result<()> {
     // The backups folder is Oxidize's own; only what the user listed counts.
     if let Some(why) = crate::clean::protect::refusal(&info.path, true) {
         bail!(why);
+    }
+    // Its folder held the name; an older backup's date does that by itself.
+    if info.created.is_empty() {
+        let _ = note_used(&info.name);
     }
     fs::remove_dir_all(&info.path).with_context(|| format!("deleting {}", info.path.display()))
 }

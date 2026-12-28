@@ -129,13 +129,13 @@ Folders and files listed in `%LOCALAPPDATA%\Oxidize\protected.txt`, one per line
 3. After the user confirms: `oxidize restore "<id>" -y --json`. Without `-y` nothing is restored. A file or folder fails with `already exists` if something is at its old path again; the dry run does not catch that. A failed item makes the exit code 4.
 4. The backup folder stays. Delete it only if the user asks: `oxidize backups --delete "<id>" --dry-run --json`, then after their yes `oxidize backups --delete "<id>" -y --json`.
 
-`restore` and `backups --delete` take the `id`, which matches exactly, or a part of the backup's name or of the program's name that matches exactly one backup. A part that matches several stops with the code `ambiguous`. A program's name alone is the exact name of its first backup, which may not be the newest: take the `id` from the list.
+`restore` and `backups --delete` take the `id`, which matches exactly, or a part of the backup's name or of the program's name that matches exactly one backup. A part that matches several stops with the code `ambiguous`.
 
 A restore cannot bring back what the program's own uninstaller removed, a removed Store app, or anything removed without `--backup`. A restored service gets its registry key back but is not started.
 
 ## Where backups live
 
-Each removal made with `--backup` makes one folder: `%LOCALAPPDATA%\Oxidize\backups\<program>\`, then `<program> (2)` and so on. The name holds no date, and `oxidize backups` lists the newest first. Registry keys are exported to `.reg` files and checked before the key is deleted. Files and folders are moved there, not deleted. Task definitions are copied. Registry values and PATH entries are recorded in `manifest.json`, which `restore` replays in reverse.
+Each removal made with `--backup` makes one folder: `%LOCALAPPDATA%\Oxidize\backups\<program> (1)\`, then `<program> (2)` and so on. The name holds no date, and `oxidize backups` lists the newest first. Registry keys are exported to `.reg` files and checked before the key is deleted. Files and folders are moved there, not deleted. Task definitions are copied. Registry values and PATH entries are recorded in `manifest.json`, which `restore` replays in reverse.
 
 ## References
 

@@ -2819,19 +2819,28 @@ fn report_deleted_or_cancelled(names: &[String], cancelled: bool, g: &Global) ->
     Ok(())
 }
 
-/// The question `restore` asks, and its default answer. A backup restored
-/// before is asked about plainly and defaults to no: restoring it again
-/// writes its registry keys and values back over whatever changed since.
+/// " of" and the program a backup is from: a program may be called like a numbered backup of another.
+fn of_program(info: &backup::BackupInfo) -> String {
+    match info.program.as_str() {
+        "" => String::new(),
+        program => format!(" of {program}"),
+    }
+}
+
 fn delete_question(info: &backup::BackupInfo) -> String {
     format!(
-        "Delete backup {} ({})?",
+        "Delete backup {}{} ({})?",
         info.name,
+        of_program(info),
         util::human_size(info.size_bytes)
     )
 }
 
+/// The question `restore` asks, and its default answer. A backup restored
+/// before is asked about plainly and defaults to no: restoring it again
+/// writes its registry keys and values back over whatever changed since.
 fn restore_question(info: &backup::BackupInfo) -> (String, bool) {
-    let items = plural(info.items, "item", "items");
+    let items = plural(info.items, "item", "items") + &of_program(info);
     match &info.restored {
         Some(stamp) => {
             // Older versions kept the time of the restore.

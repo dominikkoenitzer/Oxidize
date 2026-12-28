@@ -48,8 +48,8 @@ Oxidize stores nothing but its backups and two lists in `%LOCALAPPDATA%\Oxidize`
 `protected.txt` with the folders you protect, and `used-backup-names.txt`, which
 keeps a backup's name from being given again and holds no name you could read.
 Each removal made with a backup gets a folder
-`%LOCALAPPDATA%\Oxidize\backups\<program>\`, the next one of the same program
-`<program> (2)`, and so on. A new backup carries no date. Registry keys are
+`%LOCALAPPDATA%\Oxidize\backups\<program> (1)\`, the next one of the same
+program `<program> (2)`, and so on. A new backup carries no date. Registry keys are
 exported to `.reg` files and validated before anything is deleted. Files and
 folders are moved there, not deleted. Task definitions are copied. A manifest
 records every step, and `oxidize restore` replays it in reverse.
