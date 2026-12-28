@@ -1,5 +1,5 @@
 //! Reversible removal. Each removal run gets a folder under
-//! `%LOCALAPPDATA%\Oxidize\backups\<program>` with:
+//! `%LOCALAPPDATA%\Oxidize\backups\<program> (n)` with:
 //!
 //! * `registry\*.reg`: keys exported with `reg.exe export` and validated
 //!   before the delete is allowed;

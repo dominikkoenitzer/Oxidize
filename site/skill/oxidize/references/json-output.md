@@ -105,7 +105,7 @@ Enum values, exactly as printed:
   "failed": 0,
   "changed": 0,
   "documents": { "count": 0, "bytes": 0, "paths": [] },
-  "backup": "Example Player",
+  "backup": "Example Player (1)",
   "permanent": false,
   "emptied_folders": [],
   "emptied_keys": [],
