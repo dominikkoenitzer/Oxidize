@@ -691,7 +691,7 @@ fn sort_newest_first(backups: &mut [BackupInfo]) {
 /// Write a backup's manifest. It goes beside the real file and is renamed
 /// over it: a manifest half written by a crash would take every earlier
 /// entry down with it.
-fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<()> {
+pub(crate) fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<()> {
     let json = serde_json::to_string_pretty(manifest)?;
     let tmp = dir.join("manifest.json.new");
     fs::write(&tmp, json).context("writing manifest")?;
