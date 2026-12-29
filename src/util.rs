@@ -209,12 +209,15 @@ pub fn expand_env_vars(s: &str) -> String {
 /// arguments follow the ordinary rules.
 pub fn split_uninstall_command(cmd: &str) -> Vec<String> {
     let trimmed = cmd.trim();
-    if trimmed.starts_with('"') {
-        // Windows ends a quoted program at the next quote, and its arguments start right after it. Some entries double the quotes.
-        let quoted = trimmed.trim_start_matches('"');
-        let (exe, mut rest) = quoted.split_once('"').unwrap_or((quoted, ""));
-        if trimmed.starts_with("\"\"") {
-            rest = rest.strip_prefix('"').unwrap_or(rest);
+    if let Some(quoted) = trimmed.strip_prefix('"') {
+        // Windows ends a quoted program at the next quote, and its arguments start right after it.
+        let (mut exe, mut rest) = quoted.split_once('"').unwrap_or((quoted, ""));
+        // Some entries double the quotes. Empty quotes with a space after them still name no program.
+        if exe.is_empty() && !rest.starts_with(char::is_whitespace) {
+            if let Some((program, after)) = rest.trim_start_matches('"').split_once('"') {
+                exe = program;
+                rest = after.strip_prefix('"').unwrap_or(after);
+            }
         }
         let mut argv = vec![exe.to_string()];
         argv.extend(split_command_line(rest));
@@ -1186,6 +1189,13 @@ mod tests {
         }
         let v = split_uninstall_command(r#"""C:\Program Files\App\uninst.exe"" /S"#);
         assert_eq!(v, [r"C:\Program Files\App\uninst.exe", "/S"]);
+        for line in [
+            r#""" C:\App\uninst.exe"#,
+            r#""" "C:\App\uninst.exe""#,
+            r#"""/S"#,
+        ] {
+            assert_eq!(split_uninstall_command(line)[0], "", "{line}");
+        }
     }
 
     #[test]
