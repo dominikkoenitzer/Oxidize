@@ -30,12 +30,8 @@ pub(crate) const WHOLE_DRIVE: &str = "is a whole drive";
 /// line is no entry and never asked about.
 pub(crate) fn bad_line(expanded: &str) -> Option<&'static str> {
     let path = expanded.trim().trim_matches('"').trim();
-    let mut parts = path.split('%');
     // `%NAME%` left in it: a variable that is not set.
-    if parts
-        .nth(1)
-        .is_some_and(|name| !name.is_empty() && parts.next().is_some())
-    {
+    if names_variable(path) {
         return Some("names a variable that is not set");
     }
     if !is_full_path(path) {
@@ -728,6 +724,8 @@ mod tests {
         assert_eq!(bad_line(r"\\host\share\Keep"), None);
         assert_eq!(bad_line(r"c:/work/keep"), None);
         assert_eq!(bad_line(r"C:\100% done"), None);
+        assert_eq!(bad_line(r"C:\100% done\50% off"), None);
+        assert!(bad_line(r"C:\100% done\%OXIDIZE_NEVER_SET%\Keep").is_some());
         assert!(bad_line(r"%OXIDIZE_NEVER_SET%\Keep").is_some());
         assert!(bad_line(r"C:\%OXIDIZE_NEVER_SET%\Keep").is_some());
         assert!(bad_line(r"Work\Keep").is_some());
