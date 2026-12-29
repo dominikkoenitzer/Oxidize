@@ -847,7 +847,6 @@ fn apply_step(
                 out["uninstaller"] = json!("not started, no longer registered");
                 Ok(true)
             } else {
-                out["uninstaller"] = json!("removed by Windows");
                 // Its windows are asked first, as a program's are.
                 let mut closed = Vec::new();
                 let removed = r.remove_app(app, &mut || {
@@ -862,6 +861,14 @@ fn apply_step(
                     }
                 });
                 out["closed"] = json!(closed);
+                // A listed entry gone after Windows removed the app still leaves the app gone.
+                let gone_now = || {
+                    m.store_apps()
+                        .is_ok_and(|apps| apps.iter().all(|a| a.family_name != app.family_name))
+                };
+                if removed.is_ok() || gone_now() {
+                    out["uninstaller"] = json!("removed by Windows");
+                }
                 removed
             }
         }
@@ -2393,6 +2400,7 @@ mod tests {
                 "{step}"
             );
             assert!(step.get("backup").is_none(), "{step}");
+            assert!(step.get("uninstaller").is_none(), "{step}");
         }
     }
 
