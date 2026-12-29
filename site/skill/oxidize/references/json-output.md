@@ -131,7 +131,7 @@ Enum values, exactly as printed:
 
 ## list
 
-An array. Each entry is a Program with `"kind": "program"` in front and `"qualified_id"` added, the id that picks this one entry where another has the same `registry_key`: `HKCU\ID`, `HKLM\ID` or `HKLM\WOW6432Node\ID`, which `uninstall` and `scan` take; or a Package with `"kind": "store"` and `"protected"`: the reason the app is never removed, or null when it may go. Reasons: `"part of Windows"`, `"a framework other apps run on"`, `"a resource package of another app"`, `"a bundle, not an app"`, `"belongs to a program; uninstall the program instead"`, `"a Windows component Oxidize keeps"`, `"<name> depends on it"`.
+An array. Each entry is a Program with `"kind": "program"` in front and `"qualified_id"` added, the id that picks this one entry where another has the same `registry_key`: `HKCU\ID`, `HKLM\ID` or `HKLM\WOW6432Node\ID`, which `uninstall` and `scan` take; or a Package with `"kind": "store"` and `"protected"`: the reason the app is never removed, or null when it may go. Reasons: `"part of Windows"`, `"a framework other apps run on"`, `"a resource package of another app"`, `"a bundle, not an app"`, `"belongs to a program; uninstall the program instead"`, `"whether its program is still there cannot be checked now"`, `"a Windows component Oxidize keeps"`, `"<name> depends on it"`.
 
 ## uninstall, one program
 
