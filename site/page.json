@@ -197,11 +197,11 @@
     }
   },
   "new": {
-    "version": "0.2.28",
+    "version": "0.2.29",
     "items": [
-      "New backups carry no date; the ones you already have are listed and restored as before.",
-      "The questions before a restore and before deleting a backup name the program.",
-      "The protected list keeps the Delivery Optimization cache where device management puts it too."
+      "A running program no longer keeps the whole temp folder from being cleaned when that folder lies inside the one of Windows.",
+      "A backup with a folder inside another one comes back whole, also one that got stuck before.",
+      "The dry run names only the folders that are really left empty."
     ]
   },
   "requirements": [

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.29, 2026-12-29
+
+- When your temp folder lies inside the one of Windows, a running program now
+  keeps only its own folder there. Before, it kept everything in it from the
+  clean-up.
+- A backup that holds a folder and another one inside it is restored whole and
+  then listed as restored. A backup that got stuck on this earlier comes free
+  when you restore it once more.
+- The plan and the dry run no longer say that a folder or registry key will be
+  left empty when something in it stays.
+- The protected list takes folder names with percent signs in two places, such
+  as `D:\100% done\50% off`.
+- For a game whose folder is gone, Oxidize names the folder it looked in.
+  Before, it said that none was recorded.
+- An install date that does not exist, such as 30 February, is no longer shown.
+- Screen readers now read the names of the search field and of the field for
+  protected folders.
+- For scripts and assistants: a Store app counts as removed by Windows only
+  when it is gone, and `error_chain` keeps both reasons when a batch ends
+  early.
+
 ## 0.2.28, 2026-12-28
 
 - New backups carry no date: they are named after the program, with a number
