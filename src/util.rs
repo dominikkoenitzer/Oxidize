@@ -205,11 +205,23 @@ pub fn expand_env_vars(s: &str) -> String {
 /// Splitting it the other way both fails to run the uninstaller and, because
 /// `Command` appends `.exe` to an extensionless program, can launch a planted
 /// `C:\Program.exe` instead, while the confirmation prompt still renders the
-/// original command. Quoted commands follow the ordinary rules.
+/// original command. A quoted program ends at its closing quote, and its
+/// arguments follow the ordinary rules.
 pub fn split_uninstall_command(cmd: &str) -> Vec<String> {
     let trimmed = cmd.trim();
-    if trimmed.starts_with('"') {
-        return split_command_line(trimmed);
+    if let Some(quoted) = trimmed.strip_prefix('"') {
+        // Windows ends a quoted program at the next quote, and its arguments start right after it.
+        let (mut exe, mut rest) = quoted.split_once('"').unwrap_or((quoted, ""));
+        // Some entries double the quotes. Empty quotes with a space after them still name no program.
+        if exe.is_empty() && !rest.starts_with(char::is_whitespace) {
+            if let Some((program, after)) = rest.trim_start_matches('"').split_once('"') {
+                exe = program;
+                rest = after.strip_prefix('"').unwrap_or(after);
+            }
+        }
+        let mut argv = vec![exe.to_string()];
+        argv.extend(split_command_line(rest));
+        return argv;
     }
     if let Some(i) = program_prefix_end(trimmed) {
         let (exe, rest) = trimmed.split_at(i);
@@ -779,6 +791,18 @@ mod tests {
     }
 
     #[test]
+    fn a_first_number_up_to_twelve_is_the_month() {
+        assert_eq!(
+            parse_install_date("12/5/2026").as_deref(),
+            Some("2026-12-05")
+        );
+        assert_eq!(
+            parse_install_date("13/5/2026").as_deref(),
+            Some("2026-05-13")
+        );
+    }
+
+    #[test]
     fn a_day_the_month_does_not_have_is_no_install_date() {
         assert_eq!(parse_install_date("31/04/2024"), None);
         assert_eq!(parse_install_date("20230229"), None);
@@ -811,6 +835,12 @@ mod tests {
             |p: &str| files.contains(&p) || files.contains(&format!("{p}.exe").as_str());
         let is_dir = |p: &str| dirs.contains(&p);
         program_end(line, is_program, is_dir).map(|i| line[..i].to_string())
+    }
+
+    #[test]
+    fn a_planted_file_before_a_doubled_separator_is_never_the_program() {
+        let line = r"R:\Vendor App\\uninst.exe /S";
+        assert_eq!(end_on(line, &[r"R:\Vendor.exe"], &[]), None);
     }
 
     #[test]
@@ -1140,6 +1170,32 @@ mod tests {
         let v = split_uninstall_command(r#""C:\Program Files\App\unins000.exe" /SILENT"#);
         assert_eq!(v[0], r"C:\Program Files\App\unins000.exe");
         assert_eq!(&v[1..], ["/SILENT"]);
+    }
+
+    #[test]
+    fn a_quoted_program_ends_at_its_closing_quote() {
+        let v = split_uninstall_command(r#""C:\Program Files\App\uninst.exe"/S"#);
+        assert_eq!(v, [r"C:\Program Files\App\uninst.exe", "/S"]);
+    }
+
+    #[test]
+    fn doubled_quotes_around_the_program_count_once() {
+        for line in [r#"""C:\App\uninst.exe"" /S"#, r#"""C:\App\uninst.exe" /S""#] {
+            assert_eq!(
+                split_uninstall_command(line),
+                [r"C:\App\uninst.exe", "/S"],
+                "{line}"
+            );
+        }
+        let v = split_uninstall_command(r#"""C:\Program Files\App\uninst.exe"" /S"#);
+        assert_eq!(v, [r"C:\Program Files\App\uninst.exe", "/S"]);
+        for line in [
+            r#""" C:\App\uninst.exe"#,
+            r#""" "C:\App\uninst.exe""#,
+            r#"""/S"#,
+        ] {
+            assert_eq!(split_uninstall_command(line)[0], "", "{line}");
+        }
     }
 
     #[test]

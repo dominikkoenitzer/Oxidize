@@ -63,7 +63,16 @@ pub(crate) fn in_profile(text: &str, profile: &str) -> Option<String> {
         Some(head) if head.eq_ignore_ascii_case(VAR) => format!("{profile}{}", &text[VAR.len()..]),
         _ => text.to_string(),
     };
-    (!full.is_empty() && !full.contains('%')).then_some(full)
+    // A name between two percent signs is a variable; what holds a separator is two folder names with a `%` each.
+    let parts: Vec<&str> = full.split('%').collect();
+    let names_variable = parts
+        .get(1..parts.len().saturating_sub(1))
+        .is_some_and(|names| {
+            names
+                .iter()
+                .any(|n| !n.is_empty() && !n.contains(['\\', '/']))
+        });
+    (!full.is_empty() && !names_variable).then_some(full)
 }
 
 /// Is `s` a drive root, or a share root `\\server\share`?
@@ -203,6 +212,25 @@ mod tests {
         assert_eq!(read(r"%APPDATA%\Templates"), None);
         assert_eq!(read(""), None);
         assert_eq!(read("äöüäöüäöü"), Some("äöüäöüäöü".to_string()));
+    }
+
+    #[test]
+    fn a_percent_sign_in_a_folder_name_is_no_variable() {
+        let read = |text| in_profile(text, r"E:\Accounts\Ilse");
+        assert_eq!(
+            read(r"D:\100% Ilse\Documents").as_deref(),
+            Some(r"D:\100% Ilse\Documents")
+        );
+        assert_eq!(
+            read(r"%USERPROFILE%\Docs 100%").as_deref(),
+            Some(r"E:\Accounts\Ilse\Docs 100%")
+        );
+        assert_eq!(
+            read(r"D:\100% Ilse\Docs 100%").as_deref(),
+            Some(r"D:\100% Ilse\Docs 100%")
+        );
+        assert_eq!(read(r"D:\100% Ilse\%TEMP%\x"), None);
+        assert_eq!(read(r"D:\Rates%TEMP%\Docs"), None);
     }
 
     #[test]
