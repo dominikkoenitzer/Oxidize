@@ -933,12 +933,23 @@ fn temp(places: &Places, opts: &Options) -> Finding {
 /// The folders right in one of the temp folders `roots` from which one of `running` runs, by their keys.
 fn busy_folders(roots: &[PathBuf], running: &[PathBuf]) -> Vec<String> {
     let running: Vec<String> = running.iter().map(|exe| protect::key_of(exe)).collect();
+    let roots: Vec<String> = roots.iter().map(|r| protect::key_of(r)).collect();
     let mut busy = Vec::new();
-    for root in roots.iter().map(|r| protect::key_of(r)) {
-        for exe in running.iter().filter(|exe| protect::under(exe, &root)) {
+    for root in &roots {
+        // A temp folder inside another is walked by itself, so its programs count only there.
+        let nearest = |exe: &&String| {
+            !roots
+                .iter()
+                .any(|r| r.len() > root.len() && protect::under(exe, r))
+        };
+        for exe in running
+            .iter()
+            .filter(|exe| protect::under(exe, root))
+            .filter(nearest)
+        {
             let below = exe[root.len()..].trim_start_matches('\\');
             if let Some((folder, _)) = below.split_once('\\') {
-                busy.push(protect::child_key(&root, std::ffi::OsStr::new(folder)));
+                busy.push(protect::child_key(root, std::ffi::OsStr::new(folder)));
             }
         }
     }
