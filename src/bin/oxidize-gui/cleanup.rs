@@ -1116,11 +1116,13 @@ pub fn protected_panel(ui: &mut egui::Ui, t: &Tint, state: &mut Cleanup) {
     }
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        let field = ui.add(
-            egui::TextEdit::singleline(&mut state.new_protected)
-                .hint_text("Folder or file")
-                .desired_width((ui.available_width() - 60.0).max(80.0)),
-        );
+        let field = ui
+            .add(
+                egui::TextEdit::singleline(&mut state.new_protected)
+                    .hint_text("Folder or file")
+                    .desired_width((ui.available_width() - 60.0).max(80.0)),
+            )
+            .accessible_name("Folder or file");
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let add = ui.add_enabled(state.can_change_list(), egui::Button::new("Add"));
         if add.clicked() || (enter && state.can_change_list()) {

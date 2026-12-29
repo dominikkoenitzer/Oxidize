@@ -698,6 +698,23 @@ mod tests {
     }
 
     #[test]
+    fn every_reason_a_list_shows_is_in_the_json_reference() {
+        let doc = include_str!("../site/skill/oxidize/references/json-output.md");
+        for why in [
+            Refusal::System,
+            Refusal::Framework,
+            Refusal::Resource,
+            Refusal::Bundle,
+            Refusal::Sparse,
+            Refusal::Unsure,
+            Refusal::Essential,
+            Refusal::RequiredBy("<name>".to_string()),
+        ] {
+            assert!(doc.contains(&format!("`\"{why}\"`")), "{why}");
+        }
+    }
+
+    #[test]
     fn an_ordinary_store_app_may_go() {
         assert_eq!(refusal(&package("Vendor.Notes", "Notes")), None);
         let mut sideloaded = package("Vendor.Notes", "Notes");

@@ -41,7 +41,12 @@ pub fn restore_replacing(
 ) -> Result<Vec<RestoreItem>> {
     let manifest = backup::read_manifest(&info.path)?;
     // A backup restored whole before entries were recorded counts as all home.
-    let came_home = |i: usize| manifest.restored.is_some() || manifest.home.contains(&i);
+    // A copy that lay inside one an earlier restore moved home went home with it.
+    let came_home = |i: usize| {
+        manifest.restored.is_some()
+            || manifest.home.contains(&i)
+            || went_along(&manifest.entries, &manifest.home, &manifest.entries[i].undo)
+    };
     let mut moved_home = Vec::new();
     let mut out = Vec::new();
     // Compared before the first write: one entry may write into the key of another.
@@ -56,6 +61,8 @@ pub fn restore_replacing(
         })
         .collect();
     for ((i, entry), ready) in manifest.entries.iter().enumerate().zip(ready).rev() {
+        // A copy inside one this run moved home went home with it.
+        let home = came_home(i) || went_along(&manifest.entries, &moved_home, &entry.undo);
         let mut differs = None;
         let result = match ready {
             Err(e) => Err(e),
@@ -65,7 +72,7 @@ pub fn restore_replacing(
             }
             Ok(Compared::Same) => Ok(()),
             Ok(_) if dry_run => Ok(()),
-            Ok(_) => undo(&entry.undo, came_home(i)),
+            Ok(_) => undo(&entry.undo, home),
         };
         if !dry_run && result.is_ok() && matches!(entry.undo, Undo::MoveBack { .. }) {
             moved_home.push(i);
@@ -87,6 +94,22 @@ pub fn restore_replacing(
         prune_empty_dirs(&info.path.join("files"));
     }
     Ok(out)
+}
+
+/// Was the copy `action` moves back inside the copy of an entry in `moved`, which went home whole?
+fn went_along(entries: &[backup::ManifestEntry], moved: &[usize], action: &Undo) -> bool {
+    let Undo::MoveBack { from, .. } = action else {
+        return false;
+    };
+    let inner = norm(from);
+    moved
+        .iter()
+        .any(|&j| match entries.get(j).map(|e| &e.undo) {
+            Some(Undo::MoveBack { from: outer, .. }) => {
+                inner.starts_with(&format!("{}\\", norm(outer)))
+            }
+            _ => false,
+        })
 }
 
 /// Remove `dir` and the folders below it that hold nothing, deepest first.
@@ -1141,6 +1164,62 @@ mod tests {
         assert!(items.iter().all(|i| i.result.is_ok()));
         // The empty folder behind the junction is not the backup's.
         assert!(outside.join("keep").is_dir());
+    }
+
+    #[test]
+    fn a_folder_taken_after_one_inside_it_comes_back_with_it() {
+        let root = fixture("nested");
+        let app = root.join("app");
+        fs::create_dir_all(app.join("cache")).unwrap();
+        fs::write(app.join(r"cache\a.bin"), "inner").unwrap();
+        fs::write(app.join("settings.ini"), "x=1").unwrap();
+        let mut session = BackupSession::new("Oxidize Nested Test").unwrap();
+        let _cleanup = cleanup(&session, &[&root]);
+        // A list can name a folder after one inside it.
+        session
+            .quarantine(LeftoverKind::Directory, &app.join("cache"))
+            .unwrap();
+        session.quarantine(LeftoverKind::Directory, &app).unwrap();
+        assert!(!app.exists());
+
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
+        }
+        assert_eq!(
+            fs::read_to_string(app.join(r"cache\a.bin")).unwrap(),
+            "inner"
+        );
+        assert_eq!(fs::read_to_string(app.join("settings.ini")).unwrap(), "x=1");
+        assert!(listed(&session).restored.is_some());
+        let again = restore(&listed(&session), false).unwrap();
+        assert!(again.iter().all(|i| i.result.is_ok()), "{again:?}");
+    }
+
+    #[test]
+    fn a_backup_stuck_on_a_folder_inside_one_that_is_home_is_freed() {
+        let root = fixture("nested_stuck");
+        let app = root.join("app");
+        fs::create_dir_all(app.join("cache")).unwrap();
+        fs::write(app.join(r"cache\a.bin"), "inner").unwrap();
+        let mut session = BackupSession::new("Oxidize Stuck Test").unwrap();
+        let _cleanup = cleanup(&session, &[&root]);
+        session
+            .quarantine(LeftoverKind::Directory, &app.join("cache"))
+            .unwrap();
+        session.quarantine(LeftoverKind::Directory, &app).unwrap();
+        // As an older version left it: all is home, only the outer folder is noted.
+        assert!(restore(&listed(&session), false).is_ok());
+        let mut manifest = backup::read_manifest(session.root()).unwrap();
+        manifest.restored = None;
+        manifest.home = vec![1];
+        backup::write_manifest(session.root(), &manifest).unwrap();
+
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
+        }
+        assert!(listed(&session).restored.is_some());
     }
 
     #[test]

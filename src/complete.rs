@@ -273,7 +273,7 @@ pub fn unplaced(
 ) -> Option<&'static str> {
     let homes = homes(program, target, plan);
     if homes.is_empty() {
-        return Some("where it is installed is not recorded");
+        return Some("where it is installed is not known");
     }
     // Its launcher may have moved it.
     (crate::uninstall::hands_over(plan) && !homes.iter().any(|dir| there(dir)))
@@ -482,6 +482,13 @@ impl Lead {
             format!("The files of {name} are gone. What is left of it is listed here.")
         } else if self.place_known {
             format!("{name} is still installed. What it has on this PC is listed here.")
+        } else if let Some(dir) = &self.not_in {
+            format!(
+                "{name} is not in the folder its entry records, {}, and where it is now is not known, \
+                 so it counts as still installed: what it has on this PC is listed here, and Oxidize \
+                 removes none of it.",
+                dir.display()
+            )
         } else {
             format!(
                 "Where {name} is installed is not recorded, so it counts as still installed: \
@@ -565,7 +572,7 @@ pub const DRIVE_AWAY: &str = "The folder of this program cannot be reached, as i
 pub const PLACE_CHANGED: &str = "This program is no longer in the folder its entry records, so it counts as still installed. Nothing was removed. Plan its removal again.";
 
 /// Why a list is not taken when the entry names no folder of the program.
-const PLACE_UNKNOWN: &str = "Where this program is installed is not recorded, so it counts as still installed. Nothing was removed.";
+const PLACE_UNKNOWN: &str = "Where this program is installed is not known, so it counts as still installed. Nothing was removed.";
 
 /// Why a dry run stops when the removal under it would really remove.
 const NOT_A_DRY_RUN: &str = "Nothing was removed: this dry run was set up to remove for real.";
@@ -920,7 +927,20 @@ pub fn lead_on(
         not_in: homes
             .first()
             .filter(|_| program_gone && crate::uninstall::hands_over(plan))
-            .cloned(),
+            .cloned()
+            .or_else(|| launcher_folder_gone(pc, program, plan, &homes)),
+    })
+}
+
+/// The folder the entry records where it holds the launcher and is gone, so no folder of the program is known.
+fn launcher_folder_gone(
+    pc: &dyn Pc,
+    program: &Program,
+    plan: &UninstallPlan,
+    homes: &[PathBuf],
+) -> Option<PathBuf> {
+    scanner::recorded_install_folder(program).filter(|dir| {
+        homes.is_empty() && crate::uninstall::holds_launcher(plan, dir) && !pc.there(dir)
     })
 }
 
@@ -2093,6 +2113,26 @@ mod tests {
         let below = r"C:\Launcher\library\Example Game";
         p.install_location = Some(below.to_string());
         assert_eq!(homes(&p, &target(), &link), [Path::new(below)]);
+    }
+
+    #[test]
+    fn a_game_that_its_own_exe_uninstalls_is_not_called_unrecorded_once_its_folder_is_gone() {
+        let (mut p, mut link) = game();
+        p.install_location = Some(r"D:\Games\Example".to_string());
+        link.argv = vec![
+            r"D:\Games\Example\game.exe".to_string(),
+            "example://uninstall/1".to_string(),
+        ];
+        let mut pc = FakePc::new(vec![entry(), dir(DATA, Confidence::High)]);
+        pc.uninstaller_gone = true;
+        let first = remove_completely(&pc, &p, &target(), &link, &opts(Confidence::High));
+        nothing_went(&pc);
+        let lead = first.lead.expect("a list");
+        assert!(!lead.place_known && !lead.program_gone);
+        let stands = lead.stands("Example");
+        assert!(!stands.contains("not recorded"), "{stands}");
+        assert!(stands.contains(r"D:\Games\Example"), "{stands}");
+        assert!(stands.contains("Oxidize removes none of it"), "{stands}");
     }
 
     #[test]

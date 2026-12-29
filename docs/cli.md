@@ -175,8 +175,8 @@ goes without this question; one that Oxidize removes without its uninstaller
 installed for all users whose uninstaller ended with an error needs an elevated
 terminal first, since that may be all it lacked. With `--json` the list stands
 in `uninstaller_failed`: `kind` (`failed`, `missing`, `installer_cache` or `not_started`),
-`why`, `program_gone`, `place_known` (false when no folder of the program is
-recorded) and `items`.
+`why`, `program_gone`, `place_known` (false when no folder the program is in is
+known) and `items`.
 
 Some games are uninstalled by their store's launcher, which their command only
 hands a link. When the folder of the game is gone, the launcher is not opened,

@@ -694,12 +694,32 @@ pub(crate) fn remove_as_shown(
 /// removing `items` leaves them empty, named the way the real run names
 /// them. Only an item that is there counts, as only that one is removed.
 pub fn would_empty(items: &[Leftover], keep_emptied_parents: bool) -> (Vec<PathBuf>, Vec<String>) {
-    let folders = if keep_emptied_parents {
+    let mut folders = if keep_emptied_parents {
         Vec::new()
     } else {
         would_empty_folders(items, &system::user_file_folders())
     };
-    (folders, would_empty_keys(items))
+    let mut keys = would_empty_keys(items);
+    // What no removal takes stays in its folder or key, so that one is not left empty.
+    let reach = Reach::now();
+    let kept: Vec<&Leftover> = items
+        .iter()
+        .filter(|l| kept_reason(l, &reach).is_some())
+        .collect();
+    folders.retain(|f| {
+        !kept
+            .iter()
+            .any(|l| system::path_under(Path::new(&l.path), f))
+    });
+    keys.retain(|k| {
+        !kept.iter().any(|l| match (l.hive, l.subpath.as_deref()) {
+            (Some(hive), Some(sub)) => format!("{}\\{sub}", hive.short_name())
+                .to_lowercase()
+                .starts_with(&format!("{}\\", k.to_lowercase())),
+            _ => false,
+        })
+    });
+    (folders, keys)
 }
 
 fn would_empty_folders(items: &[Leftover], user_files: &[PathBuf]) -> Vec<PathBuf> {

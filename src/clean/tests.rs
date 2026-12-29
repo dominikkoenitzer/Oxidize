@@ -366,6 +366,51 @@ fn the_analysis_counts_every_category_and_changes_nothing() {
 }
 
 #[test]
+fn a_program_in_a_temp_folder_inside_windows_one_keeps_only_its_own_folder() {
+    for elevated in [false, true] {
+        let mut pc = Pc::new(&format!("temp_inside_busy_{elevated}"));
+        pc.fill();
+        let inner = pc.places.windows_temp.as_ref().unwrap().join("1");
+        file_aged(&inner.join("old.log"), 100, 20);
+        file_aged(&inner.join(r"setup\data.bin"), 400, 20);
+        age(&inner.join("setup"), 20);
+        age(&inner, 20);
+        pc.places.user_temp = Some(inner.clone());
+        let running = vec![inner.join(r"setup\setup.exe")];
+        let tools = FakeTools::default();
+        *tools.running.lock().unwrap() = running.clone();
+        let a = analyse_with(
+            &pc,
+            &Protected::default(),
+            elevated,
+            &running,
+            &tools,
+            &no_orphans,
+        );
+        let temp = a.finding(Category::Temp).unwrap();
+        let done = clean_with(
+            &pc,
+            &a,
+            &a.choice(&[Category::Temp], Confidence::High),
+            &Protected::default(),
+            elevated,
+            &tools,
+        );
+        // The run takes what the analysis said goes, and only the program's folder stays.
+        assert_eq!(
+            (done[0].removed, done[0].freed),
+            (temp.count, temp.bytes),
+            "elevated {elevated}"
+        );
+        assert!(!inner.join("old.log").exists(), "elevated {elevated}");
+        assert!(
+            inner.join(r"setup\data.bin").exists(),
+            "elevated {elevated}"
+        );
+    }
+}
+
+#[test]
 fn a_temp_folder_inside_windows_one_is_counted_once() {
     for elevated in [false, true] {
         let mut pc = Pc::new(&format!("temp_inside_{elevated}"));

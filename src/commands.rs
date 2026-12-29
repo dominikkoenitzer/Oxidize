@@ -1270,12 +1270,22 @@ impl ProgramRun {
     /// A listed entry found gone or unreadable after this run ended: it ends the batch here, with its words beside the run's own.
     fn ended_with(&mut self, e: &anyhow::Error) {
         let (plain, chain) = error_parts(e);
-        let error = match self.error.take() {
-            Some(own) => format!("{own} {plain}"),
-            None => plain,
+        let chain = chain.unwrap_or_else(|| plain.clone());
+        let (error, whole) = match self.error.take() {
+            Some(own) => {
+                let own_chain = self.json["error_chain"]
+                    .as_str()
+                    .unwrap_or(&own)
+                    .to_string();
+                (format!("{own} {plain}"), format!("{own_chain} {chain}"))
+            }
+            None => (plain, chain),
         };
         self.json["error"] = json!(error);
-        set_error_chain(&mut self.json, chain);
+        if let Some(json) = self.json.as_object_mut() {
+            json.remove("error_chain");
+        }
+        set_error_chain(&mut self.json, (whole != error).then_some(whole));
         self.error = Some(error);
         self.end = uninstall::end_of(e);
     }
@@ -5139,6 +5149,33 @@ mod tests {
             assert_eq!(run.json["error_chain"], chain.as_str());
             assert_eq!(run.error.as_deref(), Some(error));
         }
+    }
+
+    #[test]
+    fn a_batch_that_ends_after_a_stopped_run_keeps_both_in_the_error_chain() {
+        let denied = || {
+            anyhow::Error::from(std::io::Error::from_raw_os_error(5))
+                .context(r"removing C:\Example")
+        };
+        let p = program("A", "A", Some("x.exe"));
+        let plan = uninstall::plan(&p, false).unwrap();
+        let mut run = ProgramRun::stopped(&p, &plan, &denied());
+        run.ended_with(&anyhow::anyhow!(r"C:\Keep is gone from the protected list"));
+        let error = run.json["error"].as_str().unwrap();
+        assert!(error.contains(r"C:\Keep"), "{error}");
+        let chain = run.json["error_chain"].as_str().unwrap();
+        assert!(
+            chain.contains("os error 5") && chain.contains(r"C:\Keep"),
+            "{chain}"
+        );
+        // Without a chain of its own the run's chain holds both as well.
+        let mut run = ProgramRun::stopped(&p, &plan, &anyhow::anyhow!("the uninstaller failed"));
+        run.ended_with(&denied());
+        let chain = run.json["error_chain"].as_str().unwrap();
+        assert!(
+            chain.starts_with("the uninstaller failed ") && chain.contains("os error 5"),
+            "{chain}"
+        );
     }
 
     fn lead(program_gone: bool) -> complete::Lead {
