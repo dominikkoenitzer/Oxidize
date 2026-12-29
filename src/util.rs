@@ -209,9 +209,13 @@ pub fn expand_env_vars(s: &str) -> String {
 /// arguments follow the ordinary rules.
 pub fn split_uninstall_command(cmd: &str) -> Vec<String> {
     let trimmed = cmd.trim();
-    if let Some(quoted) = trimmed.strip_prefix('"') {
-        // Windows ends a quoted program at the next quote, and its arguments start right after it.
-        let (exe, rest) = quoted.split_once('"').unwrap_or((quoted, ""));
+    if trimmed.starts_with('"') {
+        // Windows ends a quoted program at the next quote, and its arguments start right after it. Some entries double the quotes.
+        let quoted = trimmed.trim_start_matches('"');
+        let (exe, mut rest) = quoted.split_once('"').unwrap_or((quoted, ""));
+        if trimmed.starts_with("\"\"") {
+            rest = rest.strip_prefix('"').unwrap_or(rest);
+        }
         let mut argv = vec![exe.to_string()];
         argv.extend(split_command_line(rest));
         return argv;
@@ -1168,6 +1172,19 @@ mod tests {
     #[test]
     fn a_quoted_program_ends_at_its_closing_quote() {
         let v = split_uninstall_command(r#""C:\Program Files\App\uninst.exe"/S"#);
+        assert_eq!(v, [r"C:\Program Files\App\uninst.exe", "/S"]);
+    }
+
+    #[test]
+    fn doubled_quotes_around_the_program_count_once() {
+        for line in [r#"""C:\App\uninst.exe"" /S"#, r#"""C:\App\uninst.exe" /S""#] {
+            assert_eq!(
+                split_uninstall_command(line),
+                [r"C:\App\uninst.exe", "/S"],
+                "{line}"
+            );
+        }
+        let v = split_uninstall_command(r#"""C:\Program Files\App\uninst.exe"" /S"#);
         assert_eq!(v, [r"C:\Program Files\App\uninst.exe", "/S"]);
     }
 
