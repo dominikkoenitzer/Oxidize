@@ -568,7 +568,14 @@ pub fn parse_install_date(raw: &str) -> Option<String> {
         m.parse::<u32>().ok()?,
         d.parse::<u32>().ok()?,
     );
-    if !(1990..=2100).contains(&yy) || !(1..=12).contains(&mm) || !(1..=31).contains(&dd) {
+    let leap = yy.is_multiple_of(4) && (!yy.is_multiple_of(100) || yy.is_multiple_of(400));
+    let days = match mm {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1990..=2100).contains(&yy) || !(1..=12).contains(&mm) || !(1..=days).contains(&dd) {
         return None;
     }
     Some(format!("{yy:04}-{mm:02}-{dd:02}"))
@@ -769,6 +776,21 @@ mod tests {
         assert_eq!(parse_install_date("20265714"), None);
         assert_eq!(parse_install_date("Wed Jan 21 2026"), None);
         assert_eq!(parse_install_date("notadate"), None);
+    }
+
+    #[test]
+    fn a_day_the_month_does_not_have_is_no_install_date() {
+        assert_eq!(parse_install_date("31/04/2024"), None);
+        assert_eq!(parse_install_date("20230229"), None);
+        assert_eq!(parse_install_date("2026-02-30"), None);
+        assert_eq!(
+            parse_install_date("20240229").as_deref(),
+            Some("2024-02-29")
+        );
+        assert_eq!(
+            parse_install_date("31/12/2024").as_deref(),
+            Some("2024-12-31")
+        );
     }
 
     #[test]
