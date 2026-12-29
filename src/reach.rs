@@ -235,6 +235,33 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_by_another_account_names_the_same_emptied_folders_in_the_preview() {
+        let base = crate::backup::TestDir::new("oxidize_reach_emptied");
+        let places = ["admin", "mara", "Shared"].map(|p| base.join(p).join("Quillmark"));
+        for place in &places {
+            std::fs::create_dir_all(place.join("Logs")).unwrap();
+        }
+        let items: Vec<Leftover> = places
+            .iter()
+            .map(|p| folder(&p.to_string_lossy()))
+            .collect();
+        let _run = test_machine_only(vec![base.join("admin"), base.join("mara")]);
+        let run = |dry_run| {
+            let ctx = SafetyContext {
+                dry_run,
+                make_backups: false,
+                keep_emptied_parents: false,
+            };
+            remove_leftovers(&items, "Quillmark", &ctx).unwrap()
+        };
+        let dry = run(true);
+        let real = run(false);
+        assert_eq!(dry.emptied_parents, [base.join("Shared")]);
+        assert_eq!(real.emptied_parents, dry.emptied_parents);
+        assert!(base.join("admin").is_dir() && base.join("mara").is_dir());
+    }
+
+    #[test]
     fn what_is_installed_for_one_account_is_not_offered_for_removal() {
         let program = |hive| Program {
             registry_key: "quillmark".to_string(),
