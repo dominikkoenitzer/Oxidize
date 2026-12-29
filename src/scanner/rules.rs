@@ -319,6 +319,10 @@ pub(super) fn without_build_note(name: &str) -> String {
     }) {
         out.push_str(before);
         if !is_build_note(inner) {
+            // A bracket written onto a word keeps its words apart from that word.
+            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                out.push(' ');
+            }
             out.push_str(inner);
         }
         out.push(' ');
@@ -949,6 +953,23 @@ pub(super) const HELD_NAME_ROWS: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_name_or_no_publisher_words_is_no_proof() {
+        assert!(!names_publisher("HP", &["hp".to_string()]));
+        assert!(!names_publisher("Lumen", &[]));
+    }
+
+    #[test]
+    fn brackets_that_are_no_build_note_keep_their_words_apart() {
+        assert_eq!(
+            plain_words(&without_build_note("Lumen(tm) Studio")),
+            ["lumen", "tm", "studio"]
+        );
+        assert_eq!(without_build_note("Lumen (x64 de)"), "Lumen");
+        assert_eq!(without_build_note("Lumen (Beta)"), "Lumen Beta");
+        assert_eq!(without_build_note("Lumen (Pro de-DE)"), "Lumen Pro");
+    }
 
     #[test]
     fn another_version_is_another_program() {
