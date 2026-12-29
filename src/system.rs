@@ -1889,6 +1889,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_path_entry_matches_only_the_same_folder() {
+        for same in [
+            r"C:\Tool",
+            r"c:\tool",
+            r"C:\Tool\",
+            r" C:\Tool ",
+            r"C:\Tool\\",
+        ] {
+            assert!(same_path_entry(same, r"C:\Tool"), "{same}");
+        }
+        for other in [
+            r"C:\Tools",
+            r"C:\Tool\bin",
+            r"C:\Too",
+            r"D:\Tool",
+            r"C:\Tool.old",
+            "",
+        ] {
+            assert!(!same_path_entry(other, r"C:\Tool"), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_path_is_under_a_folder_only_below_a_separator() {
+        let base = std::env::temp_dir().join("oxidize_path_under_none");
+        let tool = base.join("Tool");
+        assert!(path_under(&tool, &tool));
+        assert!(path_under(&base.join(r"TOOL\bin"), &tool));
+        assert!(path_under(&base.join(r"Tool\\bin"), &base.join(r"Tool\")));
+        assert!(!path_under(&base.join("Tools"), &tool));
+        assert!(!path_under(&tool, &base.join(r"Tool\bin")));
+        // An empty folder holds nothing.
+        assert!(!path_under(&tool, Path::new("")));
+    }
+
+    #[test]
     fn an_unquoted_path_with_spaces_is_never_cut_at_the_first_space() {
         let dir = crate::backup::TestDir::new("oxidize audit command exe");
         fs::create_dir_all(&dir).unwrap();
