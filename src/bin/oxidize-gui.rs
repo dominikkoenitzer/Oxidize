@@ -2439,12 +2439,14 @@ impl OxidizeApp {
             } else {
                 260.0
             };
-            let search = ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Search name or publisher  (Ctrl+F)")
-                    .desired_width(width)
-                    .margin(egui::Margin::symmetric(8, 5)),
-            );
+            let search = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("Search name or publisher  (Ctrl+F)")
+                        .desired_width(width)
+                        .margin(egui::Margin::symmetric(8, 5)),
+                )
+                .accessible_name("Search name or publisher");
             self.search_id = Some(search.id);
             if self.focus_search {
                 search.request_focus();
@@ -7563,6 +7565,42 @@ mod tests {
         for name in [path, clean::Category::Orphans.title(), folder.as_str()] {
             assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
         }
+    }
+
+    #[test]
+    fn every_text_field_has_a_name_for_a_screen_reader() {
+        use eframe::App as _;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        apply_style(&ctx);
+        let mut app = app();
+        app.programs = vec![example_program()];
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = None;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1180.0, 760.0),
+                )),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+            full.textures_delta.clear();
+            out = Some(full);
+        }
+        let update = out
+            .unwrap()
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let fields: Vec<String> = update
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::TextInput)
+            .map(|(_, node)| node.label().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(fields, ["Search name or publisher"]);
     }
 
     #[test]
