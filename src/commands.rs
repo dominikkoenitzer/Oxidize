@@ -2521,11 +2521,7 @@ fn cmd_trace(args: &TraceArgs, g: &Global) -> Result<()> {
     }
 
     if matches.is_empty() {
-        return Err(Failure::not_found(format!(
-            "no installed program matches \"{}\". Try the full path to the .exe or its folder.",
-            args.query
-        ))
-        .into());
+        return Err(Failure::not_found(hunter::no_match(&args.query, &traced)).into());
     }
 
     let best = &matches[0];

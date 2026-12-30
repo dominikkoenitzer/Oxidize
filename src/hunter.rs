@@ -186,10 +186,12 @@ fn trace_in(
             }
             exe_paths.push(exe);
         }
+        // An empty name is no file here: joined to the current folder it would be that folder.
+        let local = !query.is_empty() && raw.exists();
         if !exe_paths.is_empty() {
-            here_too = raw.exists();
+            here_too = local;
             Read::Process
-        } else if raw.exists() {
+        } else if local {
             seed_existing(&raw, &mut exe_paths, &mut dirs);
             Read::Here
         } else {
@@ -217,6 +219,17 @@ pub fn read_note(query: &str, traced: &Traced) -> Option<String> {
         )),
         Read::Here => Some("read as the file or folder here, not as a running process".to_string()),
         _ => None,
+    }
+}
+
+/// What `trace` says when no installed program matches, with what was read when a bare name could also have meant something else.
+pub fn no_match(query: &str, traced: &Traced) -> String {
+    let said = format!(
+        "no installed program matches \"{query}\". Try the full path to the .exe or its folder."
+    );
+    match read_note(query, traced) {
+        Some(note) => format!("{said} ({note})"),
+        None => said,
     }
 }
 
@@ -886,6 +899,32 @@ mod tests {
         let traced = trace_in("steamline", &programs, &root, Vec::new);
         assert_eq!(traced.read, Read::Name);
         assert!(traced.matches.is_empty());
+    }
+
+    #[test]
+    fn a_bare_name_that_matches_nothing_says_what_was_read_and_an_empty_one_reads_nothing() {
+        let root = crate::backup::TestDir::new("oxidize_trace_bare_none_test");
+        let here = root.join("Apps").join("Steamline");
+        std::fs::create_dir_all(here.join("steamline")).unwrap();
+        let programs = vec![program("Steamline", Some(&here.to_string_lossy()))];
+        // A portable copy runs from a folder no program holds; the one here is not read.
+        let portable = root.join("Portable").join("steamline.exe");
+        let traced = trace_in("steamline", &programs, &here, || {
+            vec![proc("steamline.exe", Some(&portable))]
+        });
+        assert!(traced.matches.is_empty());
+        assert_eq!(
+            no_match("steamline", &traced),
+            r#"no installed program matches "steamline". Try the full path to the .exe or its folder. (read as the running process; for the file or folder here, write .\steamline)"#
+        );
+        let traced = trace_in("steamline", &programs, &root, Vec::new);
+        assert_eq!(
+            no_match("steamline", &traced),
+            r#"no installed program matches "steamline". Try the full path to the .exe or its folder."#
+        );
+        // An empty name is not the current folder, though that folder is a program's.
+        let traced = trace_in("", &programs, &here, Vec::new);
+        assert_eq!((traced.read, traced.matches.len()), (Read::Name, 0));
     }
 
     #[test]
