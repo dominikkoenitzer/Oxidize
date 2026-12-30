@@ -210,9 +210,10 @@ fn every_flag_of_every_command_is_in_the_command_reference() {
             let Some(long) = arg.get_long() else {
                 continue;
             };
-            if !commands.contains(&format!("`--{long}"))
-                && !commands.contains(&format!(" [--{long}"))
-            {
+            // The whole flag, so --recycle-bin-days does not stand in for --recycle-bin.
+            let forms = ["`--{long}`", "`--{long} ", "[--{long}]", "[--{long} "];
+            let forms = forms.map(|f| f.replace("{long}", long));
+            if !forms.iter().any(|f| commands.contains(f.as_str())) {
                 missing.push(format!("{} --{long}", sub.get_name()));
             }
         }
