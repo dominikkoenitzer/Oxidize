@@ -367,7 +367,8 @@ fn stopped(category: Category) -> Finding {
 }
 
 impl Finding {
-    fn new(category: Category) -> Self {
+    /// A category with nothing found in it yet.
+    pub fn new(category: Category) -> Self {
         Finding {
             category,
             bytes: 0,
