@@ -1143,17 +1143,30 @@ pub fn protected_panel(ui: &mut egui::Ui, t: &Tint, state: &mut Cleanup) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for entry in state.protected.entries() {
+                // Remove shows on the row under the pointer or with the focus
+                // only, so a long list reads as a list.
+                let row = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2(ui.available_width(), 22.0),
+                );
+                let focused = ui
+                    .ctx()
+                    .memory(|m| m.focused())
+                    .and_then(|id| ui.ctx().read_response(id))
+                    .is_some_and(|r| row.intersect(ui.clip_rect()).contains(r.rect.center()));
+                let hovered = ui.rect_contains_pointer(row) || focused;
                 ui.horizontal(|ui| {
                     ui.set_min_height(22.0);
-                    // Remove shows on the row under the pointer only, so a
-                    // long list reads as a list.
-                    let hovered = ui.ui_contains_pointer();
                     let room = ui.available_width() - if hovered { 70.0 } else { 0.0 };
                     ui.allocate_ui_with_layout(
                         egui::vec2(room.max(40.0), 22.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.add(egui::Label::new(RichText::new(entry).color(t.text)).truncate())
+                            // A focus stop, so the keys reach the row and its Remove.
+                            let label = egui::Label::new(RichText::new(entry).color(t.text))
+                                .truncate()
+                                .sense(egui::Sense::focusable_noninteractive());
+                            ui.add(label)
                         },
                     );
                     if hovered
@@ -1667,6 +1680,69 @@ pub(crate) mod tests {
         assert_eq!(c.protect_error, None);
         assert!(c.analysis.is_none(), "it may hold what the list now covers");
         assert!(c.results.is_none());
+    }
+
+    #[test]
+    fn an_entry_on_the_protected_list_can_be_removed_with_the_keys() {
+        let dir =
+            std::env::temp_dir().join(format!("oxidize-gui-test-listkeys-{}", std::process::id()));
+        let file = dir.join("protected.txt");
+        let mut c = tab();
+        c.list_file = Ok(file.clone());
+        c.new_protected = r"C:\Example Keep".to_string();
+        c.add_protected();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tint::of(false);
+        let key = |key: egui::Key, pressed: bool| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // One frame with a key pressed and let go; the name of what has the focus after it.
+        let frame = |c: &mut Cleanup, k: Option<egui::Key>| {
+            let input = egui::RawInput {
+                events: k.map_or(Vec::new(), |k| vec![key(k, true), key(k, false)]),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| protected_panel(ui, &t, c));
+            out.textures_delta.clear();
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit is on");
+            update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == update.focus)
+                .and_then(|(_, node)| node.label().or(node.value()))
+                .unwrap_or_default()
+                .to_string()
+        };
+        frame(&mut c, None);
+        let mut focused: Vec<String> = Vec::new();
+        while focused.len() < 8 && focused.last().is_none_or(|f| f != "Remove") {
+            focused.push(frame(&mut c, Some(egui::Key::Tab)));
+        }
+        frame(&mut c, Some(egui::Key::Enter));
+        let left = protect::load_from(&file).map(|p| p.entries().to_vec());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(
+            focused.iter().any(|f| f == r"C:\Example Keep"),
+            "{focused:?}"
+        );
+        assert_eq!(
+            focused.last().map(String::as_str),
+            Some("Remove"),
+            "{focused:?}"
+        );
+        assert!(
+            left.unwrap().is_empty(),
+            "Enter on Remove takes the entry off"
+        );
     }
 
     /// Every text the side panel draws for `state` in one frame.
