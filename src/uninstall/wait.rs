@@ -159,6 +159,28 @@ pub fn descends(
     false
 }
 
+/// The parent of each process of the uninstaller seen so far, kept from one look to the next: what one of them started still descends from the uninstaller after it ended.
+#[derive(Debug, Default)]
+pub struct Family(std::collections::HashMap<u32, u32>);
+
+impl Family {
+    /// The parents of the `running` processes, and of the uninstaller's processes that ended since; a running process keeps its own, as its id may be another's now.
+    pub fn parents(
+        &self,
+        mut running: std::collections::HashMap<u32, u32>,
+    ) -> std::collections::HashMap<u32, u32> {
+        for (&pid, &parent) in &self.0 {
+            running.entry(pid).or_insert(parent);
+        }
+        running
+    }
+
+    /// Keep `parent` as the parent of `pid`, a process of the uninstaller.
+    pub fn note(&mut self, pid: u32, parent: u32) {
+        self.0.insert(pid, parent);
+    }
+}
+
 /// What the second look at the protected list makes of a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum After {
@@ -234,6 +256,31 @@ mod tests {
         assert!(!descends(20, 10, &parents, |_| false));
         assert!(!descends(30, 10, &parents, |_| false));
         assert!(!descends(10, 10, &parents, |_| false));
+    }
+
+    #[test]
+    fn what_a_copy_started_still_counts_after_the_copy_ended() {
+        use std::collections::HashMap;
+        // 10 is the uninstaller; its copy 11 started the helper 12, then ended.
+        let mut family = Family::default();
+        let first = family.parents(HashMap::from([(11, 10), (12, 11), (20, 1)]));
+        for pid in [11, 12, 20] {
+            if descends(pid, 10, &first, |_| false) {
+                family.note(pid, first[&pid]);
+            }
+        }
+        let later = family.parents(HashMap::from([(12, 11), (20, 1)]));
+        assert!(descends(12, 10, &later, |_| false));
+        assert!(!descends(20, 10, &later, |_| false));
+        // A helper the ended helper started, one look later, counts too.
+        family.note(12, later[&12]);
+        let last = family.parents(HashMap::from([(13, 12)]));
+        assert!(descends(13, 10, &last, |_| false));
+        // An id of the family that another running process has now keeps that process's own parent.
+        let reused = family.parents(HashMap::from([(11, 4), (14, 11)]));
+        assert!(!descends(14, 10, &reused, |_| false));
+        // A walk still ends where `stop` says.
+        assert!(!descends(12, 10, &later, |pid| pid == 11));
     }
 
     #[test]

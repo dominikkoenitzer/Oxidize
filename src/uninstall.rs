@@ -764,12 +764,15 @@ pub fn wait_for_completion(
         temp_copy: &is_temp_uninstaller,
     };
     let me = std::process::id();
+    // What an ended process of the uninstaller started still descends from it.
+    let family = std::cell::RefCell::new(wait::Family::default());
     let alive = || {
         let tree = system::process_tree()?;
-        let parents: std::collections::HashMap<u32, u32> = tree
-            .iter()
-            .filter_map(|p| p.parent.map(|parent| (p.pid, parent)))
-            .collect();
+        let parents = family.borrow().parents(
+            tree.iter()
+                .filter_map(|p| p.parent.map(|parent| (p.pid, parent)))
+                .collect(),
+        );
         let by_id: std::collections::HashMap<u32, &system::Process> =
             tree.iter().map(|p| (p.pid, p)).collect();
         let ran_before =
@@ -780,16 +783,17 @@ pub fn wait_for_completion(
                 .get(&pid)
                 .is_some_and(|p| ran_before(p) || p.exe.as_deref().is_some_and(wait::is_shell))
         };
-        Some(tree.iter().any(|p| {
-            p.pid != me
-                && places.counts(
-                    p.exe.as_deref(),
-                    started
-                        .pid
-                        .is_some_and(|root| wait::descends(p.pid, root, &parents, stop)),
-                    ran_before(p),
-                )
-        }))
+        let mut any = false;
+        for p in &tree {
+            let descends = started
+                .pid
+                .is_some_and(|root| wait::descends(p.pid, root, &parents, stop));
+            if let Some(&parent) = parents.get(&p.pid).filter(|_| descends) {
+                family.borrow_mut().note(p.pid, parent);
+            }
+            any |= p.pid != me && places.counts(p.exe.as_deref(), descends, ran_before(p));
+        }
+        Some(any)
     };
     wait::until_done(
         || still_installed(program),
