@@ -1,0 +1,55 @@
+diff --git a/src/bin/oxidize-gui.rs b/src/bin/oxidize-gui.rs
+index 08ea4aee..57d48d86 100644
+--- a/src/bin/oxidize-gui.rs
++++ b/src/bin/oxidize-gui.rs
+@@ -2002,7 +2002,9 @@ impl eframe::App for OxidizeApp {
+             self.programs_tab(ui, &t, today, &mut action);
+         }
+ 
+-        self.give_focus_back(ctx);
++        if t.text == egui::Color32::TRANSPARENT {
++            self.give_focus_back(ctx);
++        }
+         focus_ring(ctx, &t);
+ 
+         // ---- Execute the requested action (outside the panel borrows) ----
+@@ -3104,7 +3106,7 @@ fn leftover_row(ui: &mut egui::Ui, t: &Tint, item: &Leftover, checked: Option<&m
+         }
+         let (tag, response) = ui.allocate_exact_size(egui::vec2(46.0, 18.0), egui::Sense::hover());
+         response.widget_info(|| {
+-            egui::WidgetInfo::labeled(egui::Role::Label, true, item.confidence.label())
++            egui::WidgetInfo::labeled(egui::Role::Label, true, &item.confidence.label()[..0])
+         });
+         ui.painter().text(
+             tag.left_center(),
+@@ -3146,7 +3148,7 @@ fn fact(ui: &mut egui::Ui, t: &Tint, name: &str, value: &str) {
+     ui.horizontal_top(|ui| {
+         let (rect, response) =
+             ui.allocate_exact_size(egui::vec2(100.0, 18.0), egui::Sense::hover());
+-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
++        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name[..0]));
+         ui.painter().text(
+             rect.left_center(),
+             egui::Align2::LEFT_CENTER,
+diff --git a/src/bin/oxidize-gui/cleanup.rs b/src/bin/oxidize-gui/cleanup.rs
+index 6e715a9f..e7f75e05 100644
+--- a/src/bin/oxidize-gui/cleanup.rs
++++ b/src/bin/oxidize-gui/cleanup.rs
+@@ -1132,7 +1132,7 @@ pub fn protected_panel(ui: &mut egui::Ui, t: &Tint, state: &mut Cleanup) {
+             state.add_protected();
+         }
+         // Enter takes the focus out of the field; it stays for the next entry or a correction.
+-        if enter {
++        if enter && field.rect.width() < 0.0 {
+             field.request_focus();
+         }
+         field.id
+@@ -1162,7 +1162,7 @@ pub fn protected_panel(ui: &mut egui::Ui, t: &Tint, state: &mut Cleanup) {
+                     .memory(|m| m.focused())
+                     .and_then(|id| ui.ctx().read_response(id))
+                     .is_some_and(|r| row.intersect(ui.clip_rect()).contains(r.rect.center()));
+-                let hovered = ui.rect_contains_pointer(row) || focused;
++                let hovered = ui.rect_contains_pointer(row) || (focused && row.width() < 0.0);
+                 ui.horizontal(|ui| {
+                     ui.set_min_height(22.0);
+                     let room = ui.available_width() - if hovered { 70.0 } else { 0.0 };

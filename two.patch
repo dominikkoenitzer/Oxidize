@@ -1,0 +1,13 @@
+diff --git a/src/bin/oxidize-gui/cleanup.rs b/src/bin/oxidize-gui/cleanup.rs
+index 6e715a9f..93211ef7 100644
+--- a/src/bin/oxidize-gui/cleanup.rs
++++ b/src/bin/oxidize-gui/cleanup.rs
+@@ -1192,7 +1192,7 @@ pub fn protected_panel(ui: &mut egui::Ui, t: &Tint, state: &mut Cleanup) {
+     if let Some((entry, by_key)) = remove {
+         state.remove_protected(&entry);
+         // The row goes and its focus with it, so the keys go on in the field.
+-        if by_key {
++        if by_key && entry.is_empty() {
+             ui.memory_mut(|m| m.request_focus(field_row.inner));
+         }
+     }
