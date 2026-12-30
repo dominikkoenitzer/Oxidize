@@ -307,3 +307,38 @@ fn the_dry_restore_is_told_to_find_what_is_in_the_way() {
         &skill, commands
     ));
 }
+
+/// The JSON status of each `ItemStatus` a dry run of a removal gives, read from the code that serves it.
+fn dry_run_statuses() -> Vec<String> {
+    let safety = include_str!("../src/safety.rs");
+    let branch = &safety[safety.find("if ctx.dry_run {").unwrap()..];
+    let branch = &branch[..branch.find(".collect();").unwrap()];
+    let commands = include_str!("../src/commands.rs");
+    let mut out = Vec::new();
+    for part in branch.split("ItemStatus::").skip(1) {
+        let variant: String = part.chars().take_while(|c| c.is_alphanumeric()).collect();
+        let arm = format!("ItemStatus::{variant}");
+        let line = commands
+            .lines()
+            .find(|l| l.trim_start().starts_with(&arm) && l.contains("=> \""))
+            .unwrap();
+        let status = line.split('"').nth(1).unwrap().to_string();
+        if !out.contains(&status) {
+            out.push(status);
+        }
+    }
+    out
+}
+
+#[test]
+fn the_dry_run_of_a_removal_is_told_with_every_status_it_gives() {
+    let statuses = dry_run_statuses();
+    assert!(statuses.len() >= 4, "{statuses:?}");
+    let told = SKILL
+        .lines()
+        .find(|l| l.starts_with("- A dry run asks nothing and lists every item."))
+        .unwrap();
+    for status in &statuses {
+        assert!(told.contains(&format!("\"{status}\"")), "{status}: {told}");
+    }
+}
