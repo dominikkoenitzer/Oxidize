@@ -81,6 +81,7 @@ pub fn restore_replacing(
                 differs = Some(i);
                 Err(anyhow::anyhow!(why))
             }
+            Ok(Compared::NotYet(why)) => Err(anyhow::anyhow!(why)),
             Ok(Compared::Same) => Ok(()),
             Ok(_) if dry_run => Ok(()),
             Ok(_) => undo(&entry.undo, home),
