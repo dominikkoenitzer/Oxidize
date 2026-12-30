@@ -100,6 +100,12 @@ const PERSONS_KINDS: &[&str] = &[
     "tif", "tiff", "wav", "webm", "wma", "wmv", "xls", "xlsm", "xlsx",
 ];
 
+/// Kinds that hold drawings, models or packed work. In a data folder they are as clearly a person's as those above. No pictures a program draws its own window with, and no kinds logs are packed in.
+const WORK_KINDS: &[&str] = &[
+    "7z", "ai", "blend", "cdr", "dwg", "dxf", "epub", "indd", "kra", "rar", "skp", "stl", "xcf",
+    "zip",
+];
+
 /// Is a file of this name of a kind that holds a person's work?
 pub(crate) fn persons_kind(name: &str) -> bool {
     PERSONS_KINDS.contains(&ending(name).as_str())
@@ -166,7 +172,7 @@ impl InstallLook {
             (!self.persons.is_empty()).then(|| {
                 let what = self.latest.as_ref().or_else(|| self.persons.first());
                 let what = one_and_more(what, self.persons.len() + self.tools.len());
-                format!("the install folder holds {what}, which may be your own")
+                format!("the folder holds {what}, which may be your own")
             })
         })
     }
@@ -230,18 +236,38 @@ fn folder_of(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Which of `files` may be a person's: all but the kinds programs write for themselves and what was shipped with the program. `own_folders` are the folders below the install folder, in lower case, that the program's entries name, the install folder itself as "". `is_own` says whether a file's name is the program's. `installed_on` says whether a time lies on the day the program's entry records for its install; without that record it is never so. `earlier` is what an earlier look knew as shipped.
+/// Which of `files` in a folder where a program only keeps its data are a person's: those of a kind that can hardly be anything else. Settings, databases and what lies in a cache are what such a folder is for.
+pub(super) fn clearly_a_persons(files: &[FileSeen]) -> InstallLook {
+    let in_cache = |path: &str| {
+        folder_of(path)
+            .split('\\')
+            .any(|part| made_anew(part) || squash(part).contains("cache"))
+    };
+    let mut look = InstallLook::default();
+    look.persons = files
+        .iter()
+        .filter(|f| persons_kind(&f.path) || WORK_KINDS.contains(&ending(&f.path).as_str()))
+        .filter(|f| !in_cache(&f.path))
+        .map(|f| f.path.clone())
+        .collect();
+    look.latest = changed_last(files, &look.persons);
+    look
+}
+
+/// Which of `files` may be a person's: all but the kinds programs write for themselves and what was shipped with the program. `own_folders` are the folders below the install folder, in lower case, that the program's entries name, the install folder itself as "". `is_own` says whether a file's name is the program's. `installed_on` says whether a time lies on the day the program's entry records for its install; without that record it is never so. `is_strange` says that a program of this path is not known to be the program's, so when it was written says nothing of the installer. `earlier` is what an earlier look knew as shipped.
 pub(crate) fn persons_files(
     files: &[FileSeen],
     own_folders: &BTreeSet<String>,
     is_own: impl Fn(&str) -> bool,
     installed_on: impl Fn(SystemTime) -> bool,
+    is_strange: impl Fn(&str) -> bool,
     earlier: &Shipped,
 ) -> InstallLook {
     let programs: Vec<&FileSeen> = files
         .iter()
         .filter(|f| matches!(ending(&f.path).as_str(), "exe" | "dll"))
         .filter(|f| own_folders.contains(&folder_of(&f.path)))
+        .filter(|f| !is_strange(&f.path))
         .collect();
     let newest = programs.iter().filter_map(|f| f.modified).max();
     let mut made: Vec<SystemTime> = programs.iter().filter_map(|f| f.created).collect();
@@ -325,6 +351,18 @@ const SHIPPED_PROGRAMS: &[&str] = &[
     "crash", "helper", "install", "launcher", "redist", "setup", "unins", "update",
 ];
 
+/// Is this a program whose name says neither the one that is scanned for, as `is_own` tells, nor a helper?
+pub(super) fn is_strange_program(path: &str, is_own: impl Fn(&str) -> bool) -> bool {
+    let name = path.rsplit('\\').next().unwrap_or_default();
+    ending(name) == "exe" && !is_helper(name) && !is_own(name)
+}
+
+/// Does the file name of a program say that it only helps another, such as its installer?
+pub(super) fn is_helper(name: &str) -> bool {
+    let stem = squash(name.rsplit_once('.').map_or(name, |(stem, _)| stem));
+    SHIPPED_PROGRAMS.iter().any(|h| stem.contains(h))
+}
+
 /// `look` with its program files only told. In a folder no entry proves to be the program's own a helper in a subfolder is no person's file, but a program whose name says neither this one, as `is_own` tells, nor a helper may be.
 pub(super) fn with_programs_told(
     mut look: InstallLook,
@@ -336,12 +374,7 @@ pub(super) fn with_programs_told(
     look.latest = changed_last(files, &look.persons);
     look.tools = files
         .iter()
-        .filter(|f| ending(&f.path) == "exe")
-        .filter(|f| {
-            let name = f.path.rsplit('\\').next().unwrap_or_default();
-            let stem = squash(&name[..name.len() - ".exe".len()]);
-            !SHIPPED_PROGRAMS.iter().any(|h| stem.contains(h)) && !is_own(name)
-        })
+        .filter(|f| is_strange_program(&f.path, &is_own))
         .map(|f| f.path.clone())
         .collect();
     look.latest_tool = changed_last(files, &look.tools);
@@ -439,6 +472,43 @@ pub(super) fn first_and_more<'a>(mut names: impl ExactSizeIterator<Item = &'a St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_a_data_folder_only_what_is_clearly_a_persons_counts() {
+        let named = |path: &str| {
+            let file = FileSeen {
+                path: path.to_string(),
+                size: 1,
+                created: None,
+                modified: None,
+            };
+            !clearly_a_persons(&[file]).persons.is_empty()
+        };
+        for path in [
+            "plan.odt",
+            r"Drafts\alps.JPG",
+            "house.dwg",
+            r"voice\memo.m4a",
+            "trip.mp4",
+            "letters.zip",
+        ] {
+            assert!(named(path), "{path}");
+        }
+        for path in [
+            "settings.json",
+            "library.db",
+            "notes.sqlite",
+            "state.dat",
+            "today.log",
+            "icon.png",
+            "tool.exe",
+            r"Cache\cover.jpg",
+            r"User\GPUCache\cover.jpg",
+            r"updates\next.zip",
+        ] {
+            assert!(!named(path), "{path}");
+        }
+    }
 
     #[test]
     fn only_what_is_made_anew_is_a_plain_name() {
@@ -544,6 +614,7 @@ mod tests {
             own,
             |stem| squash(stem) == "quillmark",
             on_day,
+            |_| false,
             earlier,
         )
     }

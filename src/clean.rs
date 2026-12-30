@@ -1430,7 +1430,7 @@ pub fn score_orphans(
                 reason,
                 proven_dead: false,
                 seen: Some(seen.clone()),
-                held,
+                held: Some(held),
             }
         })
         .collect()

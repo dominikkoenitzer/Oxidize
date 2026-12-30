@@ -614,6 +614,7 @@ mod tests {
         let base = crate::backup::TestDir::new("oxidize_again_by_name");
         let glide = base.join("Glide");
         fs::create_dir_all(&glide).unwrap();
+        fs::write(glide.join("Corvane Glide.exe"), "x").unwrap();
         let mut target = glide_target();
         target.registry = None;
         target.install_location = None;
