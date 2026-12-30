@@ -236,6 +236,13 @@ fn rank(
         let prog_tokens = significant_tokens(&program.display_name);
         if !prog_tokens.is_empty() {
             let folder_hit = dirs.iter().any(|d| {
+                // A folder inside the program's own install folder is named for a part of it, which may be another program's.
+                if install
+                    .as_ref()
+                    .is_some_and(|i| path_under(d, i) && !path_under(i, d))
+                {
+                    return false;
+                }
                 d.file_name()
                     .and_then(|s| s.to_str())
                     .map(|name| {
@@ -480,6 +487,39 @@ mod tests {
             // Only the order changes: both keep the score they had.
             assert!(matches.iter().all(|m| m.score == 1000), "{matches:?}");
         }
+    }
+
+    #[test]
+    fn a_word_of_the_folder_does_not_put_an_outer_program_ahead_of_the_nearer_one() {
+        let pf = crate::scanner::env_dir("ProgramFiles").unwrap();
+        let vendor = pf.join("Example Vendor");
+        let tool = vendor.join("Tool");
+        let exe = tool.join("tool.exe");
+        let ranked = |inner: &str| {
+            let programs = vec![
+                program("Tool Suite", Some(&vendor.to_string_lossy())),
+                program(inner, Some(&tool.to_string_lossy())),
+            ];
+            rank(
+                "tool",
+                std::slice::from_ref(&exe),
+                std::slice::from_ref(&tool),
+                &programs,
+            )
+        };
+        let matches = ranked("Ridge Helper");
+        let names: Vec<&str> = matches
+            .iter()
+            .map(|m| m.program.display_name.as_str())
+            .collect();
+        assert_eq!(names, ["Ridge Helper", "Tool Suite"]);
+        assert!(matches[0].score > matches[1].score);
+        // The program installed in the folder of that name keeps the word.
+        let matches = ranked("Ridge Tool");
+        assert_eq!(matches[0].program.display_name, "Ridge Tool");
+        assert!(matches[0]
+            .reason
+            .contains("folder name matches the program"));
     }
 
     /// `nearer_order` with folders as plain text, `\`-separated, compared case-sensitively.
