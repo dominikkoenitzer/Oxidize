@@ -1013,6 +1013,18 @@ pub struct Server {
     tool_router: ToolRouter<Self>,
 }
 
+/// An assistant gets one file and how many more, in the reason: a folder can hold thousands.
+fn leave_out_lists(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("own_files_list");
+            map.values_mut().for_each(leave_out_lists);
+        }
+        Value::Array(all) => all.iter_mut().for_each(leave_out_lists),
+        _ => {}
+    }
+}
+
 /// Run a tool off the protocol's thread: scans can take seconds and an
 /// uninstaller minutes. An error becomes a tool error the assistant reads.
 async fn blocking<F>(work: F) -> CallToolResult
@@ -1020,7 +1032,10 @@ where
     F: FnOnce() -> Result<Value> + Send + 'static,
 {
     match tokio::task::spawn_blocking(work).await {
-        Ok(Ok(value)) => CallToolResult::structured(value),
+        Ok(Ok(mut value)) => {
+            leave_out_lists(&mut value);
+            CallToolResult::structured(value)
+        }
         Ok(Err(e)) => CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
         Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("the tool stopped: {e}"))]),
     }
@@ -2360,6 +2375,13 @@ mod tests {
         let said = note(true);
         assert!(said.as_str().is_some_and(|s| s.contains(HOME)), "{said}");
         assert_eq!(note(false), Value::Null);
+    }
+
+    #[test]
+    fn an_assistant_gets_no_list_of_files() {
+        let mut out = json!({ "items": [{ "path": "x", "own_files_list": ["a", "b"] }] });
+        leave_out_lists(&mut out);
+        assert_eq!(out, json!({ "items": [{ "path": "x" }] }));
     }
 
     #[test]

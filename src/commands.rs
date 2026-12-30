@@ -744,6 +744,14 @@ fn own_files(b: &Planned, target: &Option<ScanTarget>) -> Option<String> {
         .and_then(|t| complete::own_files_line(t, &b.plan))
 }
 
+/// Each file the line `said` speaks of, for JSON: the line names one and how many more.
+fn own_files_list(target: Option<&ScanTarget>, said: &Option<String>) -> Vec<PathBuf> {
+    match (target, said) {
+        (Some(target), Some(_)) => scanner::own_files_in(target),
+        _ => Vec::new(),
+    }
+}
+
 /// Show the whole plan, ask once, then uninstall the programs and remove the
 /// Store apps one after another, each with its own leftover scan, removal
 /// and backup.
@@ -843,7 +851,7 @@ fn uninstall_batch(
                 .iter()
                 .zip(&targets)
                 .map(|(s, t)| match s {
-                    Step::Program(b) => json!({ "kind": "program", "program": b.program, "command": b.plan.display(), "own_files": own_files(b, t), "cancelled": true }),
+                    Step::Program(b) => json!({ "kind": "program", "program": b.program, "command": b.plan.display(), "own_files": own_files(b, t), "own_files_list": own_files_list(t.as_ref(), &own_files(b, t)), "cancelled": true }),
                     Step::Store(app) => json!({ "kind": "store", "program": app, "command": package_command(app), "cancelled": true }),
                 })
                 .collect();
@@ -1136,7 +1144,7 @@ fn uninstall_program(program: &Program, how: &How, levels: &LevelOpts, g: &Globa
     };
     if !g.dry_run && !g.confirm(question, true) {
         if g.json {
-            let json_out = json!({ "kind": "program", "program": program, "command": plan.display(), "own_files": own_files, "cancelled": true });
+            let json_out = json!({ "kind": "program", "program": program, "command": plan.display(), "own_files": own_files, "own_files_list": own_files_list(Some(&target), &own_files), "cancelled": true });
             println!("{}", serde_json::to_string_pretty(&json_out)?);
         } else {
             term::info("Cancelled.");
@@ -1461,11 +1469,13 @@ fn run_uninstall(
     let v = &out.verdict;
 
     let mut json_out = complete_json(program, plan, &out, level, g.dry_run);
-    json_out["own_files"] = json!(out
+    let own_files = out
         .vendor
         .runs()
         .then(|| complete::own_files_line(target, plan))
-        .flatten());
+        .flatten();
+    json_out["own_files_list"] = json!(own_files_list(Some(target), &own_files));
+    json_out["own_files"] = json!(own_files);
     let cancelled = out
         .removal
         .as_ref()
@@ -1944,7 +1954,8 @@ fn run_uninstall_keep(
     g: &Global,
 ) -> Result<ProgramRun> {
     let name = &program.display_name;
-    let mut json_out = json!({ "kind": "program", "program": program, "command": plan.display(), "own_files": complete::own_files_line(target, plan) });
+    let own_files = complete::own_files_line(target, plan);
+    let mut json_out = json!({ "kind": "program", "program": program, "command": plan.display(), "own_files": own_files, "own_files_list": own_files_list(Some(target), &own_files) });
 
     let mut gone = false;
     if g.dry_run {

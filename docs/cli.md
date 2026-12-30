@@ -208,7 +208,8 @@ it, so the plan in the terminal names the folder too. And it has `own_files`: a
 sentence when the program's own uninstaller runs in a folder that may hold
 files of your own, or null. It may delete them, and `--backup` does not cover
 that, so the terminal says it before the question too, with `--keep` and `-y`
-as well. For a program the run then still closes and
+as well. The sentence names one file and how many more; `own_files_list` has
+each of them, as it has on every folder in the list. For a program the run then still closes and
 ends what `would_close` and `would_end` name, stops before the uninstaller,
 and nothing in `would_remove` goes; the run looks at the list again all the
 same. With several names a batch

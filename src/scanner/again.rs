@@ -629,6 +629,7 @@ mod tests {
         let mut item = folder(&vendor.to_string_lossy());
         item.held = Some(Arc::new(Held {
             names: vendor_folder_strangers(&vendor, &target),
+            own_files: BTreeSet::new(),
             vendor_dirs: vec![vendor.clone()],
             install: true,
             looked: None,

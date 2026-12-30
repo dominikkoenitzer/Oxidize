@@ -1,6 +1,7 @@
 //! What a folder holds besides the program's own, by the names in it. Everything here reads only names and numbers, so each rule runs without Windows.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::rules::{is_version, GENERIC_PUBLISHER_WORDS};
@@ -157,10 +158,24 @@ impl InstallLook {
     pub fn reason(&self) -> Option<String> {
         self.stays_open.clone().or_else(|| {
             (!self.persons.is_empty()).then(|| {
-                let what = first_and_more(self.persons.iter());
+                let what = self.named().unwrap_or_default();
                 format!("the install folder holds {what}, which may be your own")
             })
         })
+    }
+
+    /// What a sentence names of a person's files: the one changed last, and how many more.
+    pub fn named(&self) -> Option<String> {
+        let one = self.latest.as_ref().or_else(|| self.persons.first())?;
+        Some(match self.persons.len() {
+            0 | 1 => one.clone(),
+            n => format!("{one} and {} more", n - 1),
+        })
+    }
+
+    /// A person's files by whole path, `dir` the folder looked into.
+    pub fn files_in<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
+        self.persons.iter().map(|f| dir.join(f))
     }
 
     /// All that speaks against taking the folder whole.

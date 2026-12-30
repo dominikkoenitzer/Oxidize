@@ -88,6 +88,7 @@ Enum values, exactly as printed:
 | `value_name` | string or null, set when the item is one registry value |
 | `name` | string or null: service name, task path or PATH entry text |
 | `protected` | string, left out unless the user's protected list keeps this file or folder: why, in one sentence. Such an item is never removed |
+| `own_files_list` | `[string]`, left out when empty: the full path of every file in the folder that may be the user's own. `reason` names one and how many more |
 
 ### ScanReport
 
@@ -145,6 +146,7 @@ An object:
 | `uninstaller_step` | whether the uninstaller runs: `{ "action": "run", "silent": bool, "reason" }` or `{ "action": "skip", "reason" }`. Reasons to run: `"Windows Installer product"`, `"installed for all users"`, `"no folder of its own is known"`, `"its folder is asked about and may stay"`, `"owns something machine-wide"`, `"where it is installed is not known"`, `"it is not in the folder its entry records"`, `"asked for"` (with `--use-uninstaller`). Reasons to skip: `"installed for this user only; Oxidize removes all of it"`, `"no longer registered"`. |
 | `not_there` | string or null: the program's own folder when it is missing on a connected drive. The user may have moved the program, so ask before you remove it |
 | `own_files` | string or null: what to tell the user when the program's own uninstaller runs in a folder that may hold files of their own. It may delete them, and no backup covers that. Read it to the user and let them move the files first |
+| `own_files_list` | `[string]`: the full path of every file `own_files` speaks of. Empty when it is null, and when it names no file |
 | `level` | the lowest confidence removed, see above |
 | `report` | ScanReport, what the removal works from. In a dry run, everything a scan finds as if the program were gone. |
 | `seconds` | number, how long the run took |

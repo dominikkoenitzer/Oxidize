@@ -274,6 +274,8 @@ impl LeftoverKind {
 pub struct Held {
     /// The names, below the folder, of what nobody vouches for. Empty when everything in it is known.
     pub names: BTreeSet<String>,
+    /// The files in it that may be a person's, by whole path.
+    pub own_files: BTreeSet<PathBuf>,
     /// The vendor's folders that were looked into.
     pub vendor_dirs: Vec<PathBuf>,
     /// Was the install folder looked into for a person's files?
@@ -287,6 +289,17 @@ impl Held {
     pub fn asks(&self) -> bool {
         !self.names.is_empty()
     }
+}
+
+fn holds_no_own_files(held: &Option<Arc<Held>>) -> bool {
+    held.as_ref().is_none_or(|h| h.own_files.is_empty())
+}
+
+fn own_files_of<S: serde::Serializer>(
+    held: &Option<Arc<Held>>,
+    to: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    to.collect_seq(held.iter().flat_map(|h| &h.own_files))
 }
 
 /// One leftover discovered by the scanner.
@@ -315,8 +328,12 @@ pub struct Leftover {
     /// one sentence. Such an item is shown, never removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protected: Option<String>,
-    /// Set for a folder whose content decides whether it goes whole: what the scan saw in it.
-    #[serde(skip)]
+    /// Set for a folder whose content decides whether it goes whole: what the scan saw in it. Written out are the files that may be a person's, each of them; the reason names one and how many more.
+    #[serde(
+        rename = "own_files_list",
+        serialize_with = "own_files_of",
+        skip_serializing_if = "holds_no_own_files"
+    )]
     pub held: Option<Arc<Held>>,
     /// What the list this item is on was made from, to ask once more right before it goes.
     #[serde(skip)]

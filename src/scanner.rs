@@ -1205,6 +1205,7 @@ fn vendor_folder_grade(
     };
     let held = Held {
         names,
+        own_files: BTreeSet::new(),
         vendor_dirs: vec![dir.to_path_buf()],
         install: false,
         looked: None,
@@ -1439,10 +1440,14 @@ fn ask_about_standing_folder(items: &mut [Leftover], target: &ScanTarget) {
         return;
     }
     let look = install_look(target);
+    let own_files: BTreeSet<PathBuf> = looked_into(target)
+        .map(|dir| look.files_in(dir).collect())
+        .unwrap_or_default();
     for (key, item) in around {
         let asked = item.held.as_ref().is_some_and(|h| h.asks());
         let mut held = item.held.as_deref().cloned().unwrap_or_default();
         held.names.extend(look.names());
+        held.own_files.extend(own_files.iter().cloned());
         held.install = true;
         item.held = Some(Arc::new(held));
         let Some(why) = look.reason() else { continue };
@@ -1473,6 +1478,7 @@ fn ask_about_each_folder(items: &mut [Leftover], target: &ScanTarget) {
         }
         let look = sure_look(&dir, target);
         held.names.extend(look.names());
+        held.own_files.extend(look.files_in(&dir));
         held.looked = Some(dir);
         item.held = Some(Arc::new(held));
         let Some(why) = look.reason() else { continue };
@@ -3896,11 +3902,15 @@ pub fn may_hold_own_files(target: &ScanTarget) -> Option<(PathBuf, Option<String
     let dir = looked_into(target)?;
     let look = install_look(target);
     look.reason()?;
-    let named = look.latest.as_ref().map(|file| match look.persons.len() {
-        0 | 1 => file.clone(),
-        n => format!("{file} and {} more", n - 1),
-    });
-    Some((dir.to_path_buf(), named))
+    Some((dir.to_path_buf(), look.named()))
+}
+
+/// Each file [`may_hold_own_files`] speaks of, by whole path.
+pub fn own_files_in(target: &ScanTarget) -> Vec<PathBuf> {
+    let Some(dir) = looked_into(target) else {
+        return Vec::new();
+    };
+    install_look(target).files_in(dir).collect()
 }
 
 /// Does the recorded install folder's name carry the program's whole name?
@@ -7980,6 +7990,31 @@ mod tests {
             assert!(why.contains(file), "{why}");
             fs::remove_file(loc.join(file)).unwrap();
         }
+    }
+
+    #[test]
+    fn a_reason_names_one_file_and_the_json_lists_each() {
+        let q = Quillmark::new("listed", &[]);
+        let (p, _) = no_folder_recorded(&q, "MsiExec.exe /X{6A1F0E52-0000-0000-0000-000000000000}");
+        let snap = installed_under(vec![q.base.to_path_buf()], vec![p.clone()]);
+        let item = |target: &ScanTarget| {
+            let found = scan_filesystem(target, &snap);
+            let item = found.into_iter().find(|l| Path::new(&l.path) == q.path(""));
+            serde_json::to_value(item.expect("the folder is listed")).unwrap()
+        };
+        let clean = build_target_with(&p, &snap);
+        assert!(item(&clean).get("own_files_list").is_none());
+        assert!(own_files_in(&clean).is_empty());
+        q.write("alps.jpg", 3);
+        q.write("plan.odt", 1);
+        q.write("zoo.jpg", 2);
+        let full = build_target_with(&p, &snap);
+        let json = item(&full);
+        let why = json["reason"].as_str().unwrap();
+        assert!(why.contains("plan.odt and 2 more"), "{why}");
+        let each = ["alps.jpg", "plan.odt", "zoo.jpg"].map(|f| q.path(f));
+        assert_eq!(json["own_files_list"], serde_json::json!(each));
+        assert_eq!(own_files_in(&full), each);
     }
 
     #[test]
