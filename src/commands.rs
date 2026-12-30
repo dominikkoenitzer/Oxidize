@@ -2509,6 +2509,9 @@ fn cmd_trace(args: &TraceArgs, g: &Global) -> Result<()> {
     let programs = registry::enumerate_installed_programs(true);
     let traced = hunter::trace(&args.query, &programs);
     let matches = &traced.matches;
+    if let Some(why) = hunter::untraced(&args.query, &traced) {
+        bail!(why);
+    }
 
     if g.json && !args.uninstall {
         println!("{}", serde_json::to_string_pretty(&trace_json(matches))?);

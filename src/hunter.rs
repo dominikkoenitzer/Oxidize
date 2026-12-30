@@ -66,8 +66,9 @@ fn running() -> Vec<Proc> {
 }
 
 /// Find the executable paths of the processes in `procs` whose name matches
-/// `query` (with or without a `.exe` suffix).
-fn find_process_exes(query: &str, procs: &[Proc]) -> Vec<PathBuf> {
+/// `query` (with or without a `.exe` suffix), and whether one of them runs
+/// from where it could not be read.
+fn find_process_exes(query: &str, procs: &[Proc]) -> (Vec<PathBuf>, bool) {
     let q = query.to_lowercase();
     let q_exe = if q.ends_with(".exe") {
         q.clone()
@@ -76,6 +77,7 @@ fn find_process_exes(query: &str, procs: &[Proc]) -> Vec<PathBuf> {
     };
 
     let mut out = Vec::new();
+    let mut hidden = false;
     for process in procs {
         let name = process.name.to_lowercase();
         let exe = process.exe.clone();
@@ -89,14 +91,14 @@ fn find_process_exes(query: &str, procs: &[Proc]) -> Vec<PathBuf> {
             || exe_base.as_deref() == Some(q_exe.as_str());
 
         if hit {
-            if let Some(exe) = exe {
-                if !out.contains(&exe) {
-                    out.push(exe);
-                }
+            match exe {
+                Some(exe) if !out.contains(&exe) => out.push(exe),
+                Some(_) => {}
+                None => hidden = true,
             }
         }
     }
-    out
+    (out, hidden)
 }
 
 fn dedup(paths: &mut Vec<PathBuf>) {
@@ -124,6 +126,8 @@ pub struct Traced {
     pub read: Read,
     /// A bare name read as a running process also names a file or folder in the current folder.
     pub here_too: bool,
+    /// A process of that name runs from where it could not be read, as an elevated one does for a user without administrator rights.
+    pub hidden: bool,
 }
 
 /// Trace `query` (an exe/folder path, or a process name) back to installed
@@ -150,6 +154,7 @@ fn trace_in(
 
     let raw = here.join(query);
     let mut here_too = false;
+    let mut hidden = false;
     let read = if looks_like_path(query) {
         if raw.exists() {
             seed_existing(&raw, &mut exe_paths, &mut dirs);
@@ -170,7 +175,9 @@ fn trace_in(
     } else {
         // Treat as a process / executable name and look it up among running
         // processes; a file or folder of that name here only when none runs.
-        for exe in find_process_exes(query, &procs()) {
+        let (exes, unread) = find_process_exes(query, &procs());
+        hidden = unread;
+        for exe in exes {
             if let Some(parent) = exe.parent() {
                 dirs.push(parent.to_path_buf());
             }
@@ -193,6 +200,7 @@ fn trace_in(
         matches: rank(query, &exe_paths, &dirs, programs),
         read,
         here_too,
+        hidden,
     }
 }
 
@@ -205,6 +213,15 @@ pub fn read_note(query: &str, traced: &Traced) -> Option<String> {
         Read::Here => Some("read as the file or folder here, not as a running process".to_string()),
         _ => None,
     }
+}
+
+/// Why `trace` names no program where an empty answer would say none is installed.
+pub fn untraced(query: &str, traced: &Traced) -> Option<String> {
+    (traced.matches.is_empty() && traced.hidden).then(|| {
+        format!(
+            "\"{query}\" is running, but its location could not be read; an administrator terminal can read it"
+        )
+    })
 }
 
 /// Seed the search from a file or folder that is on disk.
@@ -766,7 +783,7 @@ mod tests {
         let me = std::env::current_exe().unwrap();
         let stem = me.file_stem().unwrap().to_string_lossy().into_owned();
         for query in [stem.clone(), format!("{stem}.exe"), stem.to_uppercase()] {
-            let found = find_process_exes(&query, &running());
+            let (found, _) = find_process_exes(&query, &running());
             assert!(
                 found
                     .iter()
@@ -774,7 +791,9 @@ mod tests {
                 "{query}: {found:?}"
             );
         }
-        assert!(find_process_exes("no-such-process-at-all", &running()).is_empty());
+        assert!(find_process_exes("no-such-process-at-all", &running())
+            .0
+            .is_empty());
     }
 
     /// A made-up process.
@@ -835,6 +854,39 @@ mod tests {
         let traced = trace_in("steamline", &programs, &root, Vec::new);
         assert_eq!(traced.read, Read::Name);
         assert!(traced.matches.is_empty());
+    }
+
+    #[test]
+    fn a_process_that_runs_where_it_cannot_be_read_is_not_reported_as_nothing_installed() {
+        let root = crate::backup::TestDir::new("oxidize_trace_hidden_process_test");
+        let app = root.join("Apps").join("Agentry");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(root.join("agent.exe"), b"").unwrap();
+        let programs = vec![program("Agentry", Some(&app.to_string_lossy()))];
+        let said = r#""agent.exe" is running, but its location could not be read; an administrator terminal can read it"#;
+
+        // Elevated: its name is read, its executable is not.
+        let elevated = || vec![proc("agent.exe", None)];
+        let traced = trace_in("agent.exe", &programs, &app, elevated);
+        assert!(traced.matches.is_empty());
+        assert!(traced.hidden);
+        assert_eq!(untraced("agent.exe", &traced).as_deref(), Some(said));
+        // A file of that name here that belongs to nothing does not hide it.
+        let traced = trace_in("agent.exe", &programs, &root, elevated);
+        assert_eq!(traced.read, Read::Here);
+        assert_eq!(untraced("agent.exe", &traced).as_deref(), Some(said));
+
+        // A second copy whose location is read is traced; nothing is said of the other.
+        let exe = app.join("agent.exe");
+        let both = || vec![proc("agent.exe", None), proc("agent.exe", Some(&exe))];
+        let traced = trace_in("agent", &programs, &root, both);
+        assert_eq!(traced.matches[0].program.display_name, "Agentry");
+        assert_eq!(untraced("agent", &traced), None);
+
+        // Nothing of that name running: an empty answer, nothing to say.
+        let traced = trace_in("agent.exe", &programs, &app, Vec::new);
+        assert!(traced.matches.is_empty());
+        assert_eq!(untraced("agent.exe", &traced), None);
     }
 
     #[test]

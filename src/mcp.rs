@@ -50,7 +50,8 @@ pub trait Inspect: Send + Sync {
     fn target_by_name(&self, name: &str, publisher: Option<&str>) -> ScanTarget;
     fn scan(&self, target: &ScanTarget, installed: bool) -> ScanReport;
     fn orphans(&self, programs: &[Program]) -> OrphanReport;
-    fn trace(&self, query: &str, programs: &[Program]) -> Vec<HunterMatch>;
+    /// The programs behind a path or process, best first; an error where none can be named that may be installed.
+    fn trace(&self, query: &str, programs: &[Program]) -> Result<Vec<HunterMatch>>;
     fn backups(&self) -> Result<Vec<BackupInfo>>;
     fn backups_folder(&self) -> Option<PathBuf>;
     fn local_appdata(&self) -> Option<PathBuf>;
@@ -266,7 +267,7 @@ fn trace(m: &dyn Inspect, p: TraceParams) -> Result<Value> {
         anyhow::bail!("give a path or a process name; an empty one would match everything");
     }
     let programs = m.programs(true);
-    let matches = m.trace(&p.query, &programs);
+    let matches = m.trace(&p.query, &programs)?;
     Ok(json!({ "matches": commands::trace_json(&matches) }))
 }
 
@@ -1343,8 +1344,8 @@ mod tests {
                 machine_only: false,
             }
         }
-        fn trace(&self, query: &str, programs: &[Program]) -> Vec<HunterMatch> {
-            programs
+        fn trace(&self, query: &str, programs: &[Program]) -> Result<Vec<HunterMatch>> {
+            Ok(programs
                 .iter()
                 .filter(|p| query.contains(p.id()))
                 .map(|p| HunterMatch {
@@ -1352,7 +1353,7 @@ mod tests {
                     score: 90,
                     reason: "runs from its install folder".to_string(),
                 })
-                .collect()
+                .collect())
         }
         fn backups(&self) -> Result<Vec<BackupInfo>> {
             Ok(Vec::new())
