@@ -197,11 +197,11 @@
     }
   },
   "new": {
-    "version": "0.2.32",
+    "version": "0.2.33",
     "items": [
-      "Traces and the Recycle Bin say when a folder or a list could not be read.",
-      "An uninstaller that runs on its own no longer keeps Oxidize waiting without end.",
-      "An entry can be taken off the protected list with the keyboard."
+      "Restart as administrator keeps Dry run and backups as you ticked them.",
+      "While Dry run is on, the buttons that remove a program say Preview.",
+      "A restored service stays after the next restart of Windows."
     ]
   },
   "requirements": [

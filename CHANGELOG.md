@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.33, 2026-12-30
 
 - Restart as administrator keeps Dry run and Back up before deleting as they
   were ticked. Before, the new window had both off, so a removal meant as a
@@ -8,6 +8,11 @@
 - While Dry run is on, Remove completely and Run uninstaller say Preview.
 - In Clean up, ticking the row of removed programs' folders ticks the ones
   named like a removed program and shows the list. Before, it chose nothing.
+- A restored service no longer keeps a mark for deletion from its backup. With
+  it, Windows removed the service again at the next restart.
+- A service that Windows removes at the next restart is not restored before
+  that restart, and the restore says so.
+- A registry value comes back also when its whole key is gone.
 
 ## 0.2.32, 2026-12-30
 
