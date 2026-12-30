@@ -91,6 +91,29 @@ fn says_when_a_removal_is_permanent(skill: &str) -> bool {
         && rule(skill, 9).contains("`removal.permanent` is true there is no backup")
 }
 
+/// The step with this number of the task with this title.
+fn step<'a>(skill: &'a str, task: &str, number: usize) -> &'a str {
+    let task = skill.split(&format!("\n### {task}\n")).nth(1).unwrap();
+    let task = task.split("\n#").next().unwrap();
+    let start = format!("{number}. ");
+    task.lines()
+        .find(|l| l.starts_with(&start))
+        .unwrap_or_default()
+}
+
+/// The dry run of `restore` fails an item with `already exists` as the real run does, and the pages say so.
+fn says_the_dry_restore_finds_what_is_in_the_way(skill: &str, commands: &str) -> bool {
+    let restore = commands.split("\n## restore\n").nth(1).unwrap_or_default();
+    let restore = restore.split("\n## ").next().unwrap_or_default();
+    let dry = restore
+        .lines()
+        .find(|l| l.starts_with("- With `--dry-run`"))
+        .unwrap_or_default();
+    step(skill, "Undo a removal", 2).contains("`already exists`")
+        && dry.contains("`already exists`")
+        && !skill.contains("dry run does not catch")
+}
+
 #[test]
 fn every_task_shows_what_would_go_before_it_goes() {
     assert_eq!(without_preview(SKILL), Vec::<&str>::new());
@@ -270,4 +293,17 @@ fn clearing_no_backups_is_not_told_as_cancelled() {
     let told = sentence_of(&backups, "With `--json` and without `-y`");
     assert!(told.contains("no backup"), "{told}");
     assert!(told.contains("`\"cancelled\": false`"), "{told}");
+
+#[test]
+fn the_dry_restore_is_told_to_find_what_is_in_the_way() {
+    let commands = REFERENCES[0];
+    assert!(says_the_dry_restore_finds_what_is_in_the_way(
+        SKILL, commands
+    ));
+    let caught = "the dry run reports that too";
+    assert!(SKILL.contains(caught));
+    let skill = SKILL.replace(caught, "the dry run does not catch that");
+    assert!(!says_the_dry_restore_finds_what_is_in_the_way(
+        &skill, commands
+    ));
 }
