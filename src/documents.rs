@@ -29,7 +29,7 @@ pub(crate) struct Split {
 }
 
 /// Does `path` lie where programs keep their data: in the AppData of any account, or in ProgramData?
-fn in_data_folder(path: &Path) -> bool {
+pub(crate) fn in_data_folder(path: &Path) -> bool {
     let under = |p: &Path| {
         p.components()
             .any(|c| c.as_os_str().eq_ignore_ascii_case("AppData"))

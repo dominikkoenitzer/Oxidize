@@ -3,12 +3,12 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::scanner::again::Seen;
-use crate::scanner::content::InstallLook;
+use crate::scanner::content::{InstallLook, Shipped};
 
 /// Which registry hive an entry came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -278,6 +278,8 @@ pub struct Held {
     pub vendor_dirs: Vec<PathBuf>,
     /// Was the install folder looked into for a person's files?
     pub install: bool,
+    /// The folder itself, when it counted as sure and was looked into for them.
+    pub looked: Option<PathBuf>,
 }
 
 impl Held {
@@ -592,10 +594,12 @@ pub struct ScanTarget {
     pub install_date: Option<String>,
     /// The folders of the uninstaller and the icon the uninstall entry records.
     pub entry_folders: Vec<PathBuf>,
-    /// The folder the program stands in where `install_location` is not set, as none is recorded or the recorded one is shared or a person's. It proves nothing: it is only looked into for what a removal must not take unsaid.
+    /// The folder the program stands in where `install_location` is not set, as none is recorded or the recorded one is shared, a person's or everybody's, or where that one is gone. It proves nothing: it is only looked into for what a removal must not take unsaid.
     pub home: Option<PathBuf>,
     /// The first look into the install folder, before anything ran, for every copy of this target.
     pub(crate) first_look: Arc<OnceLock<InstallLook>>,
+    /// What any look knew as shipped with the program, by whole path in lower case: after the uninstaller nothing else tells it.
+    pub(crate) known: Arc<Mutex<Shipped>>,
     /// The look of the scan at hand.
     pub(crate) look: OnceLock<Arc<InstallLook>>,
     /// The names of other installed programs made of only some of this

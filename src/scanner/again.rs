@@ -352,6 +352,9 @@ fn holds_something_new(item: &Leftover, seen: &Seen) -> bool {
     if shown.install {
         names.extend(install_look(&target).names());
     }
+    if let Some(dir) = &shown.looked {
+        names.extend(sure_look(dir, &target).names());
+    }
     !names.is_subset(&shown.names)
 }
 
@@ -594,6 +597,28 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_found_by_name_that_got_a_persons_file_since_stays() {
+        let base = crate::backup::TestDir::new("oxidize_again_by_name");
+        let glide = base.join("Glide");
+        fs::create_dir_all(&glide).unwrap();
+        let mut target = glide_target();
+        target.registry = None;
+        target.install_location = None;
+        let mut item = folder(&glide.to_string_lossy());
+        item.held = Some(Arc::new(Held {
+            looked: Some(glide.clone()),
+            ..Held::default()
+        }));
+        let then = installed(&[], &[]);
+        item.seen = Some(Arc::new(Seen::of_scan(&target, then.clone())));
+        let items = [item];
+        let again = Again::new(&items, &|| Ok(then.clone())).unwrap();
+        assert!(!again.changed(&items[0]));
+        fs::write(glide.join("plan.odt"), "x").unwrap();
+        assert!(again.changed(&items[0]));
+    }
+
+    #[test]
     fn a_folder_that_got_something_new_stays() {
         let base = crate::backup::TestDir::new("oxidize_again_content");
         let vendor = base.join("Corvane");
@@ -606,6 +631,7 @@ mod tests {
             names: vendor_folder_strangers(&vendor, &target),
             vendor_dirs: vec![vendor.clone()],
             install: true,
+            looked: None,
         }));
         let then = installed(&[], &[]);
         item.seen = Some(Arc::new(Seen::of_scan(&target, then.clone())));

@@ -254,11 +254,24 @@ pub(crate) fn persons_files(
             look.persons.insert(f.path.clone());
         }
     }
-    look.latest = files
+    look.latest = changed_last(files, &look.persons);
+    look
+}
+
+/// The one of `names` that was changed last.
+fn changed_last(files: &[FileSeen], names: &BTreeSet<String>) -> Option<String> {
+    files
         .iter()
-        .filter(|f| look.persons.contains(&f.path))
+        .filter(|f| names.contains(&f.path))
         .max_by_key(|f| f.modified)
-        .map(|f| f.path.clone());
+        .map(|f| f.path.clone())
+}
+
+/// `look` without the program files in it. In a folder no entry proves to be the program's own a helper in a subfolder is no person's tool.
+pub(super) fn without_program_files(mut look: InstallLook, files: &[FileSeen]) -> InstallLook {
+    look.persons
+        .retain(|f| !PROGRAM_KINDS.contains(&ending(f).as_str()));
+    look.latest = changed_last(files, &look.persons);
     look
 }
 

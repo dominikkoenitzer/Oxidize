@@ -588,6 +588,22 @@ pub(crate) const HOW_IT_RUNS: &str = "Running copies of each program are closed 
     longer what the list showed stays, with the status changed. Nothing else is touched, except a \
     vendor folder or key the removal leaves empty.";
 
+/// What is said of a program's folder in the plan, or None.
+fn folder_note(
+    not_there: Option<&Path>,
+    vendor: &VendorStep,
+    target: &ScanTarget,
+    uninstaller: &UninstallPlan,
+) -> Option<String> {
+    let own_files = || complete::own_files_line(target, uninstaller);
+    let lines = [
+        not_there.map(complete::not_there_line),
+        vendor.runs().then(own_files).flatten(),
+    ];
+    let lines: Vec<String> = lines.into_iter().flatten().collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
 fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
     let reach = crate::reach::Reach::now();
     let steps: Vec<Value> = plan
@@ -614,13 +630,7 @@ fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
                     // Why the uninstaller would not start, as the command line's dry run says it.
                     "would_stop": would_stop,
                     // It may have been moved by hand, or its uninstaller may take a person's files; said before anything goes.
-                    "note": not_there
-                        .as_deref()
-                        .map(complete::not_there_line)
-                        .or_else(|| {
-                            let runs = vendor.runs();
-                            runs.then(|| complete::own_files_line(target, uninstaller))?
-                        }),
+                    "note": folder_note(not_there.as_deref(), vendor, target, uninstaller),
                 }),
                 PlanStep::Store {
                     app, would_stop, ..

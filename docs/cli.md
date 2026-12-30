@@ -84,7 +84,9 @@ Medium too, with the reason beside it:
 - an install folder that may hold files of your own: documents, pictures, films
   or sound, or anything that neither came with the program nor is of a kind
   programs write for themselves. One among your own files, such as in Documents,
-  is never High.
+  is never High. The folder of a program that is already gone is looked into in
+  the same way; nothing tells there what came with the program, so more of them
+  are Medium.
 - a vendor's folder with something in it that is not known to be the program's.
 - a place all accounts share, when what another person installed on this PC
   cannot be read. Windows shows that only while they are signed in, and only to

@@ -236,10 +236,10 @@ pub fn vendor_step(
                 .is_some_and(|own| !scanner::is_asked_about(own, footprint))
                 || high_dirs.any(|l| system::path_under(loc, Path::new(&l.path)))
         }
-        // A settings folder that goes says nothing of the program's own that would stay.
-        None => high_dirs.next().is_some() && !asked,
+        None => high_dirs.next().is_some(),
     };
-    if !has_folder {
+    // Another folder that goes says nothing of the program's own that would stay.
+    if !has_folder || asked {
         return run(if asked {
             "its folder is asked about and may stay"
         } else {

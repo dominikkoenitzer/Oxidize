@@ -387,13 +387,17 @@ fn scan_program(program: &Program) -> (ScanReport, Option<String>) {
     (scanner::scan_with(&target, installed, &snap), note)
 }
 
-/// What is said of the program's folder before anything goes: that it is not there, or that its uninstaller may delete a person's files in it. A program with no uninstaller has a list of its own.
+/// What is said of the program's folder before anything goes: that it is not there, and that its uninstaller may delete a person's files. A program with no uninstaller has a list of its own.
 fn folder_note(program: &Program, target: &ScanTarget) -> Option<String> {
     let there = |dir: &Path| !oxidize::system::is_missing(dir);
     let plan = uninstall::plan_or_none(program, false).ok()?;
-    complete::not_there(program, target, &plan, &there)
-        .map(|dir| complete::not_there_line(&dir))
-        .or_else(|| complete::own_files_line(target, &plan))
+    let gone = complete::not_there(program, target, &plan, &there);
+    let lines = [
+        gone.map(|dir| complete::not_there_line(&dir)),
+        complete::own_files_line(target, &plan),
+    ];
+    let lines: Vec<String> = lines.into_iter().flatten().collect();
+    (!lines.is_empty()).then(|| lines.join("\n\n"))
 }
 
 /// The same, read now; for the uninstaller alone only what it may delete.
