@@ -1083,7 +1083,7 @@ fn print_batch_summary(runs: &[ProgramRun], untouched: &[&Step], dry_run: bool) 
         .iter()
         .any(|r| r.removal.as_ref().is_some_and(|o| o.backup_name.is_some()))
     {
-        println!("{}", term::dim("Undo one: oxidize restore <backup>"));
+        println!("{}", term::dim("Undo one: oxidize restore \"<backup>\""));
     }
 }
 
@@ -2724,15 +2724,17 @@ fn cmd_backups(args: &BackupsArgs, g: &Global) -> Result<()> {
         println!("{}", backup_line(b, name_w));
     }
     println!();
-    println!(
-        "{}",
-        term::dim(&format!(
-            "{} in {}. Undo one: oxidize restore <name>",
-            all.len(),
-            backup::backups_base()?.display()
-        ))
-    );
+    let footer = backups_footer(all.len(), &backup::backups_base()?);
+    println!("{}", term::dim(&footer));
     Ok(())
+}
+
+/// The line under `backups`, with the restore command quoted as a name with spaces needs.
+fn backups_footer(count: usize, base: &Path) -> String {
+    format!(
+        "{count} in {}. Undo one: oxidize restore \"<name>\"",
+        base.display()
+    )
 }
 
 /// One line of `backups`. One that cannot be read says so and never counts 0 items.
@@ -5109,6 +5111,27 @@ mod tests {
             high.starts_with("Remove the high-confidence items:"),
             "{high}"
         );
+    }
+
+    #[test]
+    fn the_restore_command_under_the_backups_takes_a_name_with_spaces_and_brackets() {
+        let footer = backups_footer(2, Path::new(r"C:\Users\me\AppData\Local\Oxidize\Backups"));
+        let (_, command) = footer.split_once("Undo one: ").unwrap();
+        let command = command.replace("<name>", "Example Player [x64] (1)");
+        // Split as a shell does: at spaces outside double quotes.
+        let (mut argv, mut word, mut quoted) = (Vec::new(), String::new(), false);
+        for c in command.chars() {
+            match c {
+                '"' => quoted = !quoted,
+                ' ' if !quoted => argv.push(std::mem::take(&mut word)),
+                c => word.push(c),
+            }
+        }
+        argv.push(word);
+        match Cli::try_parse_from(&argv).map(|cli| cli.command) {
+            Ok(Commands::Restore(args)) => assert_eq!(args.name, "Example Player [x64] (1)"),
+            other => panic!("{argv:?} gives {other:?}"),
+        }
     }
 
     fn outcome(dry_run: bool) -> complete::Outcome {
