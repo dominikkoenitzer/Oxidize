@@ -193,12 +193,10 @@ fn orphans_alone_is_told_to_take_no_folder() {
         ("commands.md", REFERENCES[0]),
     ];
     for (place, text) in places {
-        let told = sentence_of(text, "`--orphans` takes");
+        // --level medium takes them as well, so only the flag alone takes none.
+        assert!(!text.contains("`--orphans` takes"), "{place}");
+        let told = sentence_of(text, "`--orphans` alone takes no folder");
         assert!(!told.contains("high-confidence"), "{place}: {told}");
-        assert!(
-            told.contains("no folder without `--medium` or `--all`"),
-            "{place}: {told}"
-        );
     }
 }
 

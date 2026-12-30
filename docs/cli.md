@@ -16,7 +16,7 @@ already gone; while it is still installed, use `oxidize uninstall`.
 
 `oxidize clean` only shows what it would clean; `--yes` cleans it. Without a
 category flag it takes the safe set, with one or more it takes exactly those.
-`--orphans` takes no folder without `--medium` or `--all`, which widen it as
+`--orphans` alone takes no folder; `--medium` and `--all` widen it as
 for leftovers; a removed program's folder is found by its name alone, so it is
 Medium. `--elevate` brings back the elevated run's output, because
 `clean` never asks a question.
