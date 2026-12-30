@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.34, 2026-12-30
+
+- In Clean up, ticking the row of removed programs' folders shows their list
+  also while the protected folders are open. In 0.2.33 the tick chose folders
+  for deletion and the protected folders stayed in front of them.
+
 ## 0.2.33, 2026-12-30
 
 - Restart as administrator keeps Dry run and Back up before deleting as they
