@@ -208,6 +208,14 @@ pub fn expand_env_vars(s: &str) -> String {
 /// original command. A quoted program ends at its closing quote, and its
 /// arguments follow the ordinary rules.
 pub fn split_uninstall_command(cmd: &str) -> Vec<String> {
+    let (exe, rest) = uninstall_program(cmd);
+    let mut argv = vec![exe];
+    argv.extend(split_command_line(rest));
+    argv
+}
+
+/// The program of an uninstall line, and the arguments after it as the line wrote them.
+pub fn uninstall_program(cmd: &str) -> (String, &str) {
     let trimmed = cmd.trim();
     if let Some(quoted) = trimmed.strip_prefix('"') {
         // Windows ends a quoted program at the next quote, and its arguments start right after it.
@@ -219,18 +227,14 @@ pub fn split_uninstall_command(cmd: &str) -> Vec<String> {
                 rest = after.strip_prefix('"').unwrap_or(after);
             }
         }
-        let mut argv = vec![exe.to_string()];
-        argv.extend(split_command_line(rest));
-        return argv;
+        return (exe.to_string(), rest.trim_start_matches([' ', '\t']));
     }
     if let Some(i) = program_prefix_end(trimmed) {
         let (exe, rest) = trimmed.split_at(i);
-        let mut argv = vec![exe.to_string()];
-        argv.extend(split_command_line(rest));
-        return argv;
+        return (exe.to_string(), rest.trim_start_matches([' ', '\t']));
     }
     // Where the program ends is unknown: the line stays whole, names no file and is reported missing.
-    vec![trimmed.to_string()]
+    (trimmed.to_string(), "")
 }
 
 /// Where the program ends in an unquoted command line, `None` when unknown; every caller splits through here.

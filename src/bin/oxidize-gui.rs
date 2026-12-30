@@ -6896,6 +6896,7 @@ mod tests {
     fn a_missing_uninstaller_is_named_in_one_plain_sentence() {
         let plan = uninstall::UninstallPlan {
             argv: vec![r"C:\oxidize-test-gone\no-such-uninstaller.exe".to_string()],
+            raw_args: None,
             quoted: true,
             is_msi: false,
             source: "UninstallString".to_string(),
