@@ -49,7 +49,7 @@ impl Inspect for ThisPc {
 
     fn trace(&self, query: &str, programs: &[Program]) -> Result<Vec<HunterMatch>> {
         let traced = hunter::trace(query, programs);
-        match hunter::untraced(query, &traced) {
+        match hunter::untraced(query, &traced, || self.store_apps().unwrap_or_default()) {
             Some(why) => anyhow::bail!(why),
             None => Ok(traced.matches),
         }

@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::model::Program;
+use crate::model::{Package, Program};
 use crate::system::path_under;
 use crate::util::{self, normalize, significant_tokens};
 
@@ -128,6 +128,9 @@ pub struct Traced {
     pub here_too: bool,
     /// A process of that name runs from where it could not be read, as an elevated one does for a user without administrator rights.
     pub hidden: bool,
+    /// The executables and folders read.
+    exes: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
 }
 
 /// Trace `query` (an exe/folder path, or a process name) back to installed
@@ -201,6 +204,8 @@ fn trace_in(
         read,
         here_too,
         hidden,
+        exes: exe_paths,
+        dirs,
     }
 }
 
@@ -215,12 +220,39 @@ pub fn read_note(query: &str, traced: &Traced) -> Option<String> {
     }
 }
 
-/// Why `trace` names no program where an empty answer would say none is installed.
-pub fn untraced(query: &str, traced: &Traced) -> Option<String> {
+/// Why `trace` names no program where an empty answer would say none is installed, or where its best is only a name that matches: a Store app holds what it read, of the `apps` read only then, or a process of that name could not be read.
+pub fn untraced(
+    query: &str,
+    traced: &Traced,
+    apps: impl FnOnce() -> Vec<Package>,
+) -> Option<String> {
+    let held = traced.matches.first().is_some_and(|m| m.score >= 500);
+    if !held && !(traced.exes.is_empty() && traced.dirs.is_empty()) {
+        if let Some(app) = store_app(traced, &apps()) {
+            return Some(format!(
+                "\"{query}\" belongs to the Store app {}, and trace does not trace Store apps. Find it with: oxidize list --store",
+                app.display_name
+            ));
+        }
+    }
     (traced.matches.is_empty() && traced.hidden).then(|| {
         format!(
             "\"{query}\" is running, but its location could not be read; an administrator terminal can read it"
         )
+    })
+}
+
+/// The Store app whose own folder holds the executables `trace` read, or the folders when there are none.
+fn store_app<'a>(traced: &Traced, apps: &'a [Package]) -> Option<&'a Package> {
+    let read = if traced.exes.is_empty() {
+        &traced.dirs
+    } else {
+        &traced.exes
+    };
+    apps.iter().find(|app| {
+        crate::complete::app_dirs(app)
+            .iter()
+            .any(|d| read.iter().any(|p| path_under(p, d)))
     })
 }
 
@@ -870,23 +902,94 @@ mod tests {
         let traced = trace_in("agent.exe", &programs, &app, elevated);
         assert!(traced.matches.is_empty());
         assert!(traced.hidden);
-        assert_eq!(untraced("agent.exe", &traced).as_deref(), Some(said));
+        assert_eq!(
+            untraced("agent.exe", &traced, Vec::new).as_deref(),
+            Some(said)
+        );
         // A file of that name here that belongs to nothing does not hide it.
         let traced = trace_in("agent.exe", &programs, &root, elevated);
         assert_eq!(traced.read, Read::Here);
-        assert_eq!(untraced("agent.exe", &traced).as_deref(), Some(said));
+        assert_eq!(
+            untraced("agent.exe", &traced, Vec::new).as_deref(),
+            Some(said)
+        );
 
         // A second copy whose location is read is traced; nothing is said of the other.
         let exe = app.join("agent.exe");
         let both = || vec![proc("agent.exe", None), proc("agent.exe", Some(&exe))];
         let traced = trace_in("agent", &programs, &root, both);
         assert_eq!(traced.matches[0].program.display_name, "Agentry");
-        assert_eq!(untraced("agent", &traced), None);
+        assert_eq!(untraced("agent", &traced, Vec::new), None);
 
         // Nothing of that name running: an empty answer, nothing to say.
         let traced = trace_in("agent.exe", &programs, &app, Vec::new);
         assert!(traced.matches.is_empty());
-        assert_eq!(untraced("agent.exe", &traced), None);
+        assert_eq!(untraced("agent.exe", &traced, Vec::new), None);
+    }
+
+    #[test]
+    fn an_executable_of_a_store_app_is_named_as_one_and_not_as_nothing_or_a_name_that_matches() {
+        let root = crate::backup::TestDir::new("oxidize_trace_store_app_test");
+        let folder = root
+            .join("WindowsApps")
+            .join("Vendor.Notepadder_2.1.0.0_x64__8abc");
+        std::fs::create_dir_all(&folder).unwrap();
+        let exe = folder.join("notepadder.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let app = Package {
+            family_name: "Vendor.Notepadder_8abc".into(),
+            full_name: "Vendor.Notepadder_2.1.0.0_x64__8abc".into(),
+            name: "Vendor.Notepadder".into(),
+            display_name: "Notepadder".into(),
+            publisher: Some("Example Vendor".into()),
+            version: "2.1.0.0".into(),
+            signature: crate::model::SignatureKind::Store,
+            is_framework: false,
+            is_resource: false,
+            is_bundle: false,
+            is_sparse: false,
+            program_gone: None,
+            installed_path: Some(folder.to_string_lossy().into_owned()),
+            installed_date: None,
+            dependencies: Vec::new(),
+        };
+        let apps = || vec![app.clone()];
+        let said = |q: &str| {
+            format!("\"{q}\" belongs to the Store app Notepadder, and trace does not trace Store apps. Find it with: oxidize list --store")
+        };
+        let query = exe.to_string_lossy().into_owned();
+
+        // No program at all, and one that shares only a word of the folder's name.
+        for programs in [Vec::new(), vec![program("Notepadder Sync", None)]] {
+            let traced = trace_in(&query, &programs, &root, Vec::new);
+            assert!(traced.matches.iter().all(|m| m.score < 500));
+            assert_eq!(
+                untraced(&query, &traced, apps).as_deref(),
+                Some(said(&query).as_str())
+            );
+        }
+        // Its folder, and its running process by name.
+        let dir = folder.to_string_lossy().into_owned();
+        let traced = trace_in(&dir, &[], &root, Vec::new);
+        assert_eq!(untraced(&dir, &traced, apps), Some(said(&dir)));
+        let running = || vec![proc("notepadder.exe", Some(&exe))];
+        let traced = trace_in("notepadder", &[], &root, running);
+        assert_eq!(
+            untraced("notepadder", &traced, apps),
+            Some(said("notepadder"))
+        );
+
+        // A program whose install folder holds it is named as before.
+        let owner = vec![program("Notepadder Desktop", Some(&dir))];
+        let traced = trace_in(&query, &owner, &root, Vec::new);
+        assert_eq!(traced.matches[0].program.display_name, "Notepadder Desktop");
+        assert_eq!(untraced(&query, &traced, apps), None);
+        // Outside the app's folder, or with no apps listed, nothing is said.
+        let other = root.join("notepadder.exe").to_string_lossy().into_owned();
+        let traced = trace_in(&other, &[], &root, Vec::new);
+        assert_eq!(untraced(&other, &traced, apps), None);
+        let traced = trace_in(&query, &[], &root, Vec::new);
+        assert_eq!(untraced(&query, &traced, Vec::new), None);
     }
 
     #[test]

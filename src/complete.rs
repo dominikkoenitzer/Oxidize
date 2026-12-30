@@ -125,8 +125,12 @@ pub fn processes_in(running: &[Running], dirs: &[PathBuf], own_pid: u32) -> Vec<
 /// named after the package counts, so a sparse package pointing at a
 /// program's folder, or a protected folder, never picks anything.
 pub fn app_processes(running: &[Running], app: &Package, own_pid: u32) -> Vec<Running> {
-    let dirs: Vec<PathBuf> = app
-        .installed_path
+    processes_in(running, &app_dirs(app), own_pid)
+}
+
+/// A Store app's own install folder, when it is named after the package and not protected.
+pub fn app_dirs(app: &Package) -> Vec<PathBuf> {
+    app.installed_path
         .iter()
         .map(PathBuf::from)
         .filter(|d| {
@@ -136,8 +140,7 @@ pub fn app_processes(running: &[Running], app: &Package, own_pid: u32) -> Vec<Ru
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.to_lowercase().starts_with(&app.name.to_lowercase()))
         })
-        .collect();
-    processes_in(running, &dirs, own_pid)
+        .collect()
 }
 
 /// The processes a confirmed removal may end: those running from the
