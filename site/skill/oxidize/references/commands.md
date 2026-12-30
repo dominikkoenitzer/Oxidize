@@ -9,7 +9,7 @@ These work with every command, before or after it.
 | flag | effect |
 |---|---|
 | `--dry-run` | Show what would happen, change nothing. No question is asked. |
-| `-y`, `--yes` | Answer yes to every question but the one about the user's own documents, which stay. |
+| `-y`, `--yes` | Answer yes to every question but three, which stay no: the one about the user's own documents, the one about the list a failed uninstaller leaves, and whether `restore` writes over a value, key or task that is different now. |
 | `--json` | Print one JSON document on stdout instead of text. Never asks; without `-y` every question counts as no. |
 | `--no-color` | Plain text without colour. `--json` implies it. |
 | `--backup` | Keep a backup of what is removed, so `restore` can put it back. Without it, removals are permanent. |

@@ -114,7 +114,7 @@ one flag: `--level high`, `--level medium` or `--level low`.
 | flag | |
 |---|---|
 | `--dry-run` | show what would happen, change nothing |
-| `-y`, `--yes` | answer yes to every prompt but the one about your own documents, which stay |
+| `-y`, `--yes` | answer yes to every prompt but three, which stay no: your own documents, the list a failed uninstaller leaves, and whether `restore` writes over what is different now |
 | `--json` | machine-readable output |
 | `--no-color` | plain output without colour |
 | `--elevate` | relaunch as administrator |

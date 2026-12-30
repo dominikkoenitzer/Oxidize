@@ -1,5 +1,5 @@
 // What the assistant skill on the download page tells an assistant to run, held against its own safety rules.
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use oxidize::cli::Cli;
 
 const SKILL: &str = include_str!("../site/skill/oxidize/SKILL.md");
@@ -139,4 +139,31 @@ fn the_program_keeps_a_backup_only_when_asked_as_the_skill_says() {
     };
     assert!(!asked(&["-y", "--json"]));
     assert!(asked(&["-y", "--json", "--backup"]));
+}
+
+const CLI_DOC: &str = include_str!("../docs/cli.md");
+
+/// The line of `text` that starts with `start`.
+fn line_of<'a>(text: &'a str, start: &str) -> &'a str {
+    let found = text.lines().find(|l| l.starts_with(start));
+    found.unwrap_or_else(|| panic!("no line starts with {start}"))
+}
+
+#[test]
+fn yes_is_told_with_the_questions_it_leaves_unanswered() {
+    let yes = Cli::command();
+    let yes = yes.get_arguments().find(|a| a.get_id() == "yes").unwrap();
+    let help = yes.get_help().unwrap().to_string();
+    let told = [
+        ("--help", help.as_str()),
+        ("commands.md", line_of(REFERENCES[0], "| `-y`, `--yes` |")),
+        ("docs/cli.md", line_of(CLI_DOC, "| `-y`, `--yes` |")),
+        ("SKILL.md", line_of(SKILL, "- `-y` answers yes")),
+    ];
+    // Neither a failed uninstaller's list nor a restore over what differs is answered by -y.
+    for (place, text) in told {
+        for word in ["documents", "failed uninstaller", "restore"] {
+            assert!(text.contains(word), "{place} leaves out {word}: {text}");
+        }
+    }
 }
