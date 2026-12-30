@@ -290,6 +290,13 @@ impl TraceFinding {
         self.count > 0 || self.bytes > 0 || (!self.count_known && self.trace == Trace::Clipboard)
     }
 
+    /// Whether a finished clearing took anything: a count, a size, or a clipboard history Windows would not count but cleared.
+    pub fn went(&self) -> bool {
+        self.count > 0
+            || self.bytes > 0
+            || (!self.count_known && self.trace == Trace::Clipboard && !self.failed())
+    }
+
     /// Something could not be cleared.
     pub fn failed(&self) -> bool {
         self.kept.iter().any(|k| {

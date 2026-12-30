@@ -979,13 +979,17 @@ impl OxidizeApp {
     fn on_traces_cleared(&mut self, results: Vec<clean::traces::TraceFinding>) {
         self.job_done();
         for f in &results {
-            let what = if f.count_known {
-                f.detail()
+            let title = f.trace.title();
+            // "cleared" only where something went, as the terminal says "nothing found" otherwise.
+            self.log.push(if !f.went() {
+                format!("{title}: {}", slate::nothing_text(f))
+            } else if f.count_known && f.count > 0 {
+                format!("{title}: {} cleared", f.detail())
+            } else if f.bytes > 0 {
+                format!("{title}: {} cleared", util::human_size(f.bytes))
             } else {
-                util::human_size(f.bytes)
-            };
-            self.log
-                .push(format!("{}: {what} cleared", f.trace.title()));
+                format!("{title}: cleared")
+            });
             if let Some(stays) = clean::stays_text(&f.kept) {
                 self.log.push(format!("  {stays}"));
             }
@@ -5533,6 +5537,71 @@ mod tests {
         app.tx.send(Msg::TracesCleared(vec![found])).unwrap();
         app.drain_messages(&ctx);
         assert_eq!(app.status, "1 usage trace cleared.");
+    }
+
+    #[test]
+    fn a_trace_nothing_went_from_is_not_said_to_be_cleared() {
+        use clean::traces::{Trace, TraceFinding};
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let mut thumbs = TraceFinding::new(Trace::Thumbnails);
+        thumbs.count_known = false;
+        thumbs.kept.push(clean::Kept {
+            reason: clean::KeptReason::Protected,
+            count: 2,
+            bytes: 4096,
+        });
+        let mut recent = TraceFinding::new(Trace::RecentItems);
+        recent.count = 3;
+        recent.bytes = 300;
+        let run = TraceFinding::new(Trace::RunHistory);
+        let mut counts = TraceFinding::new(Trace::LaunchCounts);
+        counts.bytes = 72;
+        let mut lists = TraceFinding::new(Trace::JumpLists);
+        lists.kept.push(clean::Kept {
+            reason: clean::KeptReason::InUse,
+            count: 2,
+            bytes: 200,
+        });
+        app.jobs = 1;
+        app.tx
+            .send(Msg::TracesCleared(vec![recent, thumbs, run, counts, lists]))
+            .unwrap();
+        app.drain_messages(&ctx);
+        assert!(
+            app.log.iter().all(|l| !l.contains(": 0 B")),
+            "{:?}",
+            app.log
+        );
+        assert!(
+            app.log
+                .contains(&"Thumbnail cache: nothing found".to_string()),
+            "{:?}",
+            app.log
+        );
+        assert!(
+            app.log.contains(&"Run history: nothing found".to_string()),
+            "{:?}",
+            app.log
+        );
+        assert!(
+            app.log
+                .contains(&"Recent items: 3 shortcuts cleared".to_string()),
+            "{:?}",
+            app.log
+        );
+        assert!(
+            app.log
+                .contains(&"Program launch counts: 72 B cleared".to_string()),
+            "{:?}",
+            app.log
+        );
+        assert!(
+            app.log.contains(&"Jump lists: not cleared".to_string()),
+            "{:?}",
+            app.log
+        );
+        assert_eq!(app.status, "3 usage traces cleared.");
     }
 
     fn example_program() -> Program {
