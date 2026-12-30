@@ -592,6 +592,8 @@ pub struct ScanTarget {
     pub install_date: Option<String>,
     /// The folders of the uninstaller and the icon the uninstall entry records.
     pub entry_folders: Vec<PathBuf>,
+    /// The folder the program stands in where `install_location` is not set, as none is recorded or the recorded one is shared or a person's. It proves nothing: it is only looked into for what a removal must not take unsaid.
+    pub home: Option<PathBuf>,
     /// The first look into the install folder, before anything ran, for every copy of this target.
     pub(crate) first_look: Arc<OnceLock<InstallLook>>,
     /// The look of the scan at hand.

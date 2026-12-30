@@ -602,6 +602,7 @@ fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
                     vendor,
                     would_stop,
                     not_there,
+                    target,
                     ..
                 } => json!({
                     "kind": "program",
@@ -612,8 +613,14 @@ fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
                     "uninstaller_step": vendor,
                     // Why the uninstaller would not start, as the command line's dry run says it.
                     "would_stop": would_stop,
-                    // It may have been moved by hand; said before anything goes.
-                    "note": not_there.as_deref().map(complete::not_there_line),
+                    // It may have been moved by hand, or its uninstaller may take a person's files; said before anything goes.
+                    "note": not_there
+                        .as_deref()
+                        .map(complete::not_there_line)
+                        .or_else(|| {
+                            let runs = vendor.runs();
+                            runs.then(|| complete::own_files_line(target, uninstaller))?
+                        }),
                 }),
                 PlanStep::Store {
                     app, would_stop, ..
@@ -2343,6 +2350,31 @@ mod tests {
         let said = note(true);
         assert!(said.as_str().is_some_and(|s| s.contains(HOME)), "{said}");
         assert_eq!(note(false), Value::Null);
+    }
+
+    #[test]
+    fn a_plan_says_that_the_uninstaller_may_delete_a_persons_files() {
+        let base = crate::backup::TestDir::new("oxidize_plan_own_files");
+        let home = base.join("Example Player");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("player.exe"), "x").unwrap();
+        let asked = serde_json::from_value(json!({ "programs": ["Example Player"] })).unwrap();
+        let note = || {
+            let mut pc = pc();
+            let p = &mut pc.programs[0];
+            p.source.hive = Hive::LocalMachine;
+            p.uninstall_string = Some(format!(r#""{}\uninstall.exe" /S"#, home.display()));
+            p.quiet_uninstall_string = None;
+            p.install_location = Some(home.display().to_string());
+            let plan = make_plan(&pc, &asked).unwrap();
+            plan_json("1", &plan, &pc)["steps"][0]["note"].clone()
+        };
+        assert_eq!(note(), Value::Null);
+        std::fs::write(home.join("plan.odt"), "x").unwrap();
+        let said = note();
+        let said = said.as_str().unwrap_or_default();
+        assert!(said.contains("such as plan.odt"), "{said}");
+        assert!(said.contains(&home.display().to_string()), "{said}");
     }
 
     #[test]

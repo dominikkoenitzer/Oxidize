@@ -147,6 +147,8 @@ pub(crate) struct InstallLook {
     pub persons: BTreeSet<String>,
     /// Why the folder is asked about whatever is in it, in the words of the reason.
     pub stays_open: Option<String>,
+    /// The one of `persons` that was changed last: a manual that came with the program is older than what a person made.
+    pub latest: Option<String>,
     pub shipped: Shipped,
 }
 
@@ -170,6 +172,7 @@ impl InstallLook {
     pub fn with_earlier(mut self, earlier: &InstallLook) -> InstallLook {
         self.persons.extend(earlier.persons.iter().cloned());
         self.stays_open = self.stays_open.or_else(|| earlier.stays_open.clone());
+        self.latest = self.latest.or_else(|| earlier.latest.clone());
         self.shipped
             .extend(earlier.shipped.iter().map(|(k, v)| (k.clone(), *v)));
         self
@@ -251,6 +254,11 @@ pub(crate) fn persons_files(
             look.persons.insert(f.path.clone());
         }
     }
+    look.latest = files
+        .iter()
+        .filter(|f| look.persons.contains(&f.path))
+        .max_by_key(|f| f.modified)
+        .map(|f| f.path.clone());
     look
 }
 

@@ -202,7 +202,11 @@ those as well. A dry run also has `would_stop`, for a program and for a Store
 app: why the protected list would stop the run before the uninstaller or the
 app's removal starts, or null. A program also has `not_there`: its own folder
 when that is missing on a drive that is connected, or null. You may have moved
-it, so the plan in the terminal names the folder too. For a program the run then still closes and
+it, so the plan in the terminal names the folder too. And it has `own_files`: a
+sentence when the program's own uninstaller runs in a folder that may hold
+files of your own, or null. It may delete them, and `--backup` does not cover
+that, so the terminal says it before the question too, with `--keep` and `-y`
+as well. For a program the run then still closes and
 ends what `would_close` and `would_end` name, stops before the uninstaller,
 and nothing in `would_remove` goes; the run looks at the list again all the
 same. With several names a batch
