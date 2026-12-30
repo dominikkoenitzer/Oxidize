@@ -42,8 +42,8 @@ pub enum Undo {
     MoveBack {
         from: PathBuf,
         to: PathBuf,
-        /// The delete stopped partway, so part of the original stayed where
-        /// it was. Older manifests have none and read as a whole move.
+        /// Set until the move is known to be whole, and kept when the delete stopped partway,
+        /// so part of the original may have stayed where it was. Older manifests have none and read as a whole move.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         partial: bool,
     },
@@ -219,6 +219,14 @@ impl BackupSession {
     }
 
     fn record(&mut self, kind: LeftoverKind, path: &str, undo: Undo) -> Result<()> {
+        self.write_entry(kind, path, undo)?;
+        // The folder itself holds the name as long as it is there, so a failed note costs no entry.
+        self.noted = self.noted || note_used(&self.name()).is_ok();
+        Ok(())
+    }
+
+    /// Add an entry and write the manifest, without noting the name.
+    fn write_entry(&mut self, kind: LeftoverKind, path: &str, undo: Undo) -> Result<()> {
         self.manifest.entries.push(ManifestEntry {
             kind,
             path: path.to_string(),
@@ -228,10 +236,7 @@ impl BackupSession {
         if self.manifest.seq == 0 && self.manifest.created.is_empty() {
             self.manifest.seq = self.root.parent().map_or(1, next_seq);
         }
-        write_manifest(&self.root, &self.manifest)?;
-        // The folder itself holds the name as long as it is there, so a failed note costs no entry.
-        self.noted = self.noted || note_used(&self.name()).is_ok();
-        Ok(())
+        write_manifest(&self.root, &self.manifest)
     }
 
     /// Record, and take the entry back when it did not reach disk, so no later write carries it.
@@ -386,41 +391,70 @@ impl BackupSession {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
 
-        if let Err(e) = move_path(original, &dest) {
+        let display = original.display().to_string();
+        let count = self.entry_count();
+        // Written before the rename, so a cut right after it still names the copy.
+        self.note_move(kind, &display, &dest, original)?;
+        let moved = if rename(original, &dest) {
+            Ok(())
+        } else {
+            // When the rename fails the entry waits for a whole copy, so a half one is never named.
+            let _ = self.forget_since(count);
+            copy_then_remove(original, &dest, || {
+                self.note_move(kind, &display, &dest, original)
+            })
+        };
+        if let Err(e) = moved {
             if e.downcast_ref::<PartialMove>().is_none() {
+                // Nothing was taken, so an entry written for it goes again.
+                let _ = self.forget_since(count);
                 return Err(e);
             }
             // Part of the original is gone and the copy is the only whole
-            // version, so restore has to know where it is.
-            self.record(
-                kind,
-                &original.display().to_string(),
-                Undo::MoveBack {
-                    from: dest.clone(),
-                    to: original.to_path_buf(),
-                    partial: true,
-                },
-            )?;
+            // version, which the entry already says.
+            self.noted = self.noted || note_used(&self.name()).is_ok();
             return Err(e).context("partially removed");
+        }
+        if let Some(Undo::MoveBack { partial, .. }) =
+            self.manifest.entries.last_mut().map(|e| &mut e.undo)
+        {
+            *partial = false;
         }
         // Without its manifest entry the item is gone as far as restore is
         // concerned, so a failure here has to put it back where it was.
-        if let Err(e) = self.record(
-            kind,
-            &original.display().to_string(),
-            Undo::MoveBack {
-                from: dest.clone(),
-                to: original.to_path_buf(),
-                partial: false,
-            },
-        ) {
-            // Moved back, the entry must not reach disk later; still in quarantine, it must.
+        if let Err(e) = write_manifest(&self.root, &self.manifest) {
+            // Moved back, the entry is taken back; still in quarantine, it stays partial.
             if move_path(&dest, original).is_ok() {
-                self.manifest.entries.pop();
+                let _ = self.forget_since(count);
+            } else if let Some(Undo::MoveBack { partial, .. }) =
+                self.manifest.entries.last_mut().map(|e| &mut e.undo)
+            {
+                *partial = true;
             }
             return Err(e);
         }
+        self.noted = self.noted || note_used(&self.name()).is_ok();
         Ok(dest)
+    }
+
+    /// Write the entry of a move as partial, right before anything of the original is taken.
+    fn note_move(
+        &mut self,
+        kind: LeftoverKind,
+        display: &str,
+        dest: &Path,
+        original: &Path,
+    ) -> Result<()> {
+        let undo = Undo::MoveBack {
+            from: dest.to_path_buf(),
+            to: original.to_path_buf(),
+            partial: true,
+        };
+        let written = self.write_entry(kind, display, undo);
+        if written.is_err() {
+            self.manifest.entries.pop();
+        }
+        written
     }
 
     /// `C:\ProgramData\Foo` becomes `<backup>\files\C\ProgramData\Foo`, and
@@ -1054,11 +1088,31 @@ impl std::error::Error for PartialMove {}
 /// taken part of the original, so the copy is kept and a [`PartialMove`] is
 /// returned instead.
 pub fn move_path(from: &Path, to: &Path) -> Result<()> {
-    #[cfg(all(test, windows))]
-    hooks::moving(from);
-    if fs::rename(from, to).is_ok() {
+    if rename(from, to) {
         return Ok(());
     }
+    copy_then_remove(from, to, || Ok(()))
+}
+
+/// The rename a move tries first, which fails across drives.
+fn rename(from: &Path, to: &Path) -> bool {
+    #[cfg(all(test, windows))]
+    hooks::moving(from);
+    #[cfg(all(test, windows))]
+    {
+        if hooks::rename_refused() {
+            return false;
+        }
+    }
+    fs::rename(from, to).is_ok()
+}
+
+/// The rest of a move whose rename failed: copy, run `before_remove` once the copy is whole, then delete the original.
+fn copy_then_remove(
+    from: &Path,
+    to: &Path,
+    before_remove: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let to_was_there = fs::symlink_metadata(to).is_ok();
     if let Err(e) = copy_recursive(from, to) {
         // A copy that stopped halfway is no copy; left there it would stand in for the original.
@@ -1068,6 +1122,14 @@ pub fn move_path(from: &Path, to: &Path) -> Result<()> {
         return Err(anyhow::Error::new(e))
             .with_context(|| format!("copying {} to {}", from.display(), to.display()));
     }
+    if let Err(e) = before_remove() {
+        if !to_was_there {
+            let _ = remove_path(to);
+        }
+        return Err(e);
+    }
+    #[cfg(all(test, windows))]
+    hooks::deleting(from);
     if let Err(e) = remove_path(from) {
         if !still_whole(from, to) {
             return Err(anyhow::Error::new(PartialMove {
@@ -1203,6 +1265,30 @@ pub(crate) mod hooks {
         static NO_POSIX: Cell<bool> = const { Cell::new(false) };
         static NO_UNMARK: Cell<bool> = const { Cell::new(false) };
         static BEFORE_MOVE: RefCell<Option<Hook>> = RefCell::new(None);
+        static NO_RENAME: Cell<bool> = const { Cell::new(false) };
+        static BEFORE_DELETE: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    /// Act as if every move crossed drives: no rename, a copy and then a delete.
+    pub(crate) fn refuse_rename() {
+        NO_RENAME.with(|c| c.set(true));
+    }
+
+    pub(super) fn rename_refused() -> bool {
+        NO_RENAME.with(Cell::get)
+    }
+
+    /// Run `f` on each original right before a move deletes it; a panic there cuts the run off.
+    pub(crate) fn before_delete(f: impl Fn(&Path) + 'static) {
+        BEFORE_DELETE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn deleting(from: &Path) {
+        BEFORE_DELETE.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(from);
+            }
+        });
     }
 
     /// Run `f` on each path right before it is moved; a panic there cuts the run off.
@@ -2304,6 +2390,42 @@ mod tests {
         }
 
         drop(held);
+    }
+
+    #[test]
+    fn a_move_across_drives_cut_off_while_it_deletes_is_in_the_manifest() {
+        let root = TestDir::new("oxidize_cut_delete_test");
+        let mut cleanup = TestCleanup(Vec::new());
+        let src = root.join("app");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "first").unwrap();
+        fs::write(src.join("z.txt"), "last").unwrap();
+        let mut session = BackupSession::new("Oxidize Cut Delete Test").unwrap();
+        cleanup.0.push(session.root().to_path_buf());
+        // The delete took one file, then the power went.
+        hooks::refuse_rename();
+        hooks::before_delete(|from| {
+            fs::remove_file(from.join("a.txt")).unwrap();
+            panic!("cut off");
+        });
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.quarantine(LeftoverKind::Directory, &src)
+        }));
+        assert!(cut.is_err());
+        assert!(!src.join("a.txt").exists() && src.join("z.txt").exists());
+        let manifest = read_manifest(session.root()).unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        match &manifest.entries[0].undo {
+            Undo::MoveBack { from, to, partial } => {
+                assert!(partial);
+                assert_eq!(to, &src);
+                assert_eq!(fs::read_to_string(from.join("a.txt")).unwrap(), "first");
+            }
+            other => panic!("unexpected undo: {other:?}"),
+        }
+        let listed = list_backups().unwrap();
+        let info = listed.iter().find(|b| b.path == session.root()).unwrap();
+        assert!(!info.unreadable && info.items == 1, "{info:?}");
     }
 
     #[test]
