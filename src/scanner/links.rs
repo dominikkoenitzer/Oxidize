@@ -611,9 +611,17 @@ fn scan_temp_dir(root: &Path, target: &ScanTarget, snap: &Snapshot) -> Vec<Lefto
         if matches_publisher(&name, target) && !is_exact_product(&name, target) {
             continue;
         }
-        // The name alone, so never High.
+        // The name alone, so never High. A part of the name beside a short word of somebody else's is nothing here, where every program puts folders; among the data folders it still counts, so that the uninstaller stops for a listed one.
+        let stands = super::stands_alone(&name, target);
+        let strange = || {
+            let maker = target.publisher.as_deref().unwrap_or_default();
+            super::rules::short_strange_word(&name, [target.display_name.as_str(), maker])
+        };
+        if !stands && strange() {
+            continue;
+        }
         let hit = score_product(&name, target)
-            .map(|hit| super::graded(hit, super::stands_alone(&name, target), target))
+            .map(|hit| super::graded(hit, stands, target))
             .map(|(conf, reason)| (conf, format!("{reason}, in the temp folder")));
         if let Some((conf, reason)) = hit {
             push_dir_leftover(&mut out, path, conf, reason, snap.roots());
@@ -899,6 +907,30 @@ mod tests {
             found.iter().any(|l| Path::new(&l.path) == holder),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn a_temp_folder_with_one_common_word_and_a_short_strange_one_is_nobodys_leftover() {
+        let snap = Snapshot::with_programs(Vec::new());
+        let t = name_target("Tale of Quillmark: Lantern of Hours", None);
+        let root = crate::backup::TestDir::new("oxidize_short_strange_word_temp_test");
+        for name in ["hours-pf", "Hours", "Quillmark", "quillmark-de", "hours_2"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let mut found: Vec<String> = scan_temp_dir(&root, &t, &snap)
+            .into_iter()
+            .inspect(|l| assert_eq!(l.confidence, Confidence::Low, "{}", l.path))
+            .map(|l| {
+                let name = Path::new(&l.path).file_name().unwrap();
+                name.to_string_lossy().into_owned()
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found, ["Hours", "Quillmark", "hours_2", "quillmark-de"]);
+        // Outside the temp folder such a name still counts, so a listed "Quillmark UI" keeps the uninstaller from starting.
+        for name in ["Quillmark UI", "hours-pf"] {
+            assert!(super::super::name_hit(name, &t).is_some(), "{name}");
+        }
     }
 
     #[test]
