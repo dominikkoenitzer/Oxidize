@@ -345,7 +345,14 @@ fn look(
         Trace::JumpLists => jump_lists(places, protected).0,
         Trace::Thumbnails => thumbnails(places, protected),
         Trace::Clipboard => clipboard(shell),
-        Trace::LaunchCounts => registry(trace, &launch_count_keys(places), places),
+        Trace::LaunchCounts => match launch_count_keys(places) {
+            Ok(keys) => registry(trace, &keys, places),
+            Err(e) => {
+                let mut f = TraceFinding::new(trace);
+                add_list(&mut f, Err(e));
+                f
+            }
+        },
         _ => {
             let keys: Vec<String> = trace.keys().iter().map(|k| k.to_string()).collect();
             registry(trace, &keys, places)
@@ -536,10 +543,12 @@ fn open(places: &TracePlaces, rel: &str, access: u32) -> io::Result<RegKey> {
     hkcu().open_subkey_with_flags(format!(r"{}\{rel}", places.explorer_key), access)
 }
 
-/// The `Count` key under each of UserAssist's keys.
-fn launch_count_keys(places: &TracePlaces) -> Vec<String> {
-    let Ok(key) = open(places, "UserAssist", KEY_READ) else {
-        return Vec::new();
+/// The `Count` key under each of UserAssist's keys; none when UserAssist is not there.
+fn launch_count_keys(places: &TracePlaces) -> io::Result<Vec<String>> {
+    let key = match open(places, "UserAssist", KEY_READ) {
+        Ok(key) => key,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
     let mut out: Vec<String> = key
         .enum_keys()
@@ -547,7 +556,7 @@ fn launch_count_keys(places: &TracePlaces) -> Vec<String> {
         .map(|g| format!(r"UserAssist\{g}\Count"))
         .collect();
     out.sort();
-    out
+    Ok(out)
 }
 
 /// The entries of a list and the bytes it holds. A list split by type, such
@@ -583,13 +592,21 @@ fn measure(key: &RegKey) -> (usize, u64) {
 fn registry(trace: Trace, keys: &[String], places: &TracePlaces) -> TraceFinding {
     let mut f = TraceFinding::new(trace);
     for rel in keys {
-        if let Ok(key) = open(places, rel, KEY_READ) {
-            let (n, b) = measure(&key);
+        add_list(&mut f, open(places, rel, KEY_READ).map(|key| measure(&key)));
+    }
+    f
+}
+
+/// Count one list. One that is not there holds nothing; one that cannot be opened is said.
+fn add_list(f: &mut TraceFinding, list: io::Result<(usize, u64)>) {
+    match list {
+        Ok((n, b)) => {
             f.count += n;
             f.bytes += b;
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => f.keep(KeptReason::Unreadable, 0, 0),
     }
-    f
 }
 
 /// Delete every value and subkey of a list. The key itself stays.
@@ -671,7 +688,13 @@ pub fn clear(places: &TracePlaces, protected: &Protected, shell: &dyn Shell) -> 
 
     for trace in Trace::ALL {
         let keys: Vec<String> = match trace {
-            Trace::LaunchCounts => launch_count_keys(places),
+            Trace::LaunchCounts => match launch_count_keys(places) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    note(trace, reason_of(&e), 0, 0);
+                    Vec::new()
+                }
+            },
             _ => trace.keys().iter().map(|k| k.to_string()).collect(),
         };
         for rel in keys {

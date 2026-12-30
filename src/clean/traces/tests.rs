@@ -709,3 +709,20 @@ fn a_folder_that_cannot_be_read_is_said_and_never_counted_as_nothing() {
     let a = analyse(&p.places, &Protected::default(), &shell);
     assert!(a.iter().all(|f| !unread(f)), "{a:#?}");
 }
+
+#[test]
+fn a_list_that_cannot_be_opened_is_said_and_one_that_is_not_there_is_empty() {
+    let unread = |f: &TraceFinding| f.kept.iter().any(|k| k.reason == KeptReason::Unreadable);
+    let mut f = TraceFinding::new(Trace::RunHistory);
+    add_list(&mut f, Err(io::Error::from(io::ErrorKind::NotFound)));
+    assert!(f.kept.is_empty() && f.count == 0);
+    add_list(&mut f, Ok((2, 30)));
+    add_list(
+        &mut f,
+        Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+    );
+    assert_eq!((f.count, f.bytes), (2, 30));
+    assert!(unread(&f), "{f:?}");
+    let stays = crate::clean::stays_text(&f.kept).unwrap();
+    assert!(stays.contains("could not be read"), "{stays}");
+}
