@@ -197,11 +197,11 @@
     }
   },
   "new": {
-    "version": "0.2.29",
+    "version": "0.2.30",
     "items": [
-      "A running program no longer keeps the whole temp folder from being cleaned when that folder lies inside the one of Windows.",
-      "A backup with a folder inside another one comes back whole, also one that got stuck before.",
-      "The dry run names only the folders that are really left empty."
+      "A program with a shortcut among its leftovers can be uninstalled again while the protected list has entries.",
+      "A temp folder that only shares one word with a program's name and has a short word of its own is no longer taken for that program's.",
+      "Uninstall commands with doubled or empty quotes around the program are read correctly."
     ]
   },
   "requirements": [

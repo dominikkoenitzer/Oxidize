@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.30, 2026-12-30
+
+- A program with a shortcut or another file among its leftovers can be
+  uninstalled again while your protected list has entries. Before, Oxidize
+  tried to look inside the file and did not start the uninstaller.
+- A folder in your temp folder that shares one word with a longer program name
+  and carries a short word of its own, such as `hours-pf`, no longer counts as
+  that program's. Before, it was listed as a leftover, and it kept the
+  uninstaller from starting when it was on the protected list.
+- A Documents folder, or another of your own folders, that you moved to a path
+  with a percent sign is kept like any other.
+- Uninstall commands with doubled or empty quotes around the program are read
+  correctly.
+- A word in brackets in a program's name is no longer read as one with the word
+  before it.
+
 ## 0.2.29, 2026-12-29
 
 - When your temp folder lies inside the one of Windows, a running program now
