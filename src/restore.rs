@@ -40,14 +40,18 @@ pub fn restore_replacing(
     replace: &BTreeSet<usize>,
 ) -> Result<Vec<RestoreItem>> {
     let manifest = backup::read_manifest(&info.path)?;
+    // Also what a restore cut off before its end noted as home.
+    let mut gone_home = manifest.home.clone();
+    gone_home.extend(backup::noted_home(&info.path));
     // A backup restored whole before entries were recorded counts as all home.
     // A copy that lay inside one an earlier restore moved home went home with it.
     let came_home = |i: usize| {
         manifest.restored.is_some()
-            || manifest.home.contains(&i)
-            || went_along(&manifest.entries, &manifest.home, &manifest.entries[i].undo)
+            || gone_home.contains(&i)
+            || went_along(&manifest.entries, &gone_home, &manifest.entries[i].undo)
     };
     let mut moved_home = Vec::new();
+    let mut notes = None;
     let mut out = Vec::new();
     // Compared before the first write: one entry may write into the key of another.
     let ready: Vec<Result<Compared>> = manifest
@@ -76,6 +80,8 @@ pub fn restore_replacing(
         };
         if !dry_run && result.is_ok() && matches!(entry.undo, Undo::MoveBack { .. }) {
             moved_home.push(i);
+            // Noted at once, so a run cut off before its end still knows; one that cannot be noted is recorded at the end.
+            let _ = note(&mut notes, &info.path, i);
         }
         out.push(RestoreItem {
             path: entry.path.clone(),
@@ -86,6 +92,7 @@ pub fn restore_replacing(
     // Listed as restored from now on, so its old item count does not read
     // as something still waiting in it. A partial restore stays unmarked.
     if !dry_run {
+        drop(notes);
         let _ = backup::record_home(&info.path, &moved_home);
     }
     if !dry_run && out.iter().all(|i| i.result.is_ok()) {
@@ -94,6 +101,18 @@ pub fn restore_replacing(
         prune_empty_dirs(&info.path.join("files"));
     }
     Ok(out)
+}
+
+/// Note entry `i` as home, right after its copy moved.
+fn note(notes: &mut Option<fs::File>, dir: &Path, i: usize) -> Result<()> {
+    use std::io::Write;
+    let file = match notes {
+        Some(file) => file,
+        None => notes.insert(backup::home_notes(dir)?),
+    };
+    // One write; a line still torn by a cut is closed when the notes are opened next.
+    file.write_all(format!("{i}\n").as_bytes())
+        .context("noting a restore")
 }
 
 /// Was the copy `action` moves back inside the copy of an entry in `moved`, which went home whole?
@@ -1219,6 +1238,34 @@ mod tests {
             let items = restore(&listed(&session), dry_run).unwrap();
             assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
         }
+        assert!(listed(&session).restored.is_some());
+    }
+
+    #[test]
+    fn a_restore_cut_off_between_two_moves_finishes_the_next_time() {
+        let root = fixture("cut");
+        let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let mut session = BackupSession::new("Oxidize Cut Test").unwrap();
+        let _cleanup = cleanup(&session, &[&root]);
+        session.quarantine(LeftoverKind::File, &a).unwrap();
+        session.quarantine(LeftoverKind::File, &b).unwrap();
+        // Restored last first: b goes home, then the run is cut off before a moves.
+        let stop = copy_of(&session, &a);
+        backup::hooks::before_move(move |p| assert_ne!(p, stop.as_path(), "cut off"));
+        let info = listed(&session);
+        let cut = std::panic::catch_unwind(|| restore(&info, false));
+        backup::hooks::before_move(|_| {});
+        assert!(cut.is_err());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b");
+        assert!(!a.exists());
+
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
+        }
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a");
         assert!(listed(&session).restored.is_some());
     }
 

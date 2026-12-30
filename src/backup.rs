@@ -102,7 +102,7 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<String>,
     /// The entries, by position, whose copy a restore moved back home. A copy
-    /// that is gone counts as home only when its entry is listed here.
+    /// that is gone counts as home only when its entry is listed here or in the notes beside it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub home: Vec<usize>,
 }
@@ -699,16 +699,49 @@ pub(crate) fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
+/// Beside the manifest from a restore until it records them: each entry it moved home, one a line.
+const HOME_NOTES: &str = "home.new";
+
+/// Open the notes a restore writes after each move, so one cut off before [`record_home`] still knows what went home.
+pub fn home_notes(dir: &Path) -> Result<fs::File> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(HOME_NOTES))
+        .context("noting a restore")?;
+    // A line an earlier run cut off is closed as no number, so it never reads as another one.
+    if !fs::read(dir.join(HOME_NOTES)).is_ok_and(|b| b.is_empty() || b.ends_with(b"\n")) {
+        file.write_all(b"-\n").context("noting a restore")?;
+    }
+    Ok(file)
+}
+
+/// The entries a restore moved home and never recorded, as it was cut off.
+pub fn noted_home(dir: &Path) -> Vec<usize> {
+    let bytes = fs::read(dir.join(HOME_NOTES)).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+    whole
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect()
+}
+
 /// Note in a backup's manifest which entries a restore moved back home.
 pub fn record_home(dir: &Path, entries: &[usize]) -> Result<()> {
-    if entries.is_empty() {
-        return Ok(());
+    // Also what an earlier run noted, which this one may not have moved again.
+    let noted = noted_home(dir);
+    if !entries.is_empty() || !noted.is_empty() {
+        let mut manifest = read_manifest(dir)?;
+        manifest.home.extend_from_slice(entries);
+        manifest.home.extend(noted);
+        manifest.home.sort_unstable();
+        manifest.home.dedup();
+        write_manifest(dir, &manifest)?;
     }
-    let mut manifest = read_manifest(dir)?;
-    manifest.home.extend_from_slice(entries);
-    manifest.home.sort_unstable();
-    manifest.home.dedup();
-    write_manifest(dir, &manifest)
+    // Each note is in the manifest now.
+    let _ = fs::remove_file(dir.join(HOME_NOTES));
+    Ok(())
 }
 
 /// Note in a backup's manifest that everything in it was put back.
@@ -974,6 +1007,8 @@ impl std::error::Error for PartialMove {}
 /// taken part of the original, so the copy is kept and a [`PartialMove`] is
 /// returned instead.
 pub fn move_path(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(all(test, windows))]
+    hooks::moving(from);
     if fs::rename(from, to).is_ok() {
         return Ok(());
     }
@@ -1108,7 +1143,7 @@ pub fn remove_whole(p: &Path) -> std::io::Result<()> {
     remove_path(p)
 }
 
-/// Test seams in the whole delete. Each test runs on its own thread.
+/// Test seams in the whole delete and in a move. Each test runs on its own thread.
 #[cfg(all(test, windows))]
 pub(crate) mod hooks {
     use std::cell::{Cell, RefCell};
@@ -1120,6 +1155,20 @@ pub(crate) mod hooks {
         static BEFORE_OPEN: RefCell<Option<Hook>> = RefCell::new(None);
         static NO_POSIX: Cell<bool> = const { Cell::new(false) };
         static NO_UNMARK: Cell<bool> = const { Cell::new(false) };
+        static BEFORE_MOVE: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    /// Run `f` on each path right before it is moved; a panic there cuts the run off.
+    pub(crate) fn before_move(f: impl Fn(&Path) + 'static) {
+        BEFORE_MOVE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn moving(from: &Path) {
+        BEFORE_MOVE.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(from);
+            }
+        });
     }
 
     /// Run `f` on each folder right before it is opened for deletion.
