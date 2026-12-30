@@ -2519,3 +2519,37 @@ fn what_a_running_browser_keeps_reads_as_a_count() {
         Some("stays: 812 in use by Lumen, 3 in use by Fernleaf")
     );
 }
+
+#[test]
+fn the_window_row_says_nothing_found_only_when_nothing_is_kept() {
+    assert_eq!(Finding::new(Category::RecycleBin).held_word(), None);
+    let states = [
+        (KeptReason::Running("Lumen".into()), "in use"),
+        (KeptReason::InUse, "in use"),
+        (KeptReason::NeedsAdmin, "needs administrator"),
+        (KeptReason::Protected, "protected"),
+        (KeptReason::Recent(TEMP_DAYS), "too recent"),
+        (KeptReason::RecentlyDeleted(RECYCLE_DAYS), "too recent"),
+        (KeptReason::LeftOut, "left out"),
+        (KeptReason::Failed("could not start".into()), "failed"),
+        (KeptReason::AccessDenied, "kept"),
+    ];
+    for (reason, word) in states {
+        let f = all_kept(Category::Temp, reason.clone());
+        assert_eq!(f.held_word(), Some(word), "{reason:?}");
+    }
+    // Windows.old and the Delivery Optimization cache without rights.
+    for category in [Category::WindowsOld, Category::DeliveryOptimization] {
+        let mut f = Finding::new(category);
+        f.keep(KeptReason::NeedsAdmin, 1, 9000);
+        assert!(!f.actionable());
+        assert_eq!(f.held_word(), Some("needs administrator"));
+    }
+    // What can be done about it comes first, in either order.
+    let mut f = all_kept(Category::Temp, KeptReason::Recent(TEMP_DAYS));
+    f.keep(KeptReason::NeedsAdmin, 1, 200);
+    assert_eq!(f.held_word(), Some("needs administrator"));
+    let mut f = all_kept(Category::Temp, KeptReason::NeedsAdmin);
+    f.keep(KeptReason::InUse, 1, 200);
+    assert_eq!(f.held_word(), Some("needs administrator"));
+}

@@ -420,6 +420,24 @@ impl Finding {
         }
     }
 
+    /// What keeps everything in it, in a word or two for a narrow column; none when nothing is kept.
+    pub fn held_word(&self) -> Option<&'static str> {
+        let word = |r: &KeptReason| match r {
+            KeptReason::NeedsAdmin => (0, "needs administrator"),
+            KeptReason::Failed(_) | KeptReason::NoBackup(_) => (1, "failed"),
+            KeptReason::Running(_) | KeptReason::InUse => (2, "in use"),
+            KeptReason::Protected => (3, "protected"),
+            KeptReason::Recent(_) | KeptReason::RecentlyDeleted(_) => (4, "too recent"),
+            KeptReason::LeftOut => (5, "left out"),
+            _ => (6, "kept"),
+        };
+        self.kept
+            .iter()
+            .map(|k| word(&k.reason))
+            .min()
+            .map(|(_, w)| w)
+    }
+
     fn take_walk(&mut self, walk: files::Walk, rule: Rule) {
         self.bytes += walk.bytes();
         self.count += walk.files();

@@ -880,7 +880,7 @@ fn category_row(
             t.weak,
             egui::Align::Max,
         );
-    } else if !f.size_known && bytes == 0 {
+    } else if !f.size_known && bytes == 0 && f.actionable() {
         cell_text(
             &painter,
             size,
@@ -893,7 +893,7 @@ fn category_row(
         cell_text(
             &painter,
             size,
-            "nothing found",
+            f.held_word().unwrap_or("nothing found"),
             font,
             t.weak,
             egui::Align::Max,
