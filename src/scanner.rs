@@ -1458,8 +1458,8 @@ fn look_at(
     };
     let is_own = |name: &str| is_a_program_of(name, target);
     let recorded = what == LookFor::NotShipped;
-    let strange = |path: &str| !recorded && content::is_strange_program(path, is_own);
-    let look = content::persons_files(&files, &own, named, installed_on, strange, &shipped);
+    let whose = |path: &str| content::whose_program(path, is_own);
+    let look = content::persons_files(&files, &own, named, installed_on, whose, recorded, &shipped);
     known().extend(look.shipped.iter().map(|(path, was)| (whole(path), *was)));
     if recorded {
         look
@@ -8336,6 +8336,31 @@ mod tests {
             look_into_unclaimed(&q.path(""), Some(&t), Confidence::High, String::new());
         assert_eq!(conf, Confidence::Medium);
         assert_eq!(held.own_files.len(), 3, "{:?}", held.own_files);
+    }
+
+    #[test]
+    fn a_tool_in_the_recorded_folder_is_no_proof_of_what_was_shipped() {
+        use std::os::windows::fs::FileTimesExt;
+        let mut q = Quillmark::new("recorded_tool", &["sea.pak"]);
+        let put = |q: &Quillmark, file: &str, days: u64| {
+            q.write(file, days);
+            let file = fs::OpenOptions::new().write(true).open(q.path(file));
+            let at = std::time::Duration::from_secs(1_700_000_000 - days * 86_400);
+            let made = fs::FileTimes::new().set_created(std::time::UNIX_EPOCH + at);
+            file.unwrap().set_times(made).unwrap();
+        };
+        put(&q, "quillmark.exe", 300);
+        put(&q, "sea.pak", 300);
+        put(&q, "mytool.exe", 1);
+        assert_eq!(q.install_folder().0, Confidence::High);
+        put(&q, "drawing.blend", 1);
+        put(&q, "notes.db", 1);
+        let (conf, why) = q.install_folder();
+        assert_eq!(conf, Confidence::Medium, "{why}");
+        assert!(why.contains("drawing.blend and 1 more"), "{why}");
+        // The program itself gone, as after its uninstaller.
+        fs::remove_file(q.path("quillmark.exe")).unwrap();
+        assert_eq!(q.install_folder().0, Confidence::Medium);
     }
 
     /// What the scan makes of the folder at `loc`, and what is said before the uninstaller runs.

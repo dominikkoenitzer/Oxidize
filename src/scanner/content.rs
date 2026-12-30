@@ -254,24 +254,21 @@ pub(super) fn clearly_a_persons(files: &[FileSeen]) -> InstallLook {
     look
 }
 
-/// Which of `files` may be a person's: all but the kinds programs write for themselves and what was shipped with the program. `own_folders` are the folders below the install folder, in lower case, that the program's entries name, the install folder itself as "". `is_own` says whether a file's name is the program's. `installed_on` says whether a time lies on the day the program's entry records for its install; without that record it is never so. `is_strange` says that a program of this path is not known to be the program's, so when it was written says nothing of the installer. `earlier` is what an earlier look knew as shipped.
+/// Which of `files` may be a person's: all but the kinds programs write for themselves and what was shipped with the program. `own_folders` are the folders below the install folder, in lower case, that the program's entries name, the install folder itself as "". `is_own` says whether a file's name is the program's. `installed_on` says whether a time lies on the day the program's entry records for its install; without that record it is never so. `whose` says whose a program file is by its name, and [`proving`] which of them tell when the installer wrote; `recorded` says that the program's entry records this folder. `earlier` is what an earlier look knew as shipped.
 pub(crate) fn persons_files(
     files: &[FileSeen],
     own_folders: &BTreeSet<String>,
     is_own: impl Fn(&str) -> bool,
     installed_on: impl Fn(SystemTime) -> bool,
-    is_strange: impl Fn(&str) -> bool,
+    whose: impl Fn(&str) -> Whose,
+    recorded: bool,
     earlier: &Shipped,
 ) -> InstallLook {
     let programs: Vec<&FileSeen> = files
         .iter()
         .filter(|f| matches!(ending(&f.path).as_str(), "exe" | "dll"))
         .filter(|f| own_folders.contains(&folder_of(&f.path)))
-        .filter(|f| !is_strange(&f.path))
         .collect();
-    let newest = programs.iter().filter_map(|f| f.modified).max();
-    let mut made: Vec<SystemTime> = programs.iter().filter_map(|f| f.created).collect();
-    made.sort();
     // An installer that writes for longer leaves no gap between its first and its last program file. A copy to another drive looks the same and takes a person's files along, so only the recorded day of the install counts.
     let mut all: Vec<SystemTime> = files.iter().filter_map(|f| f.created).collect();
     all.sort();
@@ -284,11 +281,26 @@ pub(crate) fn persons_files(
             .windows(2)
             .all(|w| w[1].duration_since(w[0]).is_ok_and(|gap| gap <= ONE_GO))
     };
+    let one_install = |from: SystemTime, to: SystemTime| {
+        installed_on(from) && installed_on(to) && without_a_gap(from, to)
+    };
+    // Gone since an earlier look, the program is still known by its own name.
+    let is_known = |path: &str| whose(path) == Whose::Programs;
+    let known =
+        programs.iter().any(|f| is_known(&f.path)) || earlier.keys().any(|path| is_known(path));
+    // Where no program is known as its own, all of them tell in the folder the entry records.
+    let programs = if recorded && !known {
+        programs
+    } else {
+        proving(programs, &whose, recorded, one_install)
+    };
+    let newest = programs.iter().filter_map(|f| f.modified).max();
+    let mut made: Vec<SystemTime> = programs.iter().filter_map(|f| f.created).collect();
+    made.sort();
     let runs: Vec<(SystemTime, SystemTime)> = made
         .windows(2)
         .map(|w| (w[0], w[1]))
-        .filter(|(from, to)| installed_on(*from) && installed_on(*to))
-        .filter(|(from, to)| without_a_gap(*from, *to))
+        .filter(|(from, to)| one_install(*from, *to))
         .collect();
     let in_one_go = |at: SystemTime| {
         let i = made.partition_point(|m| *m < at);
@@ -350,6 +362,52 @@ fn one_and_more(one: Option<&String>, all: usize) -> String {
 const SHIPPED_PROGRAMS: &[&str] = &[
     "crash", "helper", "install", "launcher", "redist", "setup", "unins", "update",
 ];
+
+/// Whose a program file is, by its name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Whose {
+    /// The program's own, or a helper's.
+    Programs,
+    /// A program of another name.
+    Another,
+    /// A library that says neither.
+    Unsaid,
+}
+
+/// Whose the program file at `path` is; `is_own` tells whether a name is that of the program that is scanned for.
+pub(super) fn whose_program(path: &str, is_own: impl Fn(&str) -> bool) -> Whose {
+    if is_strange_program(path, &is_own) {
+        Whose::Another
+    } else if ending(path) == "exe" || is_own(path.rsplit('\\').next().unwrap_or_default()) {
+        Whose::Programs
+    } else {
+        Whose::Unsaid
+    }
+}
+
+/// Those of `programs` that tell when the installer wrote. A program of another name, and what came together with it, tells that only when one of the program's own came in the same go; `one_install` says whether nothing paused between two times on the day of the install. In a folder that is not `recorded` one of another name never does.
+fn proving(
+    mut programs: Vec<&FileSeen>,
+    whose: impl Fn(&str) -> Whose,
+    recorded: bool,
+    one_install: impl Fn(SystemTime, SystemTime) -> bool,
+) -> Vec<&FileSeen> {
+    let any = |go: &[&FileSeen], is: Whose| go.iter().any(|f| whose(&f.path) == is);
+    programs.sort_by_key(|f| f.created);
+    let together = |a: &&FileSeen, b: &&FileSeen| match (a.created, b.created) {
+        (Some(a), Some(b)) => {
+            b.duration_since(a).is_ok_and(|apart| apart <= ONE_GO) || one_install(a, b)
+        }
+        _ => false,
+    };
+    programs
+        .chunk_by(together)
+        .filter(|go| !any(go, Whose::Another) || any(go, Whose::Programs))
+        .flatten()
+        .copied()
+        .filter(|f| recorded || whose(&f.path) != Whose::Another)
+        .collect()
+}
 
 /// Is this a program whose name says neither the one that is scanned for, as `is_own` tells, nor a helper?
 pub(super) fn is_strange_program(path: &str, is_own: impl Fn(&str) -> bool) -> bool {
@@ -614,7 +672,8 @@ mod tests {
             own,
             |stem| squash(stem) == "quillmark",
             on_day,
-            |_| false,
+            |path| whose_program(path, |name| squash(name).contains("quillmark")),
+            true,
             earlier,
         )
     }
@@ -774,6 +833,54 @@ mod tests {
         // The same folder, named by the program's own entry.
         let look = look_with(&files, &["", "my tools"], &Shipped::new());
         assert!(look.persons.is_empty());
+    }
+
+    #[test]
+    fn a_tool_put_beside_the_program_later_ships_nothing() {
+        let late = |path| file(path, 300 * DAY, 200 * DAY);
+        let own = ["drawing.blend", "notes.db"];
+        let mut files = vec![program(), file("sea.pak", 1010, 0)];
+        files.extend(own.map(late));
+        assert_eq!(persons(&files), own);
+        // Neither the tool nor the library that came with it speaks for them.
+        files.extend(["mytool.exe", "mytool.dll"].map(late));
+        assert_eq!(persons(&files), own);
+        // Where the program itself came in the same go, all of it did.
+        files.push(late("quillmark.dll"));
+        assert!(persons(&files).is_empty());
+    }
+
+    #[test]
+    fn a_program_of_another_name_from_the_same_install_ships_as_any() {
+        let all = [
+            program(),
+            file("sea.pak", 1025, 0),
+            file("render.exe", 1050, 0),
+            file("view.exe", 1075, 0),
+            file("view.pak", 1100, 0),
+        ];
+        // On the day of the install a long write between them is one go too.
+        assert!(persons(&all).is_empty());
+        // Any other day what no pause parts from the program's own is known by the programs alone.
+        let own = [String::new()].into();
+        let close = [
+            program(),
+            file("render.exe", 1030, 0),
+            file("view.exe", 1060, 0),
+            file("view.pak", 1090, 0),
+        ];
+        let look = look_on_day(&close, &own, 9, &Shipped::new());
+        assert!(look.persons.is_empty(), "{look:?}");
+        // A library alone may be an update's.
+        let update = [
+            program(),
+            file("engine.dll", 9 * DAY, 8 * DAY),
+            file("engine.pak", 9 * DAY, 8 * DAY),
+        ];
+        assert!(persons(&update).is_empty());
+        // A program whose files all have other names is known by them.
+        let other = [file("qm.exe", 1000, 0), file("qm.pak", 1010, 0)];
+        assert!(persons(&other).is_empty());
     }
 
     #[test]
