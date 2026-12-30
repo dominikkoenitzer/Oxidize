@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.31, 2026-12-30
+
+- A restore that was cut off finishes when you run it again. Before, it said
+  that copies it had already put back were missing.
+- Restoring a backup with thousands of files takes seconds, where it took
+  minutes.
+- A backup this version cannot read is listed with the reason. Before, it
+  looked empty.
+- Uninstallers start with their arguments exactly as the uninstall entry has
+  them, and the plan shows them that way.
+- A folder named exactly after a program with a short name counts as that
+  program's.
+- When one program is installed inside another one's folder, a folder name no
+  longer decides which of the two is meant.
+- Oxidize keeps waiting for what an uninstaller started, also after the
+  uninstaller itself has ended.
+- A very long uninstall line no longer makes the program hang.
+
 ## 0.2.30, 2026-12-30
 
 - A program with a shortcut or another file among its leftovers can be
