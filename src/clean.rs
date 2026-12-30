@@ -280,6 +280,8 @@ pub fn stays_text(kept: &[Kept]) -> Option<String> {
                     "git repositories"
                 };
                 format!("{} {noun} kept whole", k.count)
+            } else if let (KeptReason::Running(name), 1..) = (&k.reason, k.count) {
+                format!("{} in use by {name}", k.count)
             } else if k.count > 0 {
                 format!("{} {}", k.count, k.reason.text())
             } else {
@@ -400,6 +402,22 @@ impl Finding {
             .iter()
             .any(|k| matches!(k.reason, KeptReason::Failed(_)))
             .then(|| "could not be tried".to_string())
+    }
+
+    /// The line under it when not chosen: the flag that would take or try it, or else what keeps it.
+    pub fn not_chosen_line(&self, named: bool) -> String {
+        if !named && (self.actionable() || self.skipped || self.untried().is_some()) {
+            return format!("add --{}", self.category.id());
+        }
+        if let Some(why) = self.untried() {
+            return why;
+        }
+        let held: Vec<String> = self.kept.iter().map(|k| k.reason.text()).collect();
+        if held.is_empty() {
+            "nothing to clean here now".to_string()
+        } else {
+            format!("nothing to clean here now: {}", held.join(", "))
+        }
     }
 
     fn take_walk(&mut self, walk: files::Walk, rule: Rule) {

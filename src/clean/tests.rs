@@ -2444,3 +2444,78 @@ fn crash_dumps_named_with_a_filter_that_matches_nothing_keep_their_note() {
         assert!(!held[0].failed());
     }
 }
+
+#[test]
+fn the_plan_names_a_flag_only_where_naming_it_takes_or_tries_something() {
+    let running = all_kept(Category::BrowserCache, KeptReason::Running("Lumen".into()));
+    for named in [false, true] {
+        assert_eq!(
+            running.not_chosen_line(named),
+            "nothing to clean here now: Lumen is running"
+        );
+    }
+    for reason in [
+        KeptReason::InUse,
+        KeptReason::Recent(TEMP_DAYS),
+        KeptReason::Protected,
+        KeptReason::LeftOut,
+    ] {
+        let f = all_kept(Category::Temp, reason.clone());
+        for named in [false, true] {
+            let line = format!("nothing to clean here now: {}", reason.text());
+            assert_eq!(f.not_chosen_line(named), line);
+        }
+    }
+    let mut two = all_kept(Category::CrashDumps, KeptReason::InUse);
+    two.keep(KeptReason::LeftOut, 2, 10);
+    assert_eq!(
+        two.not_chosen_line(true),
+        "nothing to clean here now: in use by a running program, left out as asked"
+    );
+    // Something to take, something that needs rights and something not looked into keep their flag.
+    let mut takes = Finding::new(Category::RecycleBin);
+    takes.count = 3;
+    takes.work = Work::Bin(Vec::new());
+    assert_eq!(takes.not_chosen_line(false), "add --recycle-bin");
+    let mut rights = Finding::new(Category::WindowsOld);
+    rights.keep(KeptReason::NeedsAdmin, 1, 9000);
+    assert_eq!(rights.not_chosen_line(false), "add --windows-old");
+    assert_eq!(rights.not_chosen_line(true), ELEVATE);
+    let mut skipped = Finding::new(Category::BuildOutput);
+    skipped.skipped = true;
+    assert_eq!(skipped.not_chosen_line(false), "add --build-output");
+    let empty = Finding::new(Category::RecycleBin);
+    for named in [false, true] {
+        assert_eq!(empty.not_chosen_line(named), "nothing to clean here now");
+    }
+}
+
+#[test]
+fn what_a_running_browser_keeps_reads_as_a_count() {
+    let lumen = |count| Kept {
+        reason: KeptReason::Running("Lumen".into()),
+        count,
+        bytes: 0,
+    };
+    assert_eq!(
+        stays_text(&[lumen(812)]).as_deref(),
+        Some("stays: 812 in use by Lumen")
+    );
+    assert_eq!(
+        stays_text(&[lumen(1)]).as_deref(),
+        Some("stays: 1 in use by Lumen")
+    );
+    assert_eq!(
+        stays_text(&[lumen(0)]).as_deref(),
+        Some("stays: Lumen is running")
+    );
+    let fern = Kept {
+        reason: KeptReason::Running("Fernleaf".into()),
+        count: 3,
+        bytes: 0,
+    };
+    assert_eq!(
+        stays_text(&[lumen(812), fern]).as_deref(),
+        Some("stays: 812 in use by Lumen, 3 in use by Fernleaf")
+    );
+}

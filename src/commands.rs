@@ -3333,12 +3333,7 @@ fn print_clean_analysis(analysis: &Analysis, choice: &Choice, named: &[Category]
     println!("{}", term::bold("Not chosen"));
     for f in &rest {
         print_finding(f, None);
-        let why = if named.contains(&f.category) {
-            f.untried()
-                .unwrap_or_else(|| "nothing to clean here now".to_string())
-        } else {
-            format!("add --{}", f.category.id())
-        };
+        let why = f.not_chosen_line(named.contains(&f.category));
         println!("{INDENT}{}", term::dim(&why));
     }
 }
