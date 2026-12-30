@@ -1392,7 +1392,7 @@ fn folder_leftover(path: &Path, bytes: u64) -> Leftover {
 /// still installed are left out.
 pub fn removed_programs(installed: &[Program]) -> Vec<(String, Option<String>)> {
     let mut out: Vec<(String, Option<String>)> = Vec::new();
-    if let Ok(backups) = crate::backup::list_backups() {
+    if let Ok(backups) = crate::backup::list_backups_unsized() {
         for b in backups {
             if !b.unreadable && !b.program.is_empty() && b.program != BACKUP_LABEL {
                 out.push((b.program, None));
