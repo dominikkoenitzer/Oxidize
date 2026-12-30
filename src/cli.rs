@@ -15,7 +15,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dry_run: bool,
 
-    /// Answer yes to every prompt but the one about your own documents.
+    /// Answer yes to every prompt but those about your own documents, a failed uninstaller's list and what restore would write over.
     #[arg(short = 'y', long = "yes", global = true)]
     pub yes: bool,
 

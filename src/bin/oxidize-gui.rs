@@ -50,6 +50,18 @@ fn window_icon() -> egui::IconData {
         .expect("assets/oxidize.png is a valid PNG")
 }
 
+/// The settings a restart as administrator hands to the new window, named as on the command line.
+const DRY_RUN_ARG: &str = "--dry-run";
+const BACKUP_ARG: &str = "--backup";
+
+/// What follows the user's list, which an elevated start puts first.
+fn settings_args(args: &[String]) -> &[String] {
+    match args {
+        [flag, _, rest @ ..] if flag == "--protected-list" => rest,
+        _ => args,
+    }
+}
+
 fn main() -> eframe::Result {
     // Started as administrator by the window itself: the user's list holds beside this account's.
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -61,6 +73,7 @@ fn main() -> eframe::Result {
             }
         }
     }
+    let settings = settings_args(&args).to_vec();
     // A release build has no console, so its failures are told in a box.
     let boxed = cfg!(not(debug_assertions));
     if boxed {
@@ -84,7 +97,7 @@ fn main() -> eframe::Result {
     let result = eframe::run_native(
         "Oxidize",
         options,
-        Box::new(|cc| Ok(Box::new(OxidizeApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(OxidizeApp::new(cc, &settings)))),
     );
     if boxed {
         report_start(result, show_message)
@@ -335,6 +348,8 @@ struct OxidizeApp {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 
+    /// What "Restart as administrator" runs, with the settings for the new window; a test puts a stand-in here.
+    restart: fn(&[String]) -> anyhow::Result<()>,
     /// What Undo runs on its worker thread; a test puts a stand-in here.
     restore_backup: fn(&str, bool) -> Result<Vec<RestoreItem>, String>,
     /// What a scan runs on its worker thread; a test puts a stand-in here.
@@ -434,6 +449,7 @@ impl OxidizeApp {
             ask_after_scan: None,
             tx,
             rx,
+            restart: safety::relaunch_elevated,
             restore_backup,
             scan_program,
             not_there,
@@ -443,9 +459,10 @@ impl OxidizeApp {
         }
     }
 
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, settings: &[String]) -> Self {
         apply_style(&cc.egui_ctx);
         let mut app = OxidizeApp::blank(cleanup::Cleanup::new());
+        app.take_settings(settings);
         app.elevated = safety::is_elevated();
         app.jobs = 1;
         app.status = LOADING.to_string();
@@ -460,6 +477,22 @@ impl OxidizeApp {
             ctx.request_repaint();
         });
         app
+    }
+
+    /// The settings that decide whether a removal is real and can be undone, for the window a restart opens.
+    fn restart_args(&self) -> Vec<String> {
+        [(self.dry_run, DRY_RUN_ARG), (self.make_backups, BACKUP_ARG)]
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, arg)| arg.to_string())
+            .collect()
+    }
+
+    /// Start with the settings of the window that restarted.
+    fn take_settings(&mut self, args: &[String]) {
+        let given = |arg: &str| args.iter().any(|a| a == arg);
+        self.dry_run = given(DRY_RUN_ARG);
+        self.make_backups = given(BACKUP_ARG);
     }
 
     /// Is anything running? Nothing else may start while it is.
@@ -1521,7 +1554,11 @@ impl OxidizeApp {
                 ),
                 !ctx.make_backups,
             ),
-            Confirm::Complete(_, ctx, ..) => ("Remove completely".to_string(), !ctx.make_backups),
+            // A preview takes nothing, so its button is never red.
+            Confirm::Complete(_, ctx, ..) => (
+                complete_label(ctx.dry_run).to_string(),
+                !ctx.dry_run && !ctx.make_backups,
+            ),
             Confirm::Clean(choice, _) => (
                 match &self.cleanup.analysis {
                     Some((_, a)) => format!("Clean {}", util::human_size(a.chosen_bytes(choice))),
@@ -1690,6 +1727,15 @@ fn goes_completely(shown: &ScanReport) -> Vec<String> {
             .map(|l| format!("{} ({})", l.path, l.reason)),
     );
     lines
+}
+
+/// The button that removes a program completely, in the details and in its question.
+fn complete_label(dry_run: bool) -> &'static str {
+    if dry_run {
+        "Preview complete removal"
+    } else {
+        "Remove completely"
+    }
 }
 
 /// The question "Remove completely" asks, worded from the window's settings.
@@ -2251,7 +2297,7 @@ impl OxidizeApp {
                 // A question is already on screen: let the user answer it first.
                 Action::Uninstall(_) | Action::Remove(..) | Action::RemoveCompletely(_) => {}
                 Action::Undo(name) => self.start_undo(ctx, name),
-                Action::RestartAdmin => match safety::relaunch_elevated() {
+                Action::RestartAdmin => match (self.restart)(&self.restart_args()) {
                     Ok(()) => std::process::exit(0),
                     Err(e) => self.not_elevated(e),
                 },
@@ -2842,7 +2888,10 @@ impl OxidizeApp {
         let idle = !self.busy();
         let full = egui::vec2(ui.available_width(), 34.0);
         if ui
-            .add_enabled(idle, primary_button(t, "Remove completely").min_size(full))
+            .add_enabled(
+                idle,
+                primary_button(t, complete_label(self.dry_run)).min_size(full),
+            )
             .clicked()
         {
             *action = Some(Action::RemoveCompletely(program.clone()));
@@ -2853,8 +2902,13 @@ impl OxidizeApp {
                 (ui.available_width() - ui.spacing().item_spacing.x) / 2.0,
                 30.0,
             );
+            let uninstaller = if self.dry_run {
+                "Preview uninstaller"
+            } else {
+                "Run uninstaller"
+            };
             if ui
-                .add_enabled(idle, egui::Button::new("Run uninstaller").min_size(half))
+                .add_enabled(idle, egui::Button::new(uninstaller).min_size(half))
                 .clicked()
             {
                 *action = Some(Action::Uninstall(program.clone()));
@@ -4577,6 +4631,101 @@ mod tests {
         assert!(!a.safety_ctx().make_backups);
         a.make_backups = true;
         assert!(a.safety_ctx().make_backups);
+    }
+
+    #[test]
+    fn a_restart_as_administrator_keeps_dry_run_and_backup() {
+        for dry_run in [false, true] {
+            for backup in [false, true] {
+                let mut old = app();
+                old.dry_run = dry_run;
+                old.make_backups = backup;
+                // As the elevated start gets them, behind the user's list.
+                let mut args = vec!["--protected-list".to_string(), r"C:\list.txt".to_string()];
+                args.extend(old.restart_args());
+                let mut new = app();
+                new.take_settings(settings_args(&args));
+                let kept = new.safety_ctx();
+                assert_eq!((kept.dry_run, kept.make_backups), (dry_run, backup));
+            }
+        }
+        // No list to hand over, so the settings come first.
+        let alone = [DRY_RUN_ARG.to_string()];
+        assert_eq!(settings_args(&alone), alone);
+    }
+
+    #[test]
+    fn the_restart_button_hands_over_the_settings_as_they_stand() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        // Never really restarts: it fails with what it was given.
+        app.restart = |args| Err(anyhow::anyhow!("[{}]", args.join(" ")));
+        app.take_settings(&[DRY_RUN_ARG.to_string(), BACKUP_ARG.to_string()]);
+        app.act(&ctx, Action::RestartAdmin);
+        assert_eq!(app.status, "Could not elevate: [--dry-run --backup]");
+        // Unticked since the start.
+        app.dry_run = false;
+        app.act(&ctx, Action::RestartAdmin);
+        assert_eq!(app.status, "Could not elevate: [--backup]");
+    }
+
+    #[test]
+    fn in_a_dry_run_the_buttons_and_the_question_say_preview() {
+        use eframe::App as _;
+        for dry_run in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            apply_style(&ctx);
+            let program = example_program();
+            let mut app = app();
+            app.programs = vec![program.clone()];
+            app.selected = Some(pick(&program));
+            app.dry_run = dry_run;
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut labels = |app: &mut OxidizeApp| {
+                let mut nodes = Vec::new();
+                for _ in 0..2 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1180.0, 760.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut full = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+                    full.textures_delta.clear();
+                    nodes = full.platform_output.accesskit_update.expect("a tree").nodes;
+                }
+                nodes
+                    .iter()
+                    .filter(|(_, node)| node.role() == egui::accesskit::Role::Button)
+                    .filter_map(|(_, node)| node.label().map(str::to_string))
+                    .collect::<Vec<String>>()
+            };
+            let real = ["Remove completely", "Run uninstaller"];
+            let preview = ["Preview complete removal", "Preview uninstaller"];
+            let (shown, gone) = if dry_run {
+                (preview, real)
+            } else {
+                (real, preview)
+            };
+            let buttons = labels(&mut app);
+            for label in shown {
+                assert!(buttons.iter().any(|b| b == label), "{label} in {buttons:?}");
+            }
+            for label in gone {
+                assert!(
+                    !buttons.iter().any(|b| b == label),
+                    "{label} in {buttons:?}"
+                );
+            }
+
+            let report = stand_in_scan(&program);
+            app.confirm = Some(Confirm::Complete(program, app.safety_ctx(), report, None));
+            let buttons = labels(&mut app);
+            assert!(buttons.iter().any(|b| b == "Cancel"), "{buttons:?}");
+            assert!(!buttons.iter().any(|b| b == gone[0]), "{buttons:?}");
+        }
     }
 
     #[test]

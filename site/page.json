@@ -126,7 +126,7 @@
       "label": "Preview",
       "title": "See every item before it goes",
       "body": [
-        "With Dry run on, Remove completely changes nothing. It lists each item it would remove and each running process it would close."
+        "With Dry run on, the button reads Preview complete removal and changes nothing. It lists each item it would remove and each running process it would close."
       ],
       "main": {
         "name": "f5",
@@ -197,11 +197,11 @@
     }
   },
   "new": {
-    "version": "0.2.32",
+    "version": "0.2.33",
     "items": [
-      "Traces and the Recycle Bin say when a folder or a list could not be read.",
-      "An uninstaller that runs on its own no longer keeps Oxidize waiting without end.",
-      "An entry can be taken off the protected list with the keyboard."
+      "Restart as administrator keeps Dry run and backups as you ticked them.",
+      "While Dry run is on, the buttons that remove a program say Preview.",
+      "A restored service stays after the next restart of Windows."
     ]
   },
   "requirements": [

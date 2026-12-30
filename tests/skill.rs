@@ -1,5 +1,5 @@
 // What the assistant skill on the download page tells an assistant to run, held against its own safety rules.
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use oxidize::cli::Cli;
 
 const SKILL: &str = include_str!("../site/skill/oxidize/SKILL.md");
@@ -139,4 +139,135 @@ fn the_program_keeps_a_backup_only_when_asked_as_the_skill_says() {
     };
     assert!(!asked(&["-y", "--json"]));
     assert!(asked(&["-y", "--json", "--backup"]));
+}
+
+const CLI_DOC: &str = include_str!("../docs/cli.md");
+
+/// The line of `text` that starts with `start`.
+fn line_of<'a>(text: &'a str, start: &str) -> &'a str {
+    let found = text.lines().find(|l| l.starts_with(start));
+    found.unwrap_or_else(|| panic!("no line starts with {start}"))
+}
+
+#[test]
+fn yes_is_told_with_the_questions_it_leaves_unanswered() {
+    let yes = Cli::command();
+    let yes = yes.get_arguments().find(|a| a.get_id() == "yes").unwrap();
+    let help = yes.get_help().unwrap().to_string();
+    let told = [
+        ("--help", help.as_str()),
+        ("commands.md", line_of(REFERENCES[0], "| `-y`, `--yes` |")),
+        ("docs/cli.md", line_of(CLI_DOC, "| `-y`, `--yes` |")),
+        ("SKILL.md", line_of(SKILL, "- `-y` answers yes")),
+    ];
+    // Neither a failed uninstaller's list nor a restore over what differs is answered by -y.
+    for (place, text) in told {
+        for word in ["documents", "failed uninstaller", "restore"] {
+            assert!(text.contains(word), "{place} leaves out {word}: {text}");
+        }
+    }
+}
+
+/// The sentence of `text` that starts with `start`, joined across lines.
+fn sentence_of(text: &str, start: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let at = text.find(start).unwrap_or_else(|| panic!("no {start}"));
+    let rest = &text[at..];
+    rest[..rest.find(". ").unwrap_or(rest.len())].to_string()
+}
+
+#[test]
+fn orphans_alone_is_told_to_take_no_folder() {
+    let cli = Cli::command();
+    let clean = cli.find_subcommand("clean").unwrap();
+    let orphans = clean
+        .get_arguments()
+        .find(|a| a.get_id() == "orphans")
+        .unwrap();
+    let help = orphans.get_help().unwrap().to_string();
+    // The flag's own help: a removed program's folder is Medium at most.
+    assert!(help.contains("Medium at most"), "{help}");
+    let places = [
+        ("docs/cli.md", CLI_DOC),
+        ("SKILL.md", SKILL),
+        ("commands.md", REFERENCES[0]),
+    ];
+    for (place, text) in places {
+        // --level medium takes them as well, so only the flag alone takes none.
+        assert!(!text.contains("`--orphans` takes"), "{place}");
+        let told = sentence_of(text, "`--orphans` alone takes no folder");
+        assert!(!told.contains("high-confidence"), "{place}: {told}");
+    }
+}
+
+#[test]
+fn every_flag_of_every_command_is_in_the_command_reference() {
+    let commands = REFERENCES[0];
+    let cli = Cli::command();
+    let mut missing = Vec::new();
+    for sub in cli.get_subcommands() {
+        for arg in sub.get_arguments().filter(|a| !a.is_hide_set()) {
+            let Some(long) = arg.get_long() else {
+                continue;
+            };
+            // The whole flag, so --recycle-bin-days does not stand in for --recycle-bin.
+            let forms = ["`--{long}`", "`--{long} ", "[--{long}]", "[--{long} "];
+            let forms = forms.map(|f| f.replace("{long}", long));
+            if !forms.iter().any(|f| commands.contains(f.as_str())) {
+                missing.push(format!("{} --{long}", sub.get_name()));
+            }
+        }
+    }
+    assert_eq!(missing, Vec::<String>::new());
+}
+
+/// The part of json-output.md under the heading `## name`.
+fn json_section(name: &str) -> String {
+    let heading = format!("## {name}");
+    let mut lines = REFERENCES[1]
+        .lines()
+        .skip_while(|l| l.trim_end() != heading);
+    assert!(lines.next().is_some(), "no {heading}");
+    let section: Vec<_> = lines.take_while(|l| !l.starts_with("## ")).collect();
+    section.join("\n")
+}
+
+#[test]
+fn every_field_clean_prints_is_in_the_json_reference() {
+    let clean = json_section("clean");
+    // As cmd_clean, clean_plan_json, Analysis and cmd_clean_traces print them.
+    let plan = [
+        "backup",
+        "analysis",
+        "chosen",
+        "chosen_folders",
+        "chosen_outright",
+    ];
+    let plan_more = ["chosen_bytes", "summary", "orphans_waiting", "machine_only"];
+    let cleaned = [
+        "cleaned",
+        "freed",
+        "summary",
+        "machine_only",
+        "orphans_waiting",
+    ];
+    let summary = ["bytes", "count", "protected", "categories"];
+    let traces = ["traces", "cleared", "count", "bytes", "machine_only"];
+    let trace = ["trace", "count", "bytes", "count_known", "kept", "notes"];
+    let all = [&plan[..], &plan_more, &cleaned, &summary, &traces, &trace];
+    for field in all.concat() {
+        let named =
+            clean.contains(&format!("\"{field}\"")) || clean.contains(&format!("`{field}`"));
+        assert!(named, "{field}");
+    }
+    assert!(clean.contains("--traces"));
+}
+
+#[test]
+fn clearing_no_backups_is_not_told_as_cancelled() {
+    // cmd_backups answers --clear with no backup before any question: cancelled false, exit 0.
+    let backups = json_section("backups");
+    let told = sentence_of(&backups, "With `--json` and without `-y`");
+    assert!(told.contains("no backup"), "{told}");
+    assert!(told.contains("`\"cancelled\": false`"), "{told}");
 }

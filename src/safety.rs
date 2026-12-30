@@ -212,16 +212,15 @@ pub fn is_elevated() -> bool {
     false
 }
 
-/// Relaunch the current process through the shell "runas" verb (UAC prompt),
-/// forwarding our arguments, without waiting for it. Exit after this
+/// Relaunch this program through the shell "runas" verb (UAC prompt) with
+/// `args` in place of our own, without waiting for it. Exit after this
 /// returns `Ok`.
 #[cfg(windows)]
-pub fn relaunch_elevated() -> Result<()> {
+pub fn relaunch_elevated(args: &[String]) -> Result<()> {
     use windows::Win32::Foundation::CloseHandle;
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let list = crate::clean::protect::users_list_path();
-    let process = shell_runas(&elevated_params(list.as_deref(), None, &args))?;
+    let process = shell_runas(&elevated_params(list.as_deref(), None, args))?;
     unsafe {
         let _ = CloseHandle(process);
     }
@@ -438,7 +437,7 @@ fn quote_arg(arg: &str) -> String {
 }
 
 #[cfg(not(windows))]
-pub fn relaunch_elevated() -> Result<()> {
+pub fn relaunch_elevated(_args: &[String]) -> Result<()> {
     bail!("elevation is only supported on Windows")
 }
 
@@ -558,8 +557,9 @@ pub(crate) fn remove_as_shown(
         };
         outcome.attempted =
             items.len() - outcome.kept - outcome.items.iter().filter(staying).count();
+        // What changed stays, as in the real run, and keeps its folder or key.
         (outcome.emptied_parents, outcome.emptied_keys) =
-            would_empty(items, ctx.keep_emptied_parents);
+            would_empty_but(items, ctx.keep_emptied_parents, &|l| again.changed(l));
         return Ok(outcome);
     }
 
@@ -700,6 +700,15 @@ pub(crate) fn remove_as_shown(
 /// removing `items` leaves them empty, named the way the real run names
 /// them. Only an item that is there counts, as only that one is removed.
 pub fn would_empty(items: &[Leftover], keep_emptied_parents: bool) -> (Vec<PathBuf>, Vec<String>) {
+    would_empty_but(items, keep_emptied_parents, &|_| false)
+}
+
+/// [`would_empty`], with the items `stays` names left where they are as well.
+fn would_empty_but(
+    items: &[Leftover],
+    keep_emptied_parents: bool,
+    stays: &dyn Fn(&Leftover) -> bool,
+) -> (Vec<PathBuf>, Vec<String>) {
     let mut folders = if keep_emptied_parents {
         Vec::new()
     } else {
@@ -710,7 +719,7 @@ pub fn would_empty(items: &[Leftover], keep_emptied_parents: bool) -> (Vec<PathB
     let reach = Reach::now();
     let kept: Vec<&Leftover> = items
         .iter()
-        .filter(|l| kept_reason(l, &reach).is_some())
+        .filter(|l| stays(l) || kept_reason(l, &reach).is_some())
         .collect();
     folders.retain(|f| {
         !kept
@@ -1292,6 +1301,80 @@ mod tests {
         assert_eq!(outcome.emptied_parents, std::slice::from_ref(&vendor));
         assert!(!vendor.exists());
         assert!(busy.join("other product.txt").exists());
+    }
+
+    #[test]
+    fn a_dry_run_names_no_folder_or_key_that_a_changed_item_keeps() {
+        struct Vendor(String);
+        impl Drop for Vendor {
+            fn drop(&mut self) {
+                let _ = registry::delete_key_tree(Hive::CurrentUser, &self.0);
+            }
+        }
+        let base = crate::backup::TestDir::new("oxidize_dry_changed_test");
+        let vendor = base.join("Example Vendor");
+        let (product, tool) = (vendor.join("Example Product"), vendor.join("Example Tool"));
+        for dir in [&product, &tool] {
+            std::fs::create_dir_all(dir.join("cache")).unwrap();
+            std::fs::write(dir.join("cache").join("a.bin"), "x").unwrap();
+        }
+        // The list held the tool for a file that was gone, and that file is back.
+        let back = base.join("tool.exe");
+        std::fs::write(&back, "x").unwrap();
+        let changed = |mut l: Leftover| {
+            l.seen = Some(std::sync::Arc::new(crate::scanner::again::Seen::of_gone(
+                back.clone(),
+            )));
+            l
+        };
+        let vendor_key = Vendor(format!(r"Software\OxidizeDryChanged{}", std::process::id()));
+        let product_key = format!(r"{}\Example Product", vendor_key.0);
+        let tool_key = format!(r"{}\Example Tool", vendor_key.0);
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        hkcu.create_subkey(&product_key).unwrap();
+        hkcu.create_subkey(&tool_key).unwrap();
+        let dir = |p: &Path| {
+            let high = Confidence::High;
+            Leftover::fs(
+                LeftoverKind::Directory,
+                p.to_path_buf(),
+                high,
+                "test",
+                None,
+                false,
+            )
+        };
+        let key = |sub: &str| Leftover::reg_key(Hive::CurrentUser, sub, Confidence::High, "test");
+        let items = [
+            dir(&product),
+            changed(dir(&tool)),
+            // One inside the changed folder still goes; the folder stays.
+            dir(&tool.join("cache")),
+            key(&product_key),
+            changed(key(&tool_key)),
+        ];
+        let run = |dry_run: bool| {
+            let ctx = SafetyContext {
+                dry_run,
+                make_backups: false,
+                keep_emptied_parents: false,
+            };
+            remove_leftovers(&items, "Example Product", &ctx).unwrap()
+        };
+        let dry = run(true);
+        assert!(
+            matches!(dry.items[1].status, ItemStatus::Changed),
+            "{:?}",
+            dry.items
+        );
+        assert!(dry.emptied_parents.is_empty(), "{:?}", dry.emptied_parents);
+        assert!(dry.emptied_keys.is_empty(), "{:?}", dry.emptied_keys);
+        // The real run keeps the same.
+        let real = run(false);
+        assert_eq!(real.emptied_parents, dry.emptied_parents);
+        assert_eq!(real.emptied_keys, dry.emptied_keys);
+        assert!(!product.exists() && tool.exists() && !tool.join("cache").exists());
+        assert!(registry::key_exists(Hive::CurrentUser, &tool_key));
     }
 
     #[test]

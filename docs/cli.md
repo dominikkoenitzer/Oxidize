@@ -16,7 +16,7 @@ already gone; while it is still installed, use `oxidize uninstall`.
 
 `oxidize clean` only shows what it would clean; `--yes` cleans it. Without a
 category flag it takes the safe set, with one or more it takes exactly those.
-`--orphans` takes high-confidence folders, `--medium` and `--all` widen it as
+`--orphans` alone takes no folder; `--medium` and `--all` widen it as
 for leftovers; a removed program's folder is found by its name alone, so it is
 Medium. `--elevate` brings back the elevated run's output, because
 `clean` never asks a question.
@@ -114,7 +114,7 @@ one flag: `--level high`, `--level medium` or `--level low`.
 | flag | |
 |---|---|
 | `--dry-run` | show what would happen, change nothing |
-| `-y`, `--yes` | answer yes to every prompt but the one about your own documents, which stay |
+| `-y`, `--yes` | answer yes to every prompt but three, which stay no: your own documents, the list a failed uninstaller leaves, and whether `restore` writes over what is different now |
 | `--json` | machine-readable output |
 | `--no-color` | plain output without colour |
 | `--elevate` | relaunch as administrator |

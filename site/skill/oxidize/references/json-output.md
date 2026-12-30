@@ -217,15 +217,15 @@ With `--uninstall`: the one-program `uninstall` object. No match is an error wit
 ## backups
 
 - The list: an array of Backup, newest first.
-- `--delete NAME` or `--clear`: `{ "deleted": [names], "cancelled": bool }`. In a dry run the key is `"would_delete"`. With `--json` and without `-y`: `"cancelled": true`, an empty list and exit code 5. With `--clear`, a backup that could not be deleted is left out of `deleted`, the others still go, and the exit code is 4.
+- `--delete NAME` or `--clear`: `{ "deleted": [names], "cancelled": bool }`. In a dry run the key is `"would_delete"`. With `--json` and without `-y`: `"cancelled": true`, an empty list and exit code 5, but `--clear` with no backup to delete asks nothing, prints `"cancelled": false` and exits with 0. With `--clear`, a backup that could not be deleted is left out of `deleted`, the others still go, and the exit code is 4.
 
 ## clean
 
 Without `--yes`, or with `--dry-run`:
 
 ```
-{ "backup": bool, "analysis": { "findings": [Finding], "elevated": bool, "recycle_bin_days": number, "protected": [string] },
-  "chosen": [category], "chosen_folders": [path], "chosen_outright": [path], "chosen_bytes": number }
+{ "backup": bool, "analysis": { "findings": [Finding], "elevated": bool, "recycle_bin_days": number, "protected": [string], "machine_only": bool },
+  "chosen": [category], "chosen_folders": [path], "chosen_outright": [path], "chosen_bytes": number, "summary": Summary, "orphans_waiting": number }
 ```
 
 `category` is one of `"temp"`, `"crash-dumps"`, `"recycle-bin"`, `"browser-cache"`, `"component-store"`, `"delivery-optimization"`, `"windows-old"`, `"orphans"`, `"build-output"`. A Finding is `{ "category", "bytes", "count", "size_known", "kept": [Kept], "notes": [string], "needs_admin", "preselected" }`, plus `"folders"` for `orphans`: each `{ "path", "bytes", "modified", "confidence", "reason", "needs_admin", "proven_dead" }`, `"dumps"` for `crash-dumps`: each `{ "path", "bytes", "files", "program" }`, with `program` null where the name does not say it, and `"build_folders"` for `build-output`: each `{ "path", "bytes", "unchanged_days", "checkout" }`, with `checkout` the git checkout it lies in or null. Each of the three is left out when empty. `"skipped": true` marks a category that was not looked into as it was not asked for: `build-output` without `--build-output`; such a finding is empty, and `skipped` is left out otherwise. `proven_dead` is always false and `chosen_outright` always empty; both are kept for scripts that read them. `backup` is true with `--backup`; when false, every chosen folder of a removed program is deleted for good. `size_known` is false for the component store, whose cleanup only DISM can size. A Kept is `{ "code", "reason", "count", "bytes" }`, with `code` one of `"recent"`, `"recently_deleted"`, `"in_use"`, `"changed"`, `"documents"`, `"protected"`, `"repository"`, `"access_denied"`, `"unreadable"`, `"needs_admin"`, `"running"`, `"pinned"`, `"left_out"`, `"uncommitted"`, `"checkout_unknown"`, `"failed"`.
@@ -233,10 +233,15 @@ Without `--yes`, or with `--dry-run`:
 With `--yes`:
 
 ```
-{ "cleaned": [ { "category", "freed", "removed", "kept": [Kept], "backup", "notes" } ], "freed": number }
+{ "cleaned": [ { "category", "freed", "removed", "kept": [Kept], "backup", "notes" } ], "freed": number,
+  "summary": Summary, "machine_only": bool, "orphans_waiting": number }
 ```
 
 `backup` is the backup the folders of removed programs went into, or null; it is always null without `--backup`. A category with a `failed` entry in `kept` makes the exit code 4.
+
+Both shapes: a Summary is `{ "bytes", "count", "protected": { "count", "bytes" }, "categories" }`, with `categories` the same three per category id; before a cleaning it counts what each category holds, after it what went, and `protected` what the protected list kept. `machine_only` is true when the run is not under the account that is signed in, so what belongs to an account is left out. `orphans_waiting` is the number of Medium folders of removed programs that `--medium` would add, 0 unless `--orphans` was given.
+
+With `--traces`: `{ "traces": [Trace], "count": number, "bytes": number }`, with `--yes` `"cleared"` in place of `"traces"`. A Trace is `{ "trace", "count", "bytes", "count_known", "kept": [Kept], "notes" }`: `trace` is one of `"recent-items"`, `"jump-lists"`, `"recent-docs"`, `"dialog-history"`, `"run-history"`, `"typed-paths"`, `"search-history"`, `"launch-counts"`, `"thumbnails"`, `"clipboard"`, and `count_known` is false where only the size says anything or Windows does not say. `count` and `bytes` are what would go, or what went. Under another account than the one signed in it prints `{ "traces": [], "count": 0, "bytes": 0, "machine_only": true }`. A trace with a `failed`, `in_use` or `access_denied` entry in `kept` makes the exit code 4.
 
 ## restore
 

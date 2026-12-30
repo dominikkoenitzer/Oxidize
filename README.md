@@ -1,23 +1,34 @@
 # Oxidize
 
-Oxidize uninstalls Windows programs and removes what they leave behind.
+Oxidize uninstalls Windows programs and removes what they leave behind, such
+as registry keys, folders and scheduled tasks. Remove completely shows you what
+Oxidize would take before anything goes.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="site/img/hero-dark-1440.webp">
   <img src="site/img/hero-light-1440.webp" width="720" alt="Oxidize with Quillmark selected and the seven items that belong to it, grouped by kind, each with how sure Oxidize is and why">
 </picture>
 
-[Download Oxidize](https://portfolio-izanagi.vercel.app/projects/oxidize), then double-click it.
+A removal is permanent. For a way back, turn on Back up before deleting in the
+Options menu first; Undo then puts back what Oxidize removed, but not what the
+program's own uninstaller took. Oxidize itself never goes online.
 
-The file is not signed, so Windows may say "Windows protected your PC"; click More info, then Run anyway.
+## Start
 
-There is nothing to install. The command-line version and a zip with both are
-under [Other ways to install](docs/install.md).
+1. [Download Oxidize](https://portfolio-izanagi.vercel.app/projects/oxidize)
+   and double-click it. There is nothing to install. It is not signed, so
+   Windows may say "Windows protected your PC": click More info, then Run
+   anyway.
+2. For a program installed for all users, click Restart as administrator
+   first. Your settings for Dry run and backups stay.
+3. In Options, turn on Dry run. Select a program, click Preview complete
+   removal, and click it once more under the list. Nothing changes.
+4. If the list is right, turn Dry run off, turn on Back up before deleting if
+   you want a way back, and click Remove completely again.
 
-To update, download the file again and replace the old one. Every release uses
-the same file names, so the links here always get the latest version.
-The latest version is 0.2.32; [CHANGELOG.md](CHANGELOG.md) lists what each
-release changed.
+You need 64-bit Windows 10 or 11, and administrator rights to remove programs
+installed for all users. The command-line version, a zip with both and how to
+check a download are under [Other ways to install](docs/install.md).
 
 ## What it does
 
@@ -109,6 +120,13 @@ path to `oxidize.exe`:
 ```
 
 More in [docs/mcp.md](docs/mcp.md).
+
+## Update
+
+To update, download the file again and replace the old one. Every release uses
+the same file names, so the links here always get the latest version.
+The latest version is 0.2.33; [CHANGELOG.md](CHANGELOG.md) lists what each
+release changed.
 
 ## Build from source
 
