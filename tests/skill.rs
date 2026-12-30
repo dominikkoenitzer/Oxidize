@@ -342,3 +342,32 @@ fn the_dry_run_of_a_removal_is_told_with_every_status_it_gives() {
         assert!(told.contains(&format!("\"{status}\"")), "{status}: {told}");
     }
 }
+
+#[test]
+fn the_json_page_names_each_command_whose_dry_run_has_another_shape() {
+    let commands = include_str!("../src/commands.rs");
+    let commands = commands.split("#[cfg(test)]").next().unwrap();
+    let intro = REFERENCES[1]
+        .lines()
+        .find(|l| l.starts_with("Optional fields are"))
+        .unwrap();
+    // A key of its own in a dry run.
+    let keys: Vec<&str> = commands
+        .split("if g.dry_run { \"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap())
+        .collect();
+    assert_eq!(keys, ["would_delete"]);
+    for key in keys {
+        assert!(intro.contains(&format!("`{key}`")), "{key}: {intro}");
+    }
+    // A command that prints its plan in a dry run, even with `--yes`.
+    let plans: Vec<&str> = commands
+        .split("\nfn cmd_")
+        .skip(1)
+        .filter(|f| f.contains("let run = g.yes && !g.dry_run;"))
+        .map(|f| f.split('(').next().unwrap())
+        .collect();
+    assert_eq!(plans, ["clean", "clean_traces"]);
+    assert!(intro.contains("`clean`"), "{intro}");
+}

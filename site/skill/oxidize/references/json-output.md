@@ -2,7 +2,7 @@
 
 Every command takes `--json` and prints exactly one pretty-printed JSON document on stdout. Warnings go to stderr as `warning: <message>`; `list` can print one when Store apps cannot be read. A command line that does not parse prints its message on stderr, not JSON, and exits with 2.
 
-Optional fields are `null`, not left out, unless a field below is marked as sometimes missing. There is no `dry_run` field. A dry run of `uninstall` has fields of its own, listed there; every other command has the same shape in a dry run as in a real run.
+Optional fields are `null`, not left out, unless a field below is marked as sometimes missing. There is no `dry_run` field. A dry run of `uninstall` has fields of its own, listed there; every other command has the same shape in a dry run as in a real run, except `backups --delete` and `--clear`, whose list is `would_delete`, and `clean`, which prints what it would clean.
 
 ## Errors
 
