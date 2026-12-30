@@ -750,6 +750,10 @@ pub fn clear(places: &TracePlaces, protected: &Protected, shell: &dyn Shell) -> 
             done.count = b.count.saturating_sub(a.count);
             done.bytes = b.bytes.saturating_sub(a.bytes);
             done.kept = a.kept.clone();
+            if !b.trace.keys().is_empty() || b.trace == Trace::LaunchCounts {
+                // A list that cannot be opened was noted with its reason when it was cleared.
+                done.kept.retain(|k| k.reason != KeptReason::Unreadable);
+            }
             let mut explained = 0;
             for (_, r, n, bytes) in problems.iter().filter(|p| p.0 == b.trace) {
                 explained += n;
