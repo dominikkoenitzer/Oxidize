@@ -2451,7 +2451,7 @@ fn the_plan_names_a_flag_only_where_naming_it_takes_or_tries_something() {
     for named in [false, true] {
         assert_eq!(
             running.not_chosen_line(named),
-            "nothing to clean here now: Lumen is running"
+            "nothing can be cleaned here now: Lumen is running"
         );
     }
     for reason in [
@@ -2462,7 +2462,7 @@ fn the_plan_names_a_flag_only_where_naming_it_takes_or_tries_something() {
     ] {
         let f = all_kept(Category::Temp, reason.clone());
         for named in [false, true] {
-            let line = format!("nothing to clean here now: {}", reason.text());
+            let line = format!("nothing can be cleaned here now: {}", reason.text());
             assert_eq!(f.not_chosen_line(named), line);
         }
     }
@@ -2470,7 +2470,7 @@ fn the_plan_names_a_flag_only_where_naming_it_takes_or_tries_something() {
     two.keep(KeptReason::LeftOut, 2, 10);
     assert_eq!(
         two.not_chosen_line(true),
-        "nothing to clean here now: in use by a running program, left out as asked"
+        "nothing can be cleaned here now: in use by a running program, left out as asked"
     );
     // Something to take, something that needs rights and something not looked into keep their flag.
     let mut takes = Finding::new(Category::RecycleBin);
@@ -2488,6 +2488,18 @@ fn the_plan_names_a_flag_only_where_naming_it_takes_or_tries_something() {
     for named in [false, true] {
         assert_eq!(empty.not_chosen_line(named), "nothing to clean here now");
     }
+}
+
+#[test]
+fn a_category_whose_analysis_stopped_is_not_told_as_nothing_to_clean() {
+    let f = stopped(Category::Temp);
+    assert!(f.untried().is_some());
+    assert_eq!(f.not_chosen_line(false), "add --temp");
+    assert_eq!(f.not_chosen_line(true), "could not be tried");
+    assert_ne!(f.held_word(), None);
+    let stays = stays_text(&f.kept).unwrap();
+    assert!(stays.contains("stopped unexpectedly"), "{stays}");
+    assert!(!stays.contains('0'), "{stays}");
 }
 
 #[test]

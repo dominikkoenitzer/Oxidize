@@ -903,6 +903,21 @@ fn category_row(
     }
 }
 
+/// What choosing a category would free, as its row says it.
+fn would_free(f: &Finding, bytes: u64) -> String {
+    if f.skipped {
+        "not looked for yet".to_string()
+    } else if bytes > 0 {
+        util::human_size(bytes)
+    } else if !f.actionable() {
+        f.held_word().unwrap_or("nothing found").to_string()
+    } else if !f.size_known {
+        "measured afterwards".to_string()
+    } else {
+        util::human_size(bytes)
+    }
+}
+
 /// The panel for one category: what it is, what it would free, what stays
 /// and why, and for the folders of removed programs each folder.
 fn category_detail(
@@ -918,14 +933,7 @@ fn category_detail(
     ui.add(egui::Label::new(RichText::new(f.category.about()).color(t.weak)).wrap());
     ui.add_space(10.0);
     let bytes = shown_bytes(state, f);
-    let size = if f.skipped {
-        "not looked for yet".to_string()
-    } else if !f.size_known && bytes == 0 {
-        "measured afterwards".to_string()
-    } else {
-        util::human_size(bytes)
-    };
-    fact(ui, t, "Would free", &size);
+    fact(ui, t, "Would free", &would_free(f, bytes));
     if f.category == Category::Orphans && !f.folders.is_empty() {
         let all: u64 = f.folders.iter().map(|o| o.bytes).sum();
         fact(
@@ -1223,6 +1231,23 @@ pub(crate) mod tests {
     use super::*;
     use oxidize::clean::windows::{StoreReport, Tools};
     use oxidize::clean::{analyse, Options, OrphanItem};
+
+    #[test]
+    fn the_panel_says_what_keeps_a_category_and_not_that_it_is_measured_later() {
+        let mut store = Finding::new(Category::ComponentStore);
+        store.size_known = false;
+        store.kept.push(clean::Kept {
+            reason: clean::KeptReason::NeedsAdmin,
+            count: 0,
+            bytes: 0,
+        });
+        assert_eq!(would_free(&store, 0), "needs administrator");
+        assert_eq!(
+            would_free(&Finding::new(Category::Temp), 0),
+            "nothing found"
+        );
+        assert_eq!(would_free(&store, 2048), "2.0 KB");
+    }
 
     struct NoTools;
 

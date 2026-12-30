@@ -355,6 +355,17 @@ pub struct Finding {
     temp_roots: Vec<PathBuf>,
 }
 
+/// A category whose analysis stopped: something in it may be there to clean, so it counts as failed.
+fn stopped(category: Category) -> Finding {
+    let mut f = Finding::new(category);
+    f.keep(
+        KeptReason::Failed("the analysis of this category stopped unexpectedly".into()),
+        0,
+        0,
+    );
+    f
+}
+
 impl Finding {
     fn new(category: Category) -> Self {
         Finding {
@@ -416,7 +427,7 @@ impl Finding {
         if held.is_empty() {
             "nothing to clean here now".to_string()
         } else {
-            format!("nothing to clean here now: {}", held.join(", "))
+            format!("nothing can be cleaned here now: {}", held.join(", "))
         }
     }
 
@@ -950,14 +961,7 @@ pub fn analyse(places: &Places, opts: &Options) -> Analysis {
         ];
         jobs.into_iter()
             .zip(Category::ALL)
-            .map(|(j, c)| {
-                j.join().unwrap_or_else(|_| {
-                    let mut f = Finding::new(c);
-                    f.notes
-                        .push("the analysis of this category stopped unexpectedly".into());
-                    f
-                })
-            })
+            .map(|(j, c)| j.join().unwrap_or_else(|_| stopped(c)))
             .collect::<Vec<_>>()
     });
     findings.sort_by_key(|f| f.category);
