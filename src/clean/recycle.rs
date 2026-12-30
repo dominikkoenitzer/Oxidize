@@ -199,7 +199,13 @@ pub fn delete(items: &[BinItem], protected: &Protected, kept: &mut Vec<Kept>) ->
                 }
             };
             if let Err(e) = result {
-                super::files::add(kept, reason_of(&e), 1, item.bytes);
+                // A folder can go in part: only what is left stays, the rest is freed.
+                let left = match fs::symlink_metadata(data) {
+                    Ok(meta) if meta.is_dir() => crate::scanner::dir_size(data).min(item.bytes),
+                    _ => item.bytes,
+                };
+                freed += item.bytes - left;
+                super::files::add(kept, reason_of(&e), 1, left);
                 continue;
             }
         }
@@ -542,6 +548,61 @@ pub(crate) mod tests {
         let mut kept = Vec::new();
         assert!(read(&root.join("S-1-5-21-1"), &mut kept).is_empty());
         assert!(kept.is_empty(), "{kept:?}");
+    }
+
+    /// Keep `file` from being deleted until the guard goes.
+    #[cfg(windows)]
+    fn undeletable(file: &Path) -> impl Drop {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(file)
+            .unwrap()
+    }
+
+    /// Keep `file` from being deleted until the guard goes.
+    #[cfg(not(windows))]
+    fn undeletable(file: &Path) -> impl Drop {
+        use std::os::unix::fs::PermissionsExt;
+        struct Open(PathBuf);
+        impl Drop for Open {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let dir = file.parent().unwrap().to_path_buf();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        Open(dir)
+    }
+
+    #[test]
+    fn a_folder_that_goes_in_part_frees_what_went_and_keeps_what_is_left() {
+        let bin = fixture("bin_in_part");
+        let data = bin.join("$RAAAAAA");
+        for i in 0..12 {
+            let dir = data.join(format!("d{i}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("f.bin"), vec![1u8; 100]).unwrap();
+        }
+        let deleted = SystemTime::now() - Duration::from_secs(40 * 86_400);
+        fs::write(
+            bin.join("$IAAAAAA"),
+            info_v2(1200, deleted, r"C:\Docs\folder"),
+        )
+        .unwrap();
+        let all = items(&bin);
+        let held = undeletable(&data.join("d5").join("f.bin"));
+        let mut kept = Vec::new();
+        let (freed, gone) = delete(&all, &Protected::default(), &mut kept);
+        drop(held);
+        let left = crate::scanner::dir_size(&data);
+        assert!(left > 0 && gone == 0, "{kept:?}");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!((kept[0].count, kept[0].bytes), (1, left));
+        assert_eq!(freed, 1200 - left);
+        assert!(bin.join("$IAAAAAA").exists());
+        let _ = fs::remove_dir_all(&bin);
     }
 
     #[test]
