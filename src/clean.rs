@@ -53,6 +53,8 @@ pub const TEMP_DAYS: u64 = 7;
 pub const RECYCLE_DAYS: u64 = 30;
 /// The name backups of a cleanup carry.
 pub const BACKUP_LABEL: &str = "Clean up";
+/// Said where something needs administrator rights.
+pub const ELEVATE: &str = "Add --elevate to include it.";
 
 const DAY: u64 = 86_400;
 
@@ -385,6 +387,21 @@ impl Finding {
         files::add(&mut self.kept, reason, count, bytes);
     }
 
+    /// Why nothing here can be tried although something is left to try, or
+    /// none: it needs administrator rights, or something in it failed.
+    pub fn untried(&self) -> Option<String> {
+        if self.actionable() || self.skipped {
+            return None;
+        }
+        if self.kept.iter().any(|k| k.reason == KeptReason::NeedsAdmin) {
+            return Some(ELEVATE.to_string());
+        }
+        self.kept
+            .iter()
+            .any(|k| matches!(k.reason, KeptReason::Failed(_)))
+            .then(|| "could not be tried".to_string())
+    }
+
     fn take_walk(&mut self, walk: files::Walk, rule: Rule) {
         self.bytes += walk.bytes();
         self.count += walk.files();
@@ -561,6 +578,26 @@ impl Analysis {
             folders,
             outright: Vec::new(),
         }
+    }
+
+    /// The categories asked for by name that the choice leaves out although
+    /// something in them could not be tried: it needs administrator rights,
+    /// or its count failed. Each comes back as a cleaning that removed
+    /// nothing, with what stays and why. Empty and protected ones do not.
+    pub fn not_tried(&self, named: &[Category], choice: &Choice) -> Vec<Cleaned> {
+        self.findings
+            .iter()
+            .filter(|f| named.contains(&f.category) && !choice.categories.contains(&f.category))
+            .filter(|f| f.untried().is_some())
+            .map(|f| {
+                let mut c = Cleaned::new(f.category);
+                for k in &f.kept {
+                    c.keep(k.reason.clone(), k.count, k.bytes);
+                }
+                c.notes.extend(f.untried().filter(|why| why == ELEVATE));
+                c
+            })
+            .collect()
     }
 
     /// The orphan folders at Medium that a choice leaves, which `--medium`

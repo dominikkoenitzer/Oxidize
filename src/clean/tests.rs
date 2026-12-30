@@ -2246,3 +2246,77 @@ fn a_run_by_another_account_cleans_nothing_of_an_account() {
         );
     }
 }
+
+#[test]
+fn a_category_named_that_cannot_be_tried_is_reported_not_dropped() {
+    let pc = Pc::new("not_tried");
+    pc.fill();
+    let tools = FakeTools::default();
+    let a = analyse_with(&pc, &Protected::default(), false, &[], &tools, &no_orphans);
+    // Without administrator rights Windows.old is only counted, so naming it chooses nothing.
+    let named = [Category::WindowsOld];
+    let choice = a.choice(&named, Confidence::High);
+    assert!(choice.categories.is_empty());
+    let untried = a.not_tried(&named, &choice);
+    assert_eq!(untried.len(), 1, "{untried:#?}");
+    let old = &untried[0];
+    assert_eq!(
+        (old.category, old.freed, old.removed),
+        (Category::WindowsOld, 0, 0)
+    );
+    assert_eq!(kept(&old.kept, &KeptReason::NeedsAdmin), (1, 9000));
+    assert_eq!(old.notes, [ELEVATE]);
+
+    // One that runs, one that needs rights and one with nothing in it.
+    let named = [
+        Category::Temp,
+        Category::ComponentStore,
+        Category::DeliveryOptimization,
+    ];
+    let choice = a.choice(&named, Confidence::High);
+    assert_eq!(choice.categories, [Category::Temp]);
+    let untried: Vec<Category> = a
+        .not_tried(&named, &choice)
+        .iter()
+        .map(|c| c.category)
+        .collect();
+    assert_eq!(untried, [Category::ComponentStore]);
+    // The safe set names nothing, so it never fails for what needs rights.
+    assert!(a.not_tried(&[], &a.default_choice()).is_empty());
+
+    // Temp with only Windows' own temp folder to clean is not chosen, and says so.
+    let only_windows = Pc::new("not_tried_temp");
+    let windows_temp = only_windows.places.windows_temp.clone().unwrap();
+    file_aged(&windows_temp.join("system.log"), 200, 30);
+    let a = analyse_with(
+        &only_windows,
+        &Protected::default(),
+        false,
+        &[],
+        &tools,
+        &no_orphans,
+    );
+    let named = [Category::Temp];
+    let choice = a.choice(&named, Confidence::High);
+    assert!(choice.categories.is_empty());
+    let untried = a.not_tried(&named, &choice);
+    assert_eq!(untried.len(), 1, "{untried:#?}");
+    assert_eq!(kept(&untried[0].kept, &KeptReason::NeedsAdmin), (1, 200));
+
+    // A protected Windows.old stays as it was.
+    let protected = Protected::new([pc.root.join("Windows.old").display().to_string()]);
+    let a = analyse_with(&pc, &protected, false, &[], &tools, &no_orphans);
+    let named = [Category::WindowsOld];
+    assert!(a
+        .not_tried(&named, &a.choice(&named, Confidence::High))
+        .is_empty());
+
+    // A count that failed is reported with its reason, with rights too.
+    let broken = FakeTools::default();
+    *broken.broken.lock().unwrap() = true;
+    let a = analyse_with(&pc, &Protected::default(), true, &[], &broken, &no_orphans);
+    let named = [Category::ComponentStore, Category::DeliveryOptimization];
+    let untried = a.not_tried(&named, &a.choice(&named, Confidence::High));
+    assert_eq!(untried.len(), 2, "{untried:#?}");
+    assert!(untried.iter().all(|c| c.failed() && c.notes.is_empty()));
+}

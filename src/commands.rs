@@ -3113,7 +3113,8 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
         return Ok(());
     }
 
-    if choice.categories.is_empty() {
+    let untried = analysis.not_tried(&named, &choice);
+    if choice.categories.is_empty() && untried.is_empty() {
         if g.json {
             println!(
                 "{}",
@@ -3132,11 +3133,20 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
         }
         return Ok(());
     }
-    if !g.json {
-        println!();
-        term::info("Cleaning...");
-    }
-    let done = clean::clean_this_pc(&places, &analysis, &choice, &protected, g.backup);
+    let done = if choice.categories.is_empty() {
+        if !g.json {
+            println!();
+            println!("Nothing chosen can be cleaned.");
+        }
+        Vec::new()
+    } else {
+        if !g.json {
+            println!();
+            term::info("Cleaning...");
+        }
+        clean::clean_this_pc(&places, &analysis, &choice, &protected, g.backup)
+    };
+    let (done, failed) = with_untried(done, untried);
     let freed: u64 = done.iter().map(|c| c.freed).sum();
     if g.json {
         println!(
@@ -3153,7 +3163,6 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
         print_cleaned(&done, freed);
         print_waiting_line(waiting, args.levels.level.is_some());
     }
-    let failed = done.iter().filter(|c| c.failed()).count();
     if failed > 0 {
         let message = format!(
             "{failed} of {} did not clean fully",
@@ -3162,6 +3171,15 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
         return Err(Failure::incomplete(message, true).into());
     }
     Ok(())
+}
+
+/// What a clean did with the categories asked for by name that it could not
+/// try, in the order of the categories, and how many did not clean fully.
+fn with_untried(mut done: Vec<Cleaned>, untried: Vec<Cleaned>) -> (Vec<Cleaned>, usize) {
+    let failed = done.iter().filter(|c| c.failed()).count() + untried.len();
+    done.extend(untried);
+    done.sort_by_key(|c| c.category);
+    (done, failed)
 }
 
 /// `oxidize clean --traces`: show the usage traces, or clear them with
@@ -3310,7 +3328,8 @@ fn print_clean_analysis(analysis: &Analysis, choice: &Choice, named: &[Category]
     for f in &rest {
         print_finding(f, None);
         let why = if named.contains(&f.category) {
-            "nothing to clean here now".to_string()
+            f.untried()
+                .unwrap_or_else(|| "nothing to clean here now".to_string())
         } else {
             format!("add --{}", f.category.id())
         };
@@ -6864,5 +6883,48 @@ mod tests {
         }
         let asked = ask(false, false).unwrap();
         assert!(asked.contains("1 document of your own"), "{asked}");
+    }
+
+    #[test]
+    fn a_category_that_could_not_be_tried_fails_the_clean() {
+        let cleaned = |category, reason| Cleaned {
+            category,
+            freed: 0,
+            removed: 0,
+            kept: vec![clean::Kept {
+                reason,
+                count: 1,
+                bytes: 9000,
+            }],
+            backup: None,
+            notes: Vec::new(),
+        };
+        let admin = clean::KeptReason::NeedsAdmin;
+        let temp = cleaned(Category::Temp, admin.clone());
+        let old = cleaned(Category::WindowsOld, admin.clone());
+        // Windows' own temp folder needing rights does not fail a temp clean that ran.
+        let (done, failed) = with_untried(vec![temp.clone()], Vec::new());
+        assert_eq!((done.len(), failed), (1, 0));
+
+        let (done, failed) = with_untried(vec![temp], vec![old.clone()]);
+        assert_eq!(failed, 1);
+        let order: Vec<Category> = done.iter().map(|c| c.category).collect();
+        assert_eq!(order, [Category::Temp, Category::WindowsOld]);
+
+        // Nothing chosen ran: the ones asked for still fail, also a count that failed.
+        let count = clean::KeptReason::Failed("the cache could not be read".into());
+        let store = cleaned(Category::ComponentStore, admin);
+        let dopt = cleaned(Category::DeliveryOptimization, count);
+        let (done, failed) = with_untried(Vec::new(), vec![old, dopt, store]);
+        assert_eq!(failed, 3);
+        let order: Vec<Category> = done.iter().map(|c| c.category).collect();
+        assert_eq!(
+            order,
+            [
+                Category::ComponentStore,
+                Category::DeliveryOptimization,
+                Category::WindowsOld
+            ]
+        );
     }
 }
