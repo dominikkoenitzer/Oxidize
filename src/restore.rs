@@ -971,6 +971,33 @@ mod tests {
     }
 
     #[test]
+    fn a_value_whose_key_is_gone_comes_back_with_its_key() {
+        let session = BackupSession::new("Oxidize Gone Value Key Test").unwrap();
+        let _cleanup = cleanup(&session, &[]);
+        let key = TestKey::new("GoneValueKey");
+        let settings = format!(r"{}\Settings", key.0);
+        let value = |name: &str, data: &str| Undo::ValueWrite {
+            hive: Hive::CurrentUser,
+            subpath: settings.clone(),
+            name: name.to_string(),
+            data: data.to_string(),
+            vtype: 1,
+        };
+        add_entry(&session, value("Theme", "dark"));
+        add_entry(&session, value("Size", "2"));
+        assert!(registry::key_absent(Hive::CurrentUser, &settings));
+        // What the dry run promises, the real run does.
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
+        }
+        let read = |name: &str| registry::read_string(Hive::CurrentUser, &settings, name);
+        assert_eq!(read("Theme").as_deref(), Some("dark"));
+        assert_eq!(read("Size").as_deref(), Some("2"));
+        assert!(listed(&session).restored.is_some());
+    }
+
+    #[test]
     fn a_registry_export_planted_in_a_backup_is_never_imported() {
         let root = fixture("reg_planted");
         let session = BackupSession::new("Oxidize Planted Export Test").unwrap();

@@ -131,9 +131,10 @@ pub fn as_text(value: &RegValue) -> Option<String> {
     }
 }
 
-/// Write a raw value (type preserved). Needs `KEY_SET_VALUE`.
+/// Write a raw value (type preserved), making its key when that is gone. Needs `KEY_SET_VALUE`.
 pub fn write_raw(hive: Hive, subpath: &str, name: &str, value: &RegValue) -> io::Result<()> {
-    let key = predef(hive).open_subkey_with_flags(subpath, KEY_SET_VALUE | KEY_WOW64_64KEY)?;
+    let (key, _) =
+        predef(hive).create_subkey_with_flags(subpath, KEY_SET_VALUE | KEY_WOW64_64KEY)?;
     key.set_raw_value(name, value)
 }
 
