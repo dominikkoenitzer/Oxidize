@@ -1,6 +1,6 @@
 //! Undo a removal from its backup manifest.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -41,16 +41,22 @@ pub fn restore_replacing(
 ) -> Result<Vec<RestoreItem>> {
     let manifest = backup::read_manifest(&info.path)?;
     // Also what a restore cut off before its end noted as home.
-    let mut gone_home = manifest.home.clone();
-    gone_home.extend(backup::noted_home(&info.path));
+    let gone_home: HashSet<usize> = manifest
+        .home
+        .iter()
+        .copied()
+        .chain(backup::noted_home(&info.path))
+        .collect();
+    let copies_home = copies(&manifest.entries, gone_home.iter().copied());
     // A backup restored whole before entries were recorded counts as all home.
     // A copy that lay inside one an earlier restore moved home went home with it.
     let came_home = |i: usize| {
         manifest.restored.is_some()
             || gone_home.contains(&i)
-            || went_along(&manifest.entries, &gone_home, &manifest.entries[i].undo)
+            || went_along(&copies_home, &manifest.entries[i].undo)
     };
     let mut moved_home = Vec::new();
+    let mut copies_moved = HashSet::new();
     let mut notes = None;
     let mut out = Vec::new();
     // Compared before the first write: one entry may write into the key of another.
@@ -66,7 +72,7 @@ pub fn restore_replacing(
         .collect();
     for ((i, entry), ready) in manifest.entries.iter().enumerate().zip(ready).rev() {
         // A copy inside one this run moved home went home with it.
-        let home = came_home(i) || went_along(&manifest.entries, &moved_home, &entry.undo);
+        let home = came_home(i) || went_along(&copies_moved, &entry.undo);
         let mut differs = None;
         let result = match ready {
             Err(e) => Err(e),
@@ -80,6 +86,7 @@ pub fn restore_replacing(
         };
         if !dry_run && result.is_ok() && matches!(entry.undo, Undo::MoveBack { .. }) {
             moved_home.push(i);
+            copies_moved.extend(copies(&manifest.entries, [i]));
             // Noted at once, so a run cut off before its end still knows; one that cannot be noted is recorded at the end.
             let _ = note(&mut notes, &info.path, i);
         }
@@ -115,20 +122,30 @@ fn note(notes: &mut Option<fs::File>, dir: &Path, i: usize) -> Result<()> {
         .context("noting a restore")
 }
 
-/// Was the copy `action` moves back inside the copy of an entry in `moved`, which went home whole?
-fn went_along(entries: &[backup::ManifestEntry], moved: &[usize], action: &Undo) -> bool {
+/// Where in the backup the copies of the entries in `moved` lay, as `norm` writes it.
+fn copies(
+    entries: &[backup::ManifestEntry],
+    moved: impl IntoIterator<Item = usize>,
+) -> HashSet<String> {
+    moved
+        .into_iter()
+        .filter_map(|j| match entries.get(j).map(|e| &e.undo) {
+            Some(Undo::MoveBack { from, .. }) => Some(norm(from)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Was the copy `action` moves back inside one of the copies in `moved`, which went home whole?
+fn went_along(moved: &HashSet<String>, action: &Undo) -> bool {
     let Undo::MoveBack { from, .. } = action else {
         return false;
     };
     let inner = norm(from);
-    moved
-        .iter()
-        .any(|&j| match entries.get(j).map(|e| &e.undo) {
-            Some(Undo::MoveBack { from: outer, .. }) => {
-                inner.starts_with(&format!("{}\\", norm(outer)))
-            }
-            _ => false,
-        })
+    // Each folder it lies in, looked up once: a large backup holds thousands of copies.
+    inner
+        .match_indices('\\')
+        .any(|(at, _)| moved.contains(&inner[..at]))
 }
 
 /// Remove `dir` and the folders below it that hold nothing, deepest first.
@@ -1267,6 +1284,44 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(&a).unwrap(), "a");
         assert!(listed(&session).restored.is_some());
+    }
+
+    #[test]
+    fn a_dry_run_over_a_large_backup_half_of_which_went_home_does_not_crawl() {
+        let root = fixture("large");
+        let session = BackupSession::new("Oxidize Large Test").unwrap();
+        let _cleanup = cleanup(&session, &[&root]);
+        fs::create_dir_all(session.root()).unwrap();
+        let n = 20000;
+        let entries = (0..n)
+            .map(|i| {
+                let to = root.join(format!("item-{i:05}.bin"));
+                backup::ManifestEntry {
+                    kind: LeftoverKind::File,
+                    path: to.display().to_string(),
+                    undo: Undo::MoveBack {
+                        from: copy_of(&session, &to),
+                        to,
+                        partial: false,
+                    },
+                }
+            })
+            .collect();
+        let manifest = backup::Manifest {
+            program: "Oxidize Large Test".into(),
+            seq: 1,
+            entries,
+            home: (0..n).step_by(2).collect(),
+            ..backup::Manifest::default()
+        };
+        backup::write_manifest(session.root(), &manifest).unwrap();
+        // The copies' folder is there, so the time goes to the restore's own work, not to looking for it.
+        fs::create_dir_all(copy_of(&session, &root)).unwrap();
+        let started = std::time::Instant::now();
+        let items = restore(&listed(&session), true).unwrap();
+        assert_eq!(items.len(), n);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(60), "{took:?}");
     }
 
     #[test]
