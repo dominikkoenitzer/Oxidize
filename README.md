@@ -125,7 +125,7 @@ More in [docs/mcp.md](docs/mcp.md).
 
 To update, download the file again and replace the old one. Every release uses
 the same file names, so the links here always get the latest version.
-The latest version is 0.2.34; [CHANGELOG.md](CHANGELOG.md) lists what each
+The latest version is 0.2.35; [CHANGELOG.md](CHANGELOG.md) lists what each
 release changed.
 
 ## Build from source

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.35, 2026-12-31
 
 - A program's folders are looked into before they are listed, wherever they
   lie, also when the program is already gone or its entry names no install

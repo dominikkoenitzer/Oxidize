@@ -197,11 +197,11 @@
     }
   },
   "new": {
-    "version": "0.2.34",
+    "version": "0.2.35",
     "items": [
-      "Restart as administrator keeps Dry run and backups as you ticked them.",
-      "While Dry run is on, the buttons that remove a program say Preview.",
-      "Ticking the folders of removed programs always shows which ones."
+      "Folders are looked into before they go. One that may hold files of your own is kept, and the file is named.",
+      "Before a program's uninstaller runs in such a folder, Oxidize says so.",
+      "Clean up says what keeps its files, such as a browser that is running."
     ]
   },
   "requirements": [
