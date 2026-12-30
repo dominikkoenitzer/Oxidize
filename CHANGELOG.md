@@ -2,11 +2,15 @@
 
 ## Unreleased
 
-- A program's folders are looked into before they are listed, also when the
-  program is already gone. One that may hold files of your own is not removed
-  by default, and the file is named.
-- A program folder that may hold files of your own is no longer removed by
-  default when the program's entry names no install folder.
+- A program's folders are looked into before they are listed, wherever they
+  lie, also when the program is already gone or its entry names no install
+  folder. One that may hold files of your own is not removed by default, and
+  the file is named.
+- A folder where a program only keeps its data is no longer removed by default
+  when it holds documents, photos, drawings, sound, films or archives.
+- A program of another name in a program's folder is pointed out before the
+  folder goes. `oxidize clean --orphans` names files that may be your own.
+- `--json` lists every file that may be your own in `own_files_list`.
 - Before a program's own uninstaller runs in a folder that may hold files of
   your own, Oxidize says so and names a file.
 - For scripts: `clean` ends with exit code 4 when a category named by its flag
