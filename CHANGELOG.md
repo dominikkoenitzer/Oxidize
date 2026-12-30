@@ -17,6 +17,13 @@
 - For scripts: `clean --traces --yes` ends with exit code 4 when the list of
   program starts cannot be opened. Before it ended with 0, though nothing was
   cleared.
+- When a scan finds only low-confidence items, its hint names `--all`, which
+  is needed to remove them. A scan narrowed with `--publisher` keeps that in
+  the command it prints.
+- When input is not a terminal, the question is printed with the reason why
+  the answer is no.
+- On the protected list, Remove also shows on the row with the focus, so an
+  entry can be taken off with the keyboard.
 
 ## 0.2.31, 2026-12-30
 
