@@ -237,7 +237,7 @@ With `--yes`:
   "summary": Summary, "machine_only": bool, "orphans_waiting": number }
 ```
 
-`backup` is the backup the folders of removed programs went into, or null; it is always null without `--backup`. A category with a `failed` entry in `kept` makes the exit code 4.
+`backup` is the backup the folders of removed programs went into, or null; it is always null without `--backup`. A category with a `failed` entry in `kept` makes the exit code 4. A category asked for by name that could not be tried, as it needs administrator rights or its count failed, is in `cleaned` with nothing removed and its reason in `kept`, and makes the exit code 4 too.
 
 Both shapes: a Summary is `{ "bytes", "count", "protected": { "count", "bytes" }, "categories" }`, with `categories` the same three per category id; before a cleaning it counts what each category holds, after it what went, and `protected` what the protected list kept. `machine_only` is true when the run is not under the account that is signed in, so what belongs to an account is left out. `orphans_waiting` is the number of Medium folders of removed programs that `--medium` would add, 0 unless `--orphans` was given.
 

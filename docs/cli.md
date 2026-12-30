@@ -227,7 +227,8 @@ programs would go into one), `analysis` (each category in `findings` with
 `reason` in words, a
 `count` and `bytes`. With `--yes` it prints `cleaned`, one entry per category
 with `freed`, `removed`, `kept`, `backup` and `notes`, and the total `freed`;
-a category that did not clean fully exits with 4. Both carry a `summary` to
+a category that did not clean fully exits with 4, and so does one asked
+for by name that could not be tried; it is in `cleaned` with its reason. Both carry a `summary` to
 compare runs by: `bytes`, `count` and `protected` (the `count` and `bytes`
 the protected list kept), in total and per category id under `categories`.
 Before a cleaning it counts what each category holds, after it what went.
