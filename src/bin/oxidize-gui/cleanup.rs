@@ -993,8 +993,11 @@ fn folder_list(ui: &mut egui::Ui, t: &Tint, state: &mut Cleanup, f: &Finding) {
                             state.ticked.push(Category::Orphans);
                         }
                     }
-                    let (tag, _) =
+                    let (tag, response) =
                         ui.allocate_exact_size(egui::vec2(46.0, 18.0), egui::Sense::hover());
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Label, true, o.confidence.label())
+                    });
                     ui.painter().text(
                         tag.left_center(),
                         egui::Align2::LEFT_CENTER,

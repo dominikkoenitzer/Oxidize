@@ -3071,7 +3071,10 @@ fn leftover_row(ui: &mut egui::Ui, t: &Tint, item: &Leftover, checked: Option<&m
             ui.add(egui::Checkbox::without_text(checked))
                 .accessible_name(item.path.clone());
         }
-        let (tag, _) = ui.allocate_exact_size(egui::vec2(46.0, 18.0), egui::Sense::hover());
+        let (tag, response) = ui.allocate_exact_size(egui::vec2(46.0, 18.0), egui::Sense::hover());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Label, true, item.confidence.label())
+        });
         ui.painter().text(
             tag.left_center(),
             egui::Align2::LEFT_CENTER,
@@ -7592,6 +7595,33 @@ mod tests {
             .collect();
         assert!(heard.contains(&"Can be undone"), "{heard:?}");
         assert!(heard.contains(&"No, it is deleted for good"), "{heard:?}");
+    }
+
+    #[test]
+    fn a_leftover_is_heard_with_its_confidence() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tint::of(false);
+        let item = Leftover::reg_key(
+            Hive::CurrentUser,
+            r"Software\Quillmark",
+            Confidence::Low,
+            "named like it",
+        );
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            leftover_row(ui, &t, &item, Some(&mut false));
+        });
+        out.textures_delta.clear();
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let heard: Vec<&str> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or(node.value()))
+            .collect();
+        assert!(heard.contains(&"low"), "{heard:?}");
     }
 
     #[test]
