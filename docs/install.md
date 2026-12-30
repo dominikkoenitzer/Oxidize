@@ -59,7 +59,9 @@ records every step, and `oxidize restore` replays it in reverse.
 match; a part of the name or of the program's name works too when only one
 backup matches it. `restore` asks first, Enter means yes, or no for a
 backup restored before; `-y` skips the question. `oxidize backups --delete <name>` deletes one backup and
-`oxidize backups --clear` deletes them all.
+`oxidize backups --clear` deletes them all. A backup that holds something this
+version cannot read, such as one a newer version made, says so in the list and
+before it is deleted; it is not restored.
 
 To remove Oxidize, delete `oxidize-gui.exe` and `oxidize.exe`, then the folder
 `%LOCALAPPDATA%\Oxidize` once you no longer need the backups in it. If you

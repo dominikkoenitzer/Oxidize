@@ -101,6 +101,7 @@ Lists the backups of earlier removals, newest first. Reads only unless a delete 
 - `--delete NAME`: delete one backup, after a question that defaults to no. `NAME` is matched as for `restore`.
 - `--clear`: delete every backup, after a question that defaults to no. A backup that cannot be deleted stays, and the others still go.
 - Only folders inside the backups folder are ever deleted.
+- A backup that holds something this version cannot read says so in the list and in the question before it is deleted, and `restore` refuses it. It may come from a newer version or be damaged. It is not empty, also when it lists `? items`.
 
 ## restore
 

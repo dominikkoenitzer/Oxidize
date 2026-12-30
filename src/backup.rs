@@ -122,10 +122,7 @@ const RESTORED: &str = "yes";
 /// One more than the highest count in any backup under `base`.
 fn next_seq(base: &Path) -> u64 {
     let counts = fs::read_dir(base).into_iter().flatten().flatten();
-    let highest = counts
-        .filter_map(|e| read_manifest(&e.path()).ok())
-        .map(|m| m.seq)
-        .max();
+    let highest = counts.map(|e| outline(&e.path()).seq).max();
     highest.unwrap_or(0).saturating_add(1)
 }
 
@@ -639,6 +636,61 @@ pub struct BackupInfo {
     pub size_bytes: u64,
     /// Not null once everything in it was put back.
     pub restored: Option<String>,
+    /// It holds something this version cannot read: an entry of a later one, or a manifest that is damaged or gone.
+    pub unreadable: bool,
+}
+
+/// What a backup that is `unreadable` holds, in the words every place uses.
+pub const UNREADABLE: &str = "something this version of Oxidize cannot read";
+
+/// Refuse to restore a backup that cannot be read whole: half of it put back would pass for all.
+pub fn check_readable(info: &BackupInfo) -> Result<()> {
+    if info.unreadable {
+        bail!(
+            "{} holds {UNREADABLE}, so nothing was restored; a newer version may read it",
+            info.name
+        );
+    }
+    Ok(())
+}
+
+/// What the list shows of a manifest.
+#[derive(Default)]
+struct Outline {
+    program: String,
+    created: String,
+    seq: u64,
+    items: usize,
+    restored: Option<String>,
+}
+
+/// Read field by field, so one entry of a later version does not hide the rest. What is not there stays empty.
+fn outline(dir: &Path) -> Outline {
+    let Some(json) = fs::read(dir.join(MANIFEST))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
+        return Outline::default();
+    };
+    let text = |key: &str| json[key].as_str().map(str::to_string);
+    Outline {
+        program: text("program").unwrap_or_default(),
+        created: text("created").unwrap_or_default(),
+        seq: json["seq"].as_u64().unwrap_or(0),
+        items: json["entries"].as_array().map_or(0, Vec::len),
+        restored: text("restored"),
+    }
+}
+
+/// Whether the folder holds a file at any depth; one that cannot be looked into counts as if it did.
+fn holds_anything(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or(true, |entries| {
+        entries.into_iter().any(|e| {
+            e.map_or(true, |e| {
+                !e.file_type().is_ok_and(|t| t.is_dir()) || holds_anything(&e.path())
+            })
+        })
+    })
 }
 
 /// Every backup, newest first.
@@ -654,19 +706,14 @@ pub fn list_backups() -> Result<Vec<BackupInfo>> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        let manifest = read_manifest(&path).ok();
+        let seen = outline(&path);
         out.push(BackupInfo {
-            program: manifest
-                .as_ref()
-                .map(|m| m.program.clone())
-                .unwrap_or_default(),
-            created: manifest
-                .as_ref()
-                .map(|m| m.created.clone())
-                .unwrap_or_default(),
-            seq: manifest.as_ref().map_or(0, |m| m.seq),
-            items: manifest.as_ref().map(|m| m.entries.len()).unwrap_or(0),
-            restored: manifest.as_ref().and_then(|m| m.restored.clone()),
+            program: seen.program,
+            created: seen.created,
+            seq: seen.seq,
+            items: seen.items,
+            restored: seen.restored,
+            unreadable: read_manifest(&path).is_err() && holds_anything(&path),
             size_bytes: crate::scanner::dir_size(&path),
             id: name.clone(),
             name,
@@ -796,7 +843,7 @@ pub fn recorded_publisher(program: &str) -> Option<String> {
         return None;
     }
     list_backups().ok()?.into_iter().find_map(|b| {
-        if crate::util::significant_tokens(&b.program) != wanted {
+        if b.unreadable || crate::util::significant_tokens(&b.program) != wanted {
             return None;
         }
         let entries = fs::read_dir(b.path.join("registry")).ok()?;
@@ -1709,6 +1756,55 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_with_something_this_version_cannot_read_never_lists_as_empty() {
+        let base = backups_base().unwrap();
+        let _cleanup = TestCleanup(vec![base.clone()]);
+        let known =
+            r#"{"kind":"File","path":"C:\\a","undo":{"MoveBack":{"from":"C:\\b","to":"C:\\a"}}}"#;
+        let later = r#"{"kind":"Shortcut","path":"C:\\c","undo":{"Shortcut":{"to":"C:\\d"}}}"#;
+        let whole = format!(
+            r#"{{"program":"Oxidize Later","created":"","seq":7,"entries":[{known},{later}]}}"#
+        );
+        let make = |name: &str, manifest: Option<&str>, copy: bool| {
+            let dir = base.join(name);
+            fs::create_dir_all(dir.join("files")).unwrap();
+            if copy {
+                fs::write(dir.join("files").join("a.txt"), "a").unwrap();
+            }
+            if let Some(text) = manifest {
+                fs::write(dir.join(MANIFEST), text).unwrap();
+            }
+        };
+        make("Oxidize Later (1)", Some(&whole), true);
+        make("Oxidize Torn (1)", Some(&whole[..whole.len() / 2]), true);
+        make("Oxidize Lost (1)", None, true);
+        // As a run killed before its first entry leaves it.
+        fs::create_dir_all(base.join("Oxidize Empty (1)").join("files")).unwrap();
+        made("Oxidize Whole");
+
+        let all = list_backups().unwrap();
+        let seen = |name: &str| {
+            let b = all.iter().find(|b| b.name == name).unwrap();
+            // Through the JSON a script reads.
+            let json = serde_json::to_value(b).unwrap();
+            (b.program.clone(), b.items, json["unreadable"].clone())
+        };
+        assert_eq!(
+            seen("Oxidize Later (1)"),
+            ("Oxidize Later".to_string(), 2, true.into())
+        );
+        assert_eq!(seen("Oxidize Torn (1)").2, true);
+        assert_eq!(seen("Oxidize Lost (1)").2, true);
+        assert_eq!(seen("Oxidize Empty (1)").2, false);
+        assert_eq!(
+            seen("Oxidize Whole (1)"),
+            ("Oxidize Whole".to_string(), 1, false.into())
+        );
+        // The one made last stands first, also after one of a later version.
+        assert_eq!(all[0].name, "Oxidize Whole (1)");
+    }
+
+    #[test]
     fn a_backups_name_is_never_given_again() {
         let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
         let program = "Oxidize Number Test";
@@ -2315,6 +2411,7 @@ mod tests {
             items: 1,
             size_bytes: 0,
             restored: None,
+            unreadable: false,
         }
     }
 

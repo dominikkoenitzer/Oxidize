@@ -39,6 +39,7 @@ pub fn restore_replacing(
     dry_run: bool,
     replace: &BTreeSet<usize>,
 ) -> Result<Vec<RestoreItem>> {
+    backup::check_readable(info)?;
     let manifest = backup::read_manifest(&info.path)?;
     // Also what a restore cut off before its end noted as home.
     let gone_home: HashSet<usize> = manifest
