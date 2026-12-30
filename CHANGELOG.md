@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A program's folders are looked into before they are listed, also when the
+  program is already gone. One that may hold files of your own is not removed
+  by default, and the file is named.
+- A program folder that may hold files of your own is no longer removed by
+  default when the program's entry names no install folder.
+- Before a program's own uninstaller runs in a folder that may hold files of
+  your own, Oxidize says so and names a file.
 - For scripts: `clean` ends with exit code 4 when a category named by its flag
   could not be tried, for example `--windows-old` without administrator
   rights, and `cleaned` says why. Before it ended with 0 and said nothing.
