@@ -75,7 +75,7 @@ impl Global {
         if self.json {
             return false;
         }
-        term::confirm(question, default_yes)
+        term::confirm_or_yes(question, default_yes)
     }
 
     /// The question that is only about a person's own documents. `-y` is the yes to the rest and never to them, so with it, as with JSON, nothing is asked and they stay.
