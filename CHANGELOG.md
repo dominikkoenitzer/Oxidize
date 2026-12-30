@@ -5,6 +5,12 @@
 - For scripts: `clean` ends with exit code 4 when a category named by its flag
   could not be tried, for example `--windows-old` without administrator
   rights, and `cleaned` says why. Before it ended with 0 and said nothing.
+- `clean` with a category named by its flag says what keeps its files, such as
+  a browser that is running, in the plan, after the cleaning and in the window.
+  For scripts: `cleaned` now also lists a named category that held nothing or
+  kept everything, so look at `removed` or `freed`, not at an empty list.
+- A category whose check stopped counts as failed, and `clean` ends with exit
+  code 4 when it was named. It looked like nothing to clean.
 - `--keep` waits for a running uninstaller as long as an ordinary uninstall
   does.
 - `trace NAME` takes the running process of that name before a file or folder
