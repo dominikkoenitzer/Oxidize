@@ -294,7 +294,7 @@
     {
       "q": "Does it delete my own files?",
       "a": [
-        "Oxidize itself leaves documents, photos, films and sound in a program's data folder unless you say yes to them, and by default it keeps the folder of an installed program when it finds files in it that may be yours. The program's own uninstaller may still delete what is in its folders. When Oxidize finds such files in the program's folder, it says so before the uninstaller starts. It cannot recognise every file, so move what you need first."
+        "Oxidize itself leaves documents, photos, films and sound in a program's data folder unless you say yes to them, and by default it keeps the folder of an installed program when it finds files in it that may be yours. The program's own uninstaller may still delete what is in its folders. When Oxidize finds such files in the program's folder, it says so before the uninstaller starts. A program of another name in that folder may only be pointed out in the list, and the folder still goes. It cannot recognise every file, so move what you need first."
       ]
     },
     {

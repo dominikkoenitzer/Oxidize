@@ -90,6 +90,10 @@ Medium too, with the reason beside it:
   Where no entry records the folder, a program in it with another name is named
   in the reason and stays at its level, since many a program ships such a one.
   Look at the reason before you say yes.
+- a folder where a program only keeps its data, when it holds documents, photos,
+  drawings, sound, films or archives outside its caches. Settings and databases
+  there do not count. A program that lies in AppData itself is looked into like
+  any other.
 - a vendor's folder with something in it that is not known to be the program's.
 - a place all accounts share, when what another person installed on this PC
   cannot be read. Windows shows that only while they are signed in, and only to
