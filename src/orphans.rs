@@ -127,6 +127,10 @@ impl Claims {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
         let norm = normalize(&name);
+        // A folder named exactly as a program or its publisher is theirs, however short the name.
+        if !norm.is_empty() && self.names.contains(&norm) {
+            return true;
+        }
         // "BraveSoftware" against publisher "Brave Software Inc", "Google"
         // against "Google Chrome": one is a prefix of the other.
         if norm.len() >= 4
@@ -416,6 +420,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
+    }
+
+    #[test]
+    fn a_short_name_claims_the_folder_named_exactly_after_it() {
+        use crate::model::{RegistrySource, RegistryView};
+        let zed = Program {
+            registry_key: "zed".to_string(),
+            source: RegistrySource::new(Hive::CurrentUser, RegistryView::Native64),
+            display_name: "Zed".to_string(),
+            display_version: None,
+            publisher: Some("Ixo".to_string()),
+            install_date: None,
+            install_location: Some(r"C:\Users\me\AppData\Local\Programs\Zed".to_string()),
+            display_icon: None,
+            estimated_size_kb: None,
+            uninstall_string: None,
+            quiet_uninstall_string: None,
+            url_info_about: None,
+            is_windows_installer: false,
+            is_system_component: false,
+        };
+        let programs = [zed];
+        for folder in [
+            r"C:\Users\me\AppData\Local\Zed",
+            r"C:\Users\me\AppData\Roaming\zed",
+            r"C:\ProgramData\Ixo",
+        ] {
+            assert!(claimed_by(Path::new(folder), &programs, &[]), "{folder}");
+        }
+        // Only the whole name: a short word inside another name claims nothing.
+        for folder in [
+            r"C:\Users\me\AppData\Local\Zedra",
+            r"C:\ProgramData\Ixo Tools Two",
+        ] {
+            assert!(!claimed_by(Path::new(folder), &programs, &[]), "{folder}");
+        }
     }
 
     #[test]
