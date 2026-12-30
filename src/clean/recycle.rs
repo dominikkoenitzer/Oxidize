@@ -572,7 +572,7 @@ pub(crate) mod tests {
 
     /// Keep `file` from being deleted until the guard goes.
     #[cfg(windows)]
-    fn undeletable(file: &Path) -> impl Drop {
+    fn undeletable(file: &Path) -> fs::File {
         use std::os::windows::fs::OpenOptionsExt;
         fs::OpenOptions::new()
             .read(true)
