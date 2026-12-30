@@ -81,6 +81,7 @@ pub fn restore_replacing(
                 differs = Some(i);
                 Err(anyhow::anyhow!(why))
             }
+            Ok(Compared::NotYet(why)) => Err(anyhow::anyhow!(why)),
             Ok(Compared::Same) => Ok(()),
             Ok(_) if dry_run => Ok(()),
             Ok(_) => undo(&entry.undo, home),
@@ -352,7 +353,11 @@ fn check(action: &Undo, came_home: bool, dry_run: bool) -> Result<()> {
 
 fn undo(action: &Undo, came_home: bool) -> Result<()> {
     match action {
-        Undo::RegImport { file, .. } => backup::import_registry_file(file),
+        Undo::RegImport { file, key } => {
+            backup::import_registry_file(file)?;
+            now::unmark_service(file, key.as_deref())
+                .context("taking the mark for deletion off the service")
+        }
         Undo::MoveBack { from, to, partial } => move_back(from, to, *partial, came_home),
         Undo::TaskImport { name, file } => system::import_task(name, file),
         Undo::PathAdd { hive, entry, index } => path_add(*hive, entry, *index),
@@ -967,6 +972,93 @@ mod tests {
         let items = restore(&listed(&session), false).unwrap();
         assert_eq!(items[0].result, Ok(()));
         assert_eq!(key.get("Planted").as_deref(), Some("yes"));
+    }
+
+    #[test]
+    fn a_value_whose_key_is_gone_comes_back_with_its_key() {
+        let session = BackupSession::new("Oxidize Gone Value Key Test").unwrap();
+        let _cleanup = cleanup(&session, &[]);
+        let key = TestKey::new("GoneValueKey");
+        let settings = format!(r"{}\Settings", key.0);
+        let value = |name: &str, data: &str| Undo::ValueWrite {
+            hive: Hive::CurrentUser,
+            subpath: settings.clone(),
+            name: name.to_string(),
+            data: data.to_string(),
+            vtype: 1,
+        };
+        add_entry(&session, value("Theme", "dark"));
+        add_entry(&session, value("Size", "2"));
+        assert!(registry::key_absent(Hive::CurrentUser, &settings));
+        // What the dry run promises, the real run does.
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
+        }
+        let read = |name: &str| registry::read_string(Hive::CurrentUser, &settings, name);
+        assert_eq!(read("Theme").as_deref(), Some("dark"));
+        assert_eq!(read("Size").as_deref(), Some("2"));
+        assert!(listed(&session).restored.is_some());
+    }
+
+    struct ServiceKey(String);
+
+    impl Drop for ServiceKey {
+        fn drop(&mut self) {
+            let _ = registry::delete_key_tree(Hive::LocalMachine, &self.0);
+        }
+    }
+
+    /// A made-up service whose backup holds `DeleteFlag`. None without administrator rights, which a service key needs; CI has them.
+    fn marked_service(name: &str, session: &BackupSession) -> Option<(ServiceKey, Undo)> {
+        if !crate::safety::is_elevated() {
+            assert!(std::env::var_os("CI").is_none(), "CI has to run this test");
+            return None;
+        }
+        let name = format!("OxidizeTest{name}{}", std::process::id());
+        let key = ServiceKey(format!(r"{}\{name}", system::SERVICES_KEY));
+        let full = format!(r"HKEY_LOCAL_MACHINE\{}", key.0);
+        let file = session.root().join("registry").join("own.reg");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let text = format!(
+            "\u{feff}Windows Registry Editor Version 5.00\r\n\r\n[{full}]\r\n\
+             \"Start\"=dword:00000004\r\n\"DeleteFlag\"=dword:00000001\r\n\r\n"
+        );
+        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        fs::write(&file, bytes).unwrap();
+        let import = Undo::RegImport {
+            file,
+            key: Some(full),
+        };
+        Some((key, import))
+    }
+
+    #[test]
+    fn a_service_backed_up_with_its_mark_comes_back_without_it() {
+        let session = BackupSession::new("Oxidize Marked Service Test").unwrap();
+        let _cleanup = cleanup(&session, &[]);
+        let Some((key, import)) = marked_service("Marked", &session) else {
+            return;
+        };
+        add_entry(&session, import);
+        let items = restore(&listed(&session), false).unwrap();
+        assert_eq!(items[0].result, Ok(()));
+        let read = |value: &str| registry::read_u32(Hive::LocalMachine, &key.0, value);
+        assert_eq!(read("Start"), Some(4));
+        assert_eq!(read("DeleteFlag"), None);
+    }
+
+    #[test]
+    fn a_restored_service_without_its_mark_is_nothing_to_do() {
+        let session = BackupSession::new("Oxidize Unmarked Service Test").unwrap();
+        let _cleanup = cleanup(&session, &[]);
+        let Some((key, import)) = marked_service("Unmarked", &session) else {
+            return;
+        };
+        let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
+        let (there, _) = hklm.create_subkey(&key.0).unwrap();
+        there.set_value("Start", &4u32).unwrap();
+        assert_eq!(now::compare(&import), Compared::Same);
     }
 
     #[test]

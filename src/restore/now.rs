@@ -19,6 +19,8 @@ pub(super) enum Compared {
     Same,
     /// Something else is there; why it stays, in one sentence.
     Differs(String),
+    /// It cannot come back yet, also not over what is there; why, in one sentence.
+    NotYet(String),
 }
 
 /// One value: its type and its bytes, and its name as it is written.
@@ -144,10 +146,56 @@ fn compare_key(file: &Path, key: Option<&str>) -> Compared {
             }
         }
     };
+    if marked_for_deletion(hive, sub, &now) {
+        return Compared::NotYet(AFTER_RESTART.to_string());
+    }
     match parse(&text, &root) {
-        Some(backup) => compare_keys(&backup, &now),
+        Some(mut backup) => {
+            if is_service(hive, sub) {
+                if let Some(values) = backup.get_mut("") {
+                    values.remove("deleteflag");
+                }
+            }
+            compare_keys(&backup, &now)
+        }
         None => unread(),
     }
+}
+
+/// Takes the mark for deletion off a service that was just put back: with it Windows would remove the service again at the next restart.
+pub(super) fn unmark_service(file: &Path, key: Option<&str>) -> io::Result<()> {
+    let root = match key {
+        Some(key) => key.to_string(),
+        None => {
+            let text = system::decode_utf16_or_utf8(&std::fs::read(file)?);
+            first_section(&text).unwrap_or_default()
+        }
+    };
+    match split_hive(&root) {
+        Some((hive, sub)) if is_service(hive, sub) => {
+            match registry::delete_value(hive, sub, "DeleteFlag") {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn is_service(hive: Hive, sub: &str) -> bool {
+    hive == Hive::LocalMachine
+        && sub
+            .rsplit_once('\\')
+            .is_some_and(|(parent, _)| parent.eq_ignore_ascii_case(system::SERVICES_KEY))
+}
+
+const AFTER_RESTART: &str =
+    "Windows removes this service at the next restart, so restore it after that";
+
+/// A service key Windows only marked for deletion: it holds a `DeleteFlag` until the restart takes it.
+fn marked_for_deletion(hive: Hive, sub: &str, now: &Keys) -> bool {
+    let flag = now.get("").and_then(|values| values.get("deleteflag"));
+    is_service(hive, sub) && flag.is_some_and(|v| v.vtype == 4 && v.bytes.iter().any(|&b| b != 0))
 }
 
 /// Nothing there that the backup does not hold: what is missing comes back. All of the backup there: nothing to do. Otherwise the key was written anew.
@@ -403,6 +451,22 @@ mod tests {
             then("\"Size\"=hex:02,00,00,00\r\n"),
             Compared::Differs(_)
         ));
+    }
+
+    #[test]
+    fn a_service_marked_for_deletion_waits_for_the_restart() {
+        let svc = r"SYSTEM\CurrentControlSet\Services\ExampleSvc";
+        let lm =
+            |sub: &str, body: &str| marked_for_deletion(Hive::LocalMachine, sub, &export(body));
+        let flag = "\"DeleteFlag\"=dword:00000001\r\n";
+        assert!(lm(svc, &format!("\"Start\"=dword:00000003\r\n{flag}")));
+        assert!(lm(svc, &format!("\"Start\"=dword:00000004\r\n{flag}")));
+        assert!(!lm(svc, "\"Start\"=dword:00000003\r\n"));
+        assert!(!lm(svc, "\"DeleteFlag\"=dword:00000000\r\n"));
+        // Only a service key: another key may hold a value of that name.
+        assert!(!marked_for_deletion(Hive::CurrentUser, svc, &export(flag)));
+        assert!(!lm(r"SOFTWARE\Example", flag));
+        assert!(!lm(&format!(r"{svc}\Parameters"), flag));
     }
 
     #[test]

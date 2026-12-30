@@ -131,7 +131,7 @@ Folders and files listed in `%LOCALAPPDATA%\Oxidize\protected.txt`, one per line
 
 `restore` and `backups --delete` take the `id`, which matches exactly, or a part of the backup's name or of the program's name that matches exactly one backup. A part that matches several stops with the code `ambiguous`.
 
-A restore cannot bring back what the program's own uninstaller removed, a removed Store app, or anything removed without `--backup`. A restored service gets its registry key back but is not started.
+A restore cannot bring back what the program's own uninstaller removed, a removed Store app, or anything removed without `--backup`. A restored service gets its registry key back but is not started. A service Windows removes at the next restart comes back only after that restart.
 
 ## Where backups live
 
