@@ -254,3 +254,12 @@ fn every_field_clean_prints_is_in_the_json_reference() {
     }
     assert!(clean.contains("--traces"));
 }
+
+#[test]
+fn clearing_no_backups_is_not_told_as_cancelled() {
+    // cmd_backups answers --clear with no backup before any question: cancelled false, exit 0.
+    let backups = json_section("backups");
+    let told = sentence_of(backups, "With `--json` and without `-y`");
+    assert!(told.contains("no backup"), "{told}");
+    assert!(told.contains("`\"cancelled\": false`"), "{told}");
+}

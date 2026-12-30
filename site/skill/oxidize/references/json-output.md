@@ -217,7 +217,7 @@ With `--uninstall`: the one-program `uninstall` object. No match is an error wit
 ## backups
 
 - The list: an array of Backup, newest first.
-- `--delete NAME` or `--clear`: `{ "deleted": [names], "cancelled": bool }`. In a dry run the key is `"would_delete"`. With `--json` and without `-y`: `"cancelled": true`, an empty list and exit code 5. With `--clear`, a backup that could not be deleted is left out of `deleted`, the others still go, and the exit code is 4.
+- `--delete NAME` or `--clear`: `{ "deleted": [names], "cancelled": bool }`. In a dry run the key is `"would_delete"`. With `--json` and without `-y`: `"cancelled": true`, an empty list and exit code 5, but `--clear` with no backup to delete asks nothing, prints `"cancelled": false` and exits with 0. With `--clear`, a backup that could not be deleted is left out of `deleted`, the others still go, and the exit code is 4.
 
 ## clean
 
