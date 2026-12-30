@@ -167,3 +167,32 @@ fn yes_is_told_with_the_questions_it_leaves_unanswered() {
         }
     }
 }
+
+/// The sentence of `text` that starts with `start`, joined across lines.
+fn sentence_of(text: &str, start: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let at = text.find(start).unwrap_or_else(|| panic!("no {start}"));
+    let rest = &text[at..];
+    rest[..rest.find(". ").unwrap_or(rest.len())].to_string()
+}
+
+#[test]
+fn orphans_alone_is_told_to_take_no_folder() {
+    let cli = Cli::command();
+    let clean = cli.find_subcommand("clean").unwrap();
+    let orphans = clean
+        .get_arguments()
+        .find(|a| a.get_id() == "orphans")
+        .unwrap();
+    let help = orphans.get_help().unwrap().to_string();
+    // The flag's own help: a removed program's folder is Medium at most.
+    assert!(help.contains("Medium at most"), "{help}");
+    for (place, text) in [("docs/cli.md", CLI_DOC), ("SKILL.md", SKILL)] {
+        let told = sentence_of(text, "`--orphans` takes");
+        assert!(!told.contains("high-confidence"), "{place}: {told}");
+        assert!(
+            told.contains("no folder without `--medium` or `--all`"),
+            "{place}: {told}"
+        );
+    }
+}
