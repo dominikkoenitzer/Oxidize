@@ -250,4 +250,4 @@ With `--traces`: `{ "traces": [Trace], "count": number, "bytes": number }`, with
   "items": [ { "path", "ok", "differs", "error" } ] }
 ```
 
-`differs` is true for an item that stayed because something else is there now; `ok` is then false and `error` says what. In a dry run, `ok` means the item's saved copy is still there, and the exit code is 0. Otherwise an item with `"ok": false` makes the exit code 4. With `--json` and without `-y` or `--dry-run`, nothing is restored and the run prints an error with the code `cancelled`, exit code 5.
+`differs` is true for an item that stayed because something else is there now; `ok` is then false and `error` says what. In a dry run, `ok` is false, among other cases, for an item whose saved copy is gone or that fails with `already exists`, and the exit code is 0. Otherwise an item with `"ok": false` makes the exit code 4. With `--json` and without `-y` or `--dry-run`, nothing is restored and the run prints an error with the code `cancelled`, exit code 5.
