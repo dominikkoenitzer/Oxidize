@@ -197,11 +197,11 @@
     }
   },
   "new": {
-    "version": "0.2.33",
+    "version": "0.2.34",
     "items": [
       "Restart as administrator keeps Dry run and backups as you ticked them.",
       "While Dry run is on, the buttons that remove a program say Preview.",
-      "A restored service stays after the next restart of Windows."
+      "Ticking the folders of removed programs always shows which ones."
     ]
   },
   "requirements": [

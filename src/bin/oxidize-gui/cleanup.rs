@@ -288,6 +288,7 @@ impl Cleanup {
         }
         if c == Category::Orphans {
             self.focus = Some(c);
+            self.show_protected = false;
             self.open_folders = true;
             if self.folders.is_empty() {
                 self.folders = named_folders(f);
@@ -1944,11 +1945,13 @@ pub(crate) mod tests {
         c.take_analysis(Places::default(), a);
         assert!(c.choice().categories.is_empty(), "nothing starts ticked");
         c.focus = Some(Category::Temp);
+        c.show_protected = true;
 
         c.set(&orphans, true);
         assert_eq!(c.choice().categories, [Category::Orphans]);
         assert_eq!(c.choice().folders, [orphans.folders[0].path.clone()]);
         assert_eq!(c.focus, Some(Category::Orphans), "the list is shown");
+        assert!(!c.show_protected, "the protected folders do not cover it");
 
         // What the user ticked by hand is kept as it is.
         let low = orphans.folders[1].path.clone();
