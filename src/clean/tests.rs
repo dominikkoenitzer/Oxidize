@@ -2320,3 +2320,127 @@ fn a_category_named_that_cannot_be_tried_is_reported_not_dropped() {
     assert_eq!(untried.len(), 2, "{untried:#?}");
     assert!(untried.iter().all(|c| c.failed() && c.notes.is_empty()));
 }
+
+/// An analysis of one finding built by hand.
+fn analysis_of(findings: Vec<Finding>) -> Analysis {
+    Analysis {
+        findings,
+        elevated: false,
+        recycle_bin_days: RECYCLE_DAYS,
+        protected: Vec::new(),
+        machine_only: false,
+    }
+}
+
+/// A finding whose files were all walked and all kept, for `reason`.
+fn all_kept(category: Category, reason: KeptReason) -> Finding {
+    let mut f = Finding::new(category);
+    f.keep(reason, 812, 4096);
+    f.work = Work::Files(Vec::new());
+    f
+}
+
+#[test]
+fn a_category_named_whose_files_all_stay_is_in_the_cleaning_with_its_reason() {
+    let states = [
+        (Category::BrowserCache, KeptReason::Running("Lumen".into())),
+        (Category::Temp, KeptReason::InUse),
+        (Category::Temp, KeptReason::Recent(TEMP_DAYS)),
+        (Category::CrashDumps, KeptReason::Protected),
+        (Category::BuildOutput, KeptReason::Uncommitted),
+    ];
+    for (category, reason) in states {
+        let mut f = all_kept(category, reason.clone());
+        f.notes.push("a fact about it".into());
+        let a = analysis_of(vec![f]);
+        let named = [category];
+        let choice = a.choice(&named, Confidence::High);
+        assert!(choice.categories.is_empty());
+        assert!(a.not_tried(&named, &choice).is_empty());
+        let held = a.held(&named, &choice);
+        assert_eq!(held.len(), 1, "{category:?}: {held:#?}");
+        let c = &held[0];
+        assert_eq!((c.category, c.freed, c.removed), (category, 0, 0));
+        assert_eq!(kept(&c.kept, &reason), (812, 4096));
+        assert_eq!(c.notes, ["a fact about it"]);
+        // It cleaned what it could, so the run does not fail for it.
+        assert!(!c.failed());
+        // Not named, it is not in the cleaning at all.
+        assert!(a.held(&[], &a.default_choice()).is_empty());
+    }
+}
+
+#[test]
+fn only_the_named_categories_that_hold_everything_back_are_held() {
+    let mut runs = Finding::new(Category::Temp);
+    runs.count = 1;
+    runs.bytes = 10;
+    runs.work = Work::Files(Vec::new());
+    let mut rights = Finding::new(Category::WindowsOld);
+    rights.keep(KeptReason::NeedsAdmin, 1, 9000);
+    let a = analysis_of(vec![
+        runs,
+        all_kept(Category::CrashDumps, KeptReason::InUse),
+        all_kept(Category::BrowserCache, KeptReason::Running("Lumen".into())),
+        rights,
+    ]);
+    let named = [
+        Category::Temp,
+        Category::BrowserCache,
+        Category::WindowsOld,
+        Category::CrashDumps,
+    ];
+    let choice = a.choice(&named, Confidence::High);
+    assert_eq!(choice.categories, [Category::Temp]);
+    let held: Vec<Category> = a.held(&named, &choice).iter().map(|c| c.category).collect();
+    assert_eq!(held, [Category::CrashDumps, Category::BrowserCache]);
+    let untried: Vec<Category> = a
+        .not_tried(&named, &choice)
+        .iter()
+        .map(|c| c.category)
+        .collect();
+    assert_eq!(untried, [Category::WindowsOld]);
+    // Asked twice, the same.
+    assert_eq!(a.held(&named, &choice).len(), 2);
+}
+
+#[test]
+fn crash_dumps_named_with_a_filter_that_matches_nothing_keep_their_note() {
+    let root = PathBuf::from(r"C:\Users\me\AppData\Local\CrashDumps");
+    let dump = root.join("quillmark.exe.4120.dmp");
+    let mut f = Finding::new(Category::CrashDumps);
+    f.take_walk(
+        files::Walk {
+            candidates: vec![Candidate {
+                path: dump.clone(),
+                bytes: 700,
+                dir: false,
+                key: dump.display().to_string().to_lowercase(),
+            }],
+            kept: Vec::new(),
+            unsure: Vec::new(),
+        },
+        Rule {
+            min_age: None,
+            extensions: None,
+            probe_in_use: true,
+        },
+    );
+    f.list_dumps(&root, 0);
+    let base = analysis_of(vec![f]);
+    let named = [Category::CrashDumps];
+    for (only, skip) in [
+        (Vec::new(), vec!["fernleaf".to_string()]),
+        (vec![root.join("other.exe.1.dmp")], Vec::new()),
+    ] {
+        let mut a = base.clone();
+        a.narrow_dumps(&only, &skip);
+        let choice = a.choice(&named, Confidence::High);
+        assert!(choice.categories.is_empty());
+        let held = a.held(&named, &choice);
+        assert_eq!(held.len(), 1, "{held:#?}");
+        assert_eq!(kept(&held[0].kept, &KeptReason::LeftOut), (1, 700));
+        assert_eq!(held[0].notes.len(), 1, "{:?}", held[0].notes);
+        assert!(!held[0].failed());
+    }
+}

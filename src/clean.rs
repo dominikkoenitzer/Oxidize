@@ -600,6 +600,23 @@ impl Analysis {
             .collect()
     }
 
+    /// The named categories left out with nothing failed or needing rights, each as a cleaning that removed nothing.
+    pub fn held(&self, named: &[Category], choice: &Choice) -> Vec<Cleaned> {
+        self.findings
+            .iter()
+            .filter(|f| named.contains(&f.category) && !choice.categories.contains(&f.category))
+            .filter(|f| f.untried().is_none())
+            .map(|f| {
+                let mut c = Cleaned::new(f.category);
+                for k in &f.kept {
+                    c.keep(k.reason.clone(), k.count, k.bytes);
+                }
+                c.notes.extend(f.notes.iter().cloned());
+                c
+            })
+            .collect()
+    }
+
     /// The orphan folders at Medium that a choice leaves, which `--medium`
     /// would take. Counted only when the folders of removed programs were
     /// asked for by name.

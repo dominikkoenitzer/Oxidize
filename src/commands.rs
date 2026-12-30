@@ -3116,7 +3116,8 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
     }
 
     let untried = analysis.not_tried(&named, &choice);
-    if choice.categories.is_empty() && untried.is_empty() {
+    let held = analysis.held(&named, &choice);
+    if choice.categories.is_empty() && untried.is_empty() && held.is_empty() {
         if g.json {
             println!(
                 "{}",
@@ -3135,7 +3136,7 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
         }
         return Ok(());
     }
-    let done = if choice.categories.is_empty() {
+    let mut done = if choice.categories.is_empty() {
         if !g.json {
             println!();
             println!("Nothing chosen can be cleaned.");
@@ -3148,6 +3149,7 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
         }
         clean::clean_this_pc(&places, &analysis, &choice, &protected, g.backup)
     };
+    done.extend(held);
     let (done, failed) = with_untried(done, untried);
     let freed: u64 = done.iter().map(|c| c.freed).sum();
     if g.json {
