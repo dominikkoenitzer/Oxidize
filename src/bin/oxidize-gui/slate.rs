@@ -171,8 +171,10 @@ fn row(ui: &mut egui::Ui, t: &Tint, f: &TraceFinding) {
             let font = egui::TextStyle::Body.resolve(ui.style());
             let text = if active {
                 amount(f)
-            } else {
+            } else if f.kept.is_empty() {
                 "nothing found".to_string()
+            } else {
+                "kept".to_string()
             };
             cell_text(ui.painter(), cell, &text, font, strong, egui::Align::Max);
         });
@@ -214,10 +216,12 @@ pub fn result_text(f: &TraceFinding) -> String {
     }
 }
 
-/// A trace nothing went from: one with nothing to do, or one whose clearing failed.
+/// A trace nothing went from: one whose clearing failed, one with something that stays, or one with nothing to do.
 pub fn nothing_text(f: &TraceFinding) -> &'static str {
     if f.actionable() || f.failed() {
         "not cleared"
+    } else if !f.kept.is_empty() {
+        "kept"
     } else {
         "nothing found"
     }
@@ -284,7 +288,14 @@ mod tests {
             count: 2,
             bytes: 4096,
         });
-        assert_eq!(result_text(&kept), "nothing found");
+        assert_eq!(result_text(&kept), "kept");
+        let mut unread = finding(Trace::RecentItems, 0, 0, true);
+        unread.kept.push(clean::Kept {
+            reason: clean::KeptReason::Unreadable,
+            count: 0,
+            bytes: 0,
+        });
+        assert_eq!(result_text(&unread), "kept");
         assert_eq!(
             result_text(&finding(Trace::Thumbnails, 0, 3 << 20, false)),
             "3.0 MB"

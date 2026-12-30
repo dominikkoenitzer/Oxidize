@@ -3277,8 +3277,10 @@ fn print_trace(f: &TraceFinding) {
     };
     let detail = if f.actionable() {
         f.detail()
-    } else {
+    } else if f.kept.is_empty() {
         "nothing found".to_string()
+    } else {
+        "kept".to_string()
     };
     if detail.is_empty() {
         println!("  {size:>9}  {}", f.trace.title());

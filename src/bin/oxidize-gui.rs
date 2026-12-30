@@ -5574,8 +5574,7 @@ mod tests {
             app.log
         );
         assert!(
-            app.log
-                .contains(&"Thumbnail cache: nothing found".to_string()),
+            app.log.contains(&"Thumbnail cache: kept".to_string()),
             "{:?}",
             app.log
         );
