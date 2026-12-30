@@ -1193,7 +1193,8 @@ impl OxidizeApp {
                 "Undo from the command line: oxidize restore \"{name}\""
             ));
         }
-        if outcome.failed > 0 {
+        // As the terminal says it: only where the rights can be what is missing.
+        if outcome.failed > 0 && !self.elevated {
             self.log
                 .push("Some removals failed, usually missing administrator rights.".to_string());
         }
@@ -5361,6 +5362,45 @@ mod tests {
             .unwrap();
         app.drain_messages(&ctx);
         assert_eq!(app.status, "0 leftovers of Example Player.");
+    }
+
+    #[test]
+    fn a_failure_is_blamed_on_the_rights_only_without_them() {
+        let ctx = egui::Context::default();
+        for elevated in [true, false] {
+            let mut app = app();
+            app.elevated = elevated;
+            app.jobs = 1;
+            let item = |path: &str, status| safety::ItemOutcome {
+                path: path.to_string(),
+                kind: LeftoverKind::File,
+                status,
+            };
+            let outcome = DeletionOutcome {
+                attempted: 2,
+                deleted: 1,
+                failed: 1,
+                items: vec![
+                    item(r"C:\Example\Player\a.dat", ItemStatus::Removed),
+                    item(
+                        r"C:\Example\Player\b.dat",
+                        ItemStatus::Failed("it is in use by another program".to_string()),
+                    ),
+                ],
+                ..DeletionOutcome::default()
+            };
+            app.on_removed(&ctx, outcome, None);
+            let blamed = app.log.iter().any(|l| l.contains("administrator rights"));
+            assert_eq!(blamed, !elevated, "{:?}", app.log);
+            // The cause the outcome records is in the log either way.
+            assert!(
+                app.log
+                    .iter()
+                    .any(|l| l.ends_with("in use by another program")),
+                "{:?}",
+                app.log
+            );
+        }
     }
 
     #[test]
