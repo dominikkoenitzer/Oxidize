@@ -557,12 +557,14 @@ fn remove_hint(name: &str, publisher: Option<&str>, found: &[Leftover]) -> Strin
         .map(|p| format!(" --publisher \"{p}\""))
         .unwrap_or_default();
     let command = format!("oxidize scan \"{name}\"{publisher} --remove");
-    if found.iter().any(|l| l.confidence == Confidence::High) {
-        format!("Remove the high-confidence items: {command}")
-    } else {
-        format!(
+    match found.iter().map(|l| l.confidence).min() {
+        Some(Confidence::High) => format!("Remove the high-confidence items: {command}"),
+        Some(Confidence::Low) => format!(
+            "Nothing is high confidence. Review the list; {command} --all removes the low items too."
+        ),
+        _ => format!(
             "Nothing is high confidence. Review the list; {command} --medium removes the medium items too."
-        )
+        ),
     }
 }
 
@@ -5078,6 +5080,34 @@ mod tests {
         assert_eq!(
             remove_hint("Quillmark", None, &[key(Confidence::High)]),
             "Remove the high-confidence items: oxidize scan \"Quillmark\" --remove"
+        );
+    }
+
+    #[test]
+    fn the_remove_hint_names_the_flag_that_takes_what_was_found() {
+        let key = |c| Leftover::reg_key(Hive::CurrentUser, r"Software\Quillmark", c, "x");
+        let medium = remove_hint(
+            "Quillmark",
+            None,
+            &[key(Confidence::Low), key(Confidence::Medium)],
+        );
+        assert!(
+            medium.ends_with("--remove --medium removes the medium items too."),
+            "{medium}"
+        );
+        let low = remove_hint("Quillmark", None, &[key(Confidence::Low)]);
+        assert_eq!(
+            low,
+            "Nothing is high confidence. Review the list; oxidize scan \"Quillmark\" --remove --all removes the low items too."
+        );
+        let high = remove_hint(
+            "Quillmark",
+            None,
+            &[key(Confidence::Low), key(Confidence::High)],
+        );
+        assert!(
+            high.starts_with("Remove the high-confidence items:"),
+            "{high}"
         );
     }
 
