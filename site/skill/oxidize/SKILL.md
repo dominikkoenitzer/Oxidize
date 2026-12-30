@@ -51,7 +51,7 @@ Follow these on every run.
 - 1: any other error. For example no program matches (`not_found`), a name matches several (`ambiguous`), `scan --remove` on a program that is still installed, an uninstaller that could not start, or an uninstaller still running when the wait ran out, which is 1 and no longer 3.
 - 2: the command line did not parse, and the message is on stderr, not in JSON; or it asked a command for what it does not do, which `--json` reports with the code `usage`.
 - 3: the uninstaller ended, but the program is still registered after the wait for its entry to go; no leftovers were removed.
-- 4: the removal is incomplete: an item failed or something is left. `restore` exits with 4 when an item could not be put back, and `backups --clear` when a backup could not be deleted.
+- 4: the removal is incomplete: an item failed or something is left. `restore` exits with 4 when an item could not be put back, `backups --clear` when a backup could not be deleted, and `clean` when a category you named could not be tried.
 - 5: cancelled: a question was answered no, `--json` ran without `-y`, or the user declined the Windows prompt of `--elevate`.
 
 A batch of several programs exits with the code of the first one that failed. A listed entry gone or no longer readable since the batch started, or an uninstaller still running when the wait ran out, stops the batch: nothing further starts, and `untouched` lists the programs and Store apps it did not start. The JSON gives the details: `nothing_left` and `remaining` after `uninstall`, `failed` and each item's `error` in `removal`, and `ok` on every item of `restore`.
