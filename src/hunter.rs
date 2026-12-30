@@ -243,6 +243,19 @@ pub fn untraced(
     traced: &Traced,
     apps: impl FnOnce() -> Vec<Package>,
 ) -> Option<String> {
+    // What lies here under the name of a process that runs elsewhere is not that process, so `trace --uninstall` must not take the program that holds it. When another copy's location was read, its answer stands.
+    if traced.hidden
+        && (traced.read == Read::Here || (traced.read == Read::Name && traced.matches.is_empty()))
+    {
+        let here = if traced.read == Read::Here {
+            format!("; for the file or folder here, write .\\{query}")
+        } else {
+            String::new()
+        };
+        return Some(format!(
+            "\"{query}\" is running, but its location could not be read; an administrator terminal can read it{here}"
+        ));
+    }
     // 80 is where `trace --uninstall` takes a match as more than a name: an install folder or the program's icon.
     let held = traced.matches.first().is_some_and(|m| m.score >= 80);
     if !held && !(traced.exes.is_empty() && traced.dirs.is_empty()) {
@@ -253,12 +266,7 @@ pub fn untraced(
             ));
         }
     }
-    // When another copy's location was read, its answer stands.
-    (traced.matches.is_empty() && traced.hidden && traced.read != Read::Process).then(|| {
-        format!(
-            "\"{query}\" is running, but its location could not be read; an administrator terminal can read it"
-        )
-    })
+    None
 }
 
 /// The Store app whose own folder holds the executables `trace` read, or the folders when there are none.
@@ -959,13 +967,30 @@ mod tests {
             untraced("agent.exe", &traced, Vec::new).as_deref(),
             Some(said)
         );
-        // A file of that name here that belongs to nothing does not hide it.
+        // A file of that name here does not hide it, whether it belongs to nothing
+        // or a program holds it: that program is not the one that runs.
+        let here_said = format!(r"{said}; for the file or folder here, write .\agent.exe");
         let traced = trace_in("agent.exe", &programs, &root, elevated);
         assert_eq!(traced.read, Read::Here);
         assert_eq!(
             untraced("agent.exe", &traced, Vec::new).as_deref(),
-            Some(said)
+            Some(here_said.as_str())
         );
+        std::fs::write(app.join("agent.exe"), b"").unwrap();
+        let traced = trace_in("agent.exe", &programs, &app, elevated);
+        assert_eq!(traced.read, Read::Here);
+        assert_eq!(traced.matches[0].program.display_name, "Agentry");
+        assert!(traced.matches[0].score >= 80);
+        assert_eq!(
+            untraced("agent.exe", &traced, Vec::new).as_deref(),
+            Some(here_said.as_str())
+        );
+        // Written as a path, it is the file here that is meant.
+        let dotted = format!(".{}agent.exe", std::path::MAIN_SEPARATOR);
+        let traced = trace_in(&dotted, &programs, &app, elevated);
+        assert_eq!(traced.matches[0].program.display_name, "Agentry");
+        assert_eq!(untraced(&dotted, &traced, Vec::new), None);
+        std::fs::remove_file(app.join("agent.exe")).unwrap();
 
         // A second copy whose location is read is traced; nothing is said of the other.
         let exe = app.join("agent.exe");
