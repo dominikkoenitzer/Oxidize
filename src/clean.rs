@@ -359,7 +359,7 @@ pub struct Finding {
 fn stopped(category: Category) -> Finding {
     let mut f = Finding::new(category);
     f.keep(
-        KeptReason::Failed("the analysis of this category stopped unexpectedly".into()),
+        KeptReason::Failed("not checked, its analysis stopped unexpectedly".into()),
         0,
         0,
     );
