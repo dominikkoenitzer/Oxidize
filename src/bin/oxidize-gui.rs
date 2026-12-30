@@ -3110,7 +3110,9 @@ fn count(n: usize, one: &str, many: &str) -> String {
 /// beside it.
 fn fact(ui: &mut egui::Ui, t: &Tint, name: &str, value: &str) {
     ui.horizontal_top(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(100.0, 18.0), egui::Sense::hover());
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(100.0, 18.0), egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
         ui.painter().text(
             rect.left_center(),
             egui::Align2::LEFT_CENTER,
@@ -7567,6 +7569,29 @@ mod tests {
         for name in [path, clean::Category::Orphans.title(), folder.as_str()] {
             assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
         }
+    }
+
+    #[test]
+    fn a_fact_is_heard_with_its_name() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tint::of(false);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            fact(ui, &t, "Can be undone", "No, it is deleted for good");
+        });
+        out.textures_delta.clear();
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        // A text's words are its value in AccessKit.
+        let heard: Vec<&str> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or(node.value()))
+            .collect();
+        assert!(heard.contains(&"Can be undone"), "{heard:?}");
+        assert!(heard.contains(&"No, it is deleted for good"), "{heard:?}");
     }
 
     #[test]
