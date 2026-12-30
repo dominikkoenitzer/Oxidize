@@ -88,7 +88,7 @@ Lists folders no installed program claims, and PATH entries, autostart values, s
 
 Finds the program behind a running process or an executable.
 
-- `EXE_OR_PROCESS`: a path to an `.exe` or a folder, or the name of a running process. A bare name is the running process first, then a file or folder of that name in the current folder; write `.\NAME` for the one in the folder. When a process of that name runs and its location cannot be read, trace ends with an error and names no program. A program from the Store is refused, with its name.
+- `EXE_OR_PROCESS`: a path to an `.exe` or a folder, or the name of a running process. A bare name is the running process first, then a file or folder of that name in the current folder; write `.\NAME` for the one in the folder. When a process of that name runs and its location cannot be read, trace takes no file or folder of that name for it and ends with an error, unless another copy can be read or a program's icon has that name. A program from the Store is refused, with its name.
 - `--uninstall`: remove the best match completely, as `uninstall` does. Refused when two programs match equally well or the best score is below 80.
 - `--silent`, `--keep`: as for `uninstall`, with `--uninstall` only.
 
