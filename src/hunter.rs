@@ -243,7 +243,8 @@ pub fn untraced(
     traced: &Traced,
     apps: impl FnOnce() -> Vec<Package>,
 ) -> Option<String> {
-    let held = traced.matches.first().is_some_and(|m| m.score >= 500);
+    // 80 is where `trace --uninstall` takes a match as more than a name: an install folder or the program's icon.
+    let held = traced.matches.first().is_some_and(|m| m.score >= 80);
     if !held && !(traced.exes.is_empty() && traced.dirs.is_empty()) {
         if let Some(app) = store_app(traced, &apps()) {
             return Some(format!(
@@ -1042,6 +1043,20 @@ mod tests {
         let traced = trace_in(&query, &owner, &root, Vec::new);
         assert_eq!(traced.matches[0].program.display_name, "Notepadder Desktop");
         assert_eq!(untraced(&query, &traced, apps), None);
+        // So is one whose icon is the executable of a second copy that runs elsewhere.
+        let other = root.join("Tools").join("notepadder.exe");
+        let mut iconed = program("Example Tools", None);
+        iconed.display_icon = Some(format!("{},0", other.display()));
+        let iconed = vec![iconed];
+        let both = || {
+            vec![
+                proc("notepadder.exe", Some(&exe)),
+                proc("notepadder.exe", Some(&other)),
+            ]
+        };
+        let traced = trace_in("notepadder", &iconed, &root, both);
+        assert_eq!(traced.matches[0].program.display_name, "Example Tools");
+        assert_eq!(untraced("notepadder", &traced, apps), None);
         // Outside the app's folder, or with no apps listed, nothing is said.
         let other = root.join("notepadder.exe").to_string_lossy().into_owned();
         let traced = trace_in(&other, &[], &root, Vec::new);
