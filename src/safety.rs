@@ -212,16 +212,15 @@ pub fn is_elevated() -> bool {
     false
 }
 
-/// Relaunch the current process through the shell "runas" verb (UAC prompt),
-/// forwarding our arguments, without waiting for it. Exit after this
+/// Relaunch this program through the shell "runas" verb (UAC prompt) with
+/// `args` in place of our own, without waiting for it. Exit after this
 /// returns `Ok`.
 #[cfg(windows)]
-pub fn relaunch_elevated() -> Result<()> {
+pub fn relaunch_elevated(args: &[String]) -> Result<()> {
     use windows::Win32::Foundation::CloseHandle;
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let list = crate::clean::protect::users_list_path();
-    let process = shell_runas(&elevated_params(list.as_deref(), None, &args))?;
+    let process = shell_runas(&elevated_params(list.as_deref(), None, args))?;
     unsafe {
         let _ = CloseHandle(process);
     }
@@ -438,7 +437,7 @@ fn quote_arg(arg: &str) -> String {
 }
 
 #[cfg(not(windows))]
-pub fn relaunch_elevated() -> Result<()> {
+pub fn relaunch_elevated(_args: &[String]) -> Result<()> {
     bail!("elevation is only supported on Windows")
 }
 

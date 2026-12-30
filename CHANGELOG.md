@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Restart as administrator keeps Dry run and Back up before deleting as they
+  were ticked. Before, the new window had both off, so a removal meant as a
+  preview was a real one.
+- While Dry run is on, Remove completely and Run uninstaller say Preview.
+
 ## 0.2.32, 2026-12-30
 
 - Traces and the Recycle Bin say when a folder or a list could not be read.
