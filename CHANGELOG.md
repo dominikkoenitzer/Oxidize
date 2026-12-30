@@ -6,6 +6,9 @@
   that copies it had already put back were missing.
 - Restoring a backup with thousands of files takes seconds, where it took
   minutes.
+- When a move into a backup is cut off halfway, the backup already names the
+  item, so a restore can find it.
+- A PATH entry that could not be removed no longer stays listed in the backup.
 - A backup this version cannot read is listed with the reason. Before, it
   looked empty.
 - Uninstallers start with their arguments exactly as the uninstall entry has
