@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.32, 2026-12-30
 
 - Traces and the Recycle Bin say when a folder or a list could not be read.
   Before, that looked like nothing found.
@@ -23,7 +23,12 @@
 - When input is not a terminal, the question is printed with the reason why
   the answer is no.
 - On the protected list, Remove also shows on the row with the focus, so an
-  entry can be taken off with the keyboard.
+  entry can be taken off with the keyboard. The focus then goes to the field
+  above the list, and it stays there after Enter.
+- After a question was answered with the keyboard, the focus returns to the
+  button that asked it.
+- A screen reader reads the name of each fact and the confidence of each
+  leftover.
 
 ## 0.2.31, 2026-12-30
 
