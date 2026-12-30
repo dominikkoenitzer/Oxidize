@@ -3312,6 +3312,7 @@ mod tests {
     fn plan(is_msi: bool) -> UninstallPlan {
         UninstallPlan {
             argv: vec![r"C:\Users\me\AppData\Local\ExamplePlayer\uninstall.exe".to_string()],
+            raw_args: None,
             quoted: false,
             is_msi,
             source: "UninstallString".to_string(),

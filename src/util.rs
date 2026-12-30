@@ -208,6 +208,14 @@ pub fn expand_env_vars(s: &str) -> String {
 /// original command. A quoted program ends at its closing quote, and its
 /// arguments follow the ordinary rules.
 pub fn split_uninstall_command(cmd: &str) -> Vec<String> {
+    let (exe, rest) = uninstall_program(cmd);
+    let mut argv = vec![exe];
+    argv.extend(split_command_line(rest));
+    argv
+}
+
+/// The program of an uninstall line, and the arguments after it as the line wrote them.
+pub fn uninstall_program(cmd: &str) -> (String, &str) {
     let trimmed = cmd.trim();
     if let Some(quoted) = trimmed.strip_prefix('"') {
         // Windows ends a quoted program at the next quote, and its arguments start right after it.
@@ -219,18 +227,14 @@ pub fn split_uninstall_command(cmd: &str) -> Vec<String> {
                 rest = after.strip_prefix('"').unwrap_or(after);
             }
         }
-        let mut argv = vec![exe.to_string()];
-        argv.extend(split_command_line(rest));
-        return argv;
+        return (exe.to_string(), rest.trim_start_matches([' ', '\t']));
     }
     if let Some(i) = program_prefix_end(trimmed) {
         let (exe, rest) = trimmed.split_at(i);
-        let mut argv = vec![exe.to_string()];
-        argv.extend(split_command_line(rest));
-        return argv;
+        return (exe.to_string(), rest.trim_start_matches([' ', '\t']));
     }
     // Where the program ends is unknown: the line stays whole, names no file and is reported missing.
-    vec![trimmed.to_string()]
+    (trimmed.to_string(), "")
 }
 
 /// Where the program ends in an unquoted command line, `None` when unknown; every caller splits through here.
@@ -251,7 +255,8 @@ pub fn program_end(
     is_dir: impl Fn(&str) -> bool,
 ) -> Option<usize> {
     // A run with an argument inside it is no program, even where Windows would resolve `x.exe /S` as `x.exe\S`.
-    let is_program = |p: &str| holds_no_argument(p) && is_program(p);
+    let argument_at = first_argument(s);
+    let is_program = |p: &str| p.len() <= argument_at && is_program(p);
     let mut candidate = None;
     let mut refused = false;
     for (i, c) in s.char_indices() {
@@ -278,6 +283,18 @@ pub fn program_end(
         return None;
     }
     exe_token_end(s).or_else(|| first_token_end(s))
+}
+
+/// Where the first argument after a blank in `s` starts, past the end when there is none: `holds_no_argument` of every prefix at once.
+fn first_argument(s: &str) -> usize {
+    let mut at = 0;
+    for token in s.split([' ', '\t']) {
+        if at > 0 && !token.is_empty() && matches!(token_kind(token), Token::Argument) {
+            return at;
+        }
+        at += token.len() + 1;
+    }
+    usize::MAX
 }
 
 /// Does no blank in `p` start an argument?
@@ -835,6 +852,64 @@ mod tests {
             |p: &str| files.contains(&p) || files.contains(&format!("{p}.exe").as_str());
         let is_dir = |p: &str| dirs.contains(&p);
         program_end(line, is_program, is_dir).map(|i| line[..i].to_string())
+    }
+
+    #[test]
+    fn a_line_of_eight_thousand_signs_is_read_at_once() {
+        let exe = r"C:\Program Files\App\uninst.exe";
+        let long = format!("{exe} {}", "a ".repeat(4000));
+        let folders = format!(r"C:\{}", "Folder Name ".repeat(700));
+        let start = std::time::Instant::now();
+        assert_eq!(program_end(&long, |_| false, |_| false), Some(exe.len()));
+        assert_eq!(program_end(&folders, |_| false, |_| false), None);
+        // A file past the arguments is still no program, and one where the path goes on still refuses the line.
+        let past = format!("{exe} /S {}", "b ".repeat(4000));
+        assert_eq!(
+            program_end(&past, |p| p.ends_with(" b"), |_| false),
+            Some(exe.len())
+        );
+        assert_eq!(program_end(&past, |p| p == r"C:\Program", |_| false), None);
+        // Each blank used to read the whole line before it again, minutes for a few such lines.
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn the_first_argument_tells_what_each_prefix_holds() {
+        let words = [
+            "",
+            "x",
+            "/S",
+            "-x64",
+            "App",
+            "uninst.exe",
+            "\"a b\"",
+            r"C:\x",
+            r"\\srv\s",
+            "Foo\\Bar",
+            "a=C:\\b",
+            "http://x",
+            "\t",
+            "_?=C:\\App",
+            "Edition",
+            "setup.cmd",
+        ];
+        let mut seed = 7u32;
+        for _ in 0..3000 {
+            let mut line = String::new();
+            for _ in 0..(seed % 9) {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                line.push_str(words[(seed >> 16) as usize % words.len()]);
+                line.push(if seed.is_multiple_of(5) { '\t' } else { ' ' });
+            }
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let at = first_argument(&line);
+            for (i, c) in line.char_indices().chain([(line.len(), ' ')]) {
+                if c == ' ' || c == '\t' {
+                    assert_eq!(holds_no_argument(&line[..i]), i <= at, "{line:?} at {i}");
+                }
+            }
+        }
     }
 
     #[test]

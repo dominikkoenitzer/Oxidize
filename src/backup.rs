@@ -42,8 +42,8 @@ pub enum Undo {
     MoveBack {
         from: PathBuf,
         to: PathBuf,
-        /// The delete stopped partway, so part of the original stayed where
-        /// it was. Older manifests have none and read as a whole move.
+        /// Set until the move is known to be whole, and kept when the delete stopped partway,
+        /// so part of the original may have stayed where it was. Older manifests have none and read as a whole move.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         partial: bool,
     },
@@ -102,7 +102,7 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<String>,
     /// The entries, by position, whose copy a restore moved back home. A copy
-    /// that is gone counts as home only when its entry is listed here.
+    /// that is gone counts as home only when its entry is listed here or in the notes beside it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub home: Vec<usize>,
 }
@@ -122,10 +122,7 @@ const RESTORED: &str = "yes";
 /// One more than the highest count in any backup under `base`.
 fn next_seq(base: &Path) -> u64 {
     let counts = fs::read_dir(base).into_iter().flatten().flatten();
-    let highest = counts
-        .filter_map(|e| read_manifest(&e.path()).ok())
-        .map(|m| m.seq)
-        .max();
+    let highest = counts.map(|e| outline(&e.path()).seq).max();
     highest.unwrap_or(0).saturating_add(1)
 }
 
@@ -222,6 +219,14 @@ impl BackupSession {
     }
 
     fn record(&mut self, kind: LeftoverKind, path: &str, undo: Undo) -> Result<()> {
+        self.write_entry(kind, path, undo)?;
+        // The folder itself holds the name as long as it is there, so a failed note costs no entry.
+        self.noted = self.noted || note_used(&self.name()).is_ok();
+        Ok(())
+    }
+
+    /// Add an entry and write the manifest, without noting the name.
+    fn write_entry(&mut self, kind: LeftoverKind, path: &str, undo: Undo) -> Result<()> {
         self.manifest.entries.push(ManifestEntry {
             kind,
             path: path.to_string(),
@@ -231,10 +236,7 @@ impl BackupSession {
         if self.manifest.seq == 0 && self.manifest.created.is_empty() {
             self.manifest.seq = self.root.parent().map_or(1, next_seq);
         }
-        write_manifest(&self.root, &self.manifest)?;
-        // The folder itself holds the name as long as it is there, so a failed note costs no entry.
-        self.noted = self.noted || note_used(&self.name()).is_ok();
-        Ok(())
+        write_manifest(&self.root, &self.manifest)
     }
 
     /// Record, and take the entry back when it did not reach disk, so no later write carries it.
@@ -389,41 +391,70 @@ impl BackupSession {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
 
-        if let Err(e) = move_path(original, &dest) {
+        let display = original.display().to_string();
+        let count = self.entry_count();
+        // Written before the rename, so a cut right after it still names the copy.
+        self.note_move(kind, &display, &dest, original)?;
+        let moved = if rename(original, &dest) {
+            Ok(())
+        } else {
+            // When the rename fails the entry waits for a whole copy, so a half one is never named.
+            let _ = self.forget_since(count);
+            copy_then_remove(original, &dest, || {
+                self.note_move(kind, &display, &dest, original)
+            })
+        };
+        if let Err(e) = moved {
             if e.downcast_ref::<PartialMove>().is_none() {
+                // Nothing was taken, so an entry written for it goes again.
+                let _ = self.forget_since(count);
                 return Err(e);
             }
             // Part of the original is gone and the copy is the only whole
-            // version, so restore has to know where it is.
-            self.record(
-                kind,
-                &original.display().to_string(),
-                Undo::MoveBack {
-                    from: dest.clone(),
-                    to: original.to_path_buf(),
-                    partial: true,
-                },
-            )?;
+            // version, which the entry already says.
+            self.noted = self.noted || note_used(&self.name()).is_ok();
             return Err(e).context("partially removed");
+        }
+        if let Some(Undo::MoveBack { partial, .. }) =
+            self.manifest.entries.last_mut().map(|e| &mut e.undo)
+        {
+            *partial = false;
         }
         // Without its manifest entry the item is gone as far as restore is
         // concerned, so a failure here has to put it back where it was.
-        if let Err(e) = self.record(
-            kind,
-            &original.display().to_string(),
-            Undo::MoveBack {
-                from: dest.clone(),
-                to: original.to_path_buf(),
-                partial: false,
-            },
-        ) {
-            // Moved back, the entry must not reach disk later; still in quarantine, it must.
+        if let Err(e) = write_manifest(&self.root, &self.manifest) {
+            // Moved back, the entry is taken back; still in quarantine, it stays partial.
             if move_path(&dest, original).is_ok() {
-                self.manifest.entries.pop();
+                let _ = self.forget_since(count);
+            } else if let Some(Undo::MoveBack { partial, .. }) =
+                self.manifest.entries.last_mut().map(|e| &mut e.undo)
+            {
+                *partial = true;
             }
             return Err(e);
         }
+        self.noted = self.noted || note_used(&self.name()).is_ok();
         Ok(dest)
+    }
+
+    /// Write the entry of a move as partial, right before anything of the original is taken.
+    fn note_move(
+        &mut self,
+        kind: LeftoverKind,
+        display: &str,
+        dest: &Path,
+        original: &Path,
+    ) -> Result<()> {
+        let undo = Undo::MoveBack {
+            from: dest.to_path_buf(),
+            to: original.to_path_buf(),
+            partial: true,
+        };
+        let written = self.write_entry(kind, display, undo);
+        if written.is_err() {
+            self.manifest.entries.pop();
+        }
+        written
     }
 
     /// `C:\ProgramData\Foo` becomes `<backup>\files\C\ProgramData\Foo`, and
@@ -639,6 +670,61 @@ pub struct BackupInfo {
     pub size_bytes: u64,
     /// Not null once everything in it was put back.
     pub restored: Option<String>,
+    /// It holds something this version cannot read: an entry of a later one, or a manifest that is damaged or gone.
+    pub unreadable: bool,
+}
+
+/// What a backup that is `unreadable` holds, in the words every place uses.
+pub const UNREADABLE: &str = "something this version of Oxidize cannot read";
+
+/// Refuse to restore a backup that cannot be read whole: half of it put back would pass for all.
+pub fn check_readable(info: &BackupInfo) -> Result<()> {
+    if info.unreadable {
+        bail!(
+            "{} holds {UNREADABLE}, so nothing was restored; a newer version may read it",
+            info.name
+        );
+    }
+    Ok(())
+}
+
+/// What the list shows of a manifest.
+#[derive(Default)]
+struct Outline {
+    program: String,
+    created: String,
+    seq: u64,
+    items: usize,
+    restored: Option<String>,
+}
+
+/// Read field by field, so one entry of a later version does not hide the rest. What is not there stays empty.
+fn outline(dir: &Path) -> Outline {
+    let Some(json) = fs::read(dir.join(MANIFEST))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
+        return Outline::default();
+    };
+    let text = |key: &str| json[key].as_str().map(str::to_string);
+    Outline {
+        program: text("program").unwrap_or_default(),
+        created: text("created").unwrap_or_default(),
+        seq: json["seq"].as_u64().unwrap_or(0),
+        items: json["entries"].as_array().map_or(0, Vec::len),
+        restored: text("restored"),
+    }
+}
+
+/// Whether the folder holds a file at any depth; one that cannot be looked into counts as if it did.
+fn holds_anything(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or(true, |entries| {
+        entries.into_iter().any(|e| {
+            e.map_or(true, |e| {
+                !e.file_type().is_ok_and(|t| t.is_dir()) || holds_anything(&e.path())
+            })
+        })
+    })
 }
 
 /// Every backup, newest first.
@@ -654,19 +740,14 @@ pub fn list_backups() -> Result<Vec<BackupInfo>> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        let manifest = read_manifest(&path).ok();
+        let seen = outline(&path);
         out.push(BackupInfo {
-            program: manifest
-                .as_ref()
-                .map(|m| m.program.clone())
-                .unwrap_or_default(),
-            created: manifest
-                .as_ref()
-                .map(|m| m.created.clone())
-                .unwrap_or_default(),
-            seq: manifest.as_ref().map_or(0, |m| m.seq),
-            items: manifest.as_ref().map(|m| m.entries.len()).unwrap_or(0),
-            restored: manifest.as_ref().and_then(|m| m.restored.clone()),
+            program: seen.program,
+            created: seen.created,
+            seq: seen.seq,
+            items: seen.items,
+            restored: seen.restored,
+            unreadable: read_manifest(&path).is_err() && holds_anything(&path),
             size_bytes: crate::scanner::dir_size(&path),
             id: name.clone(),
             name,
@@ -699,16 +780,49 @@ pub(crate) fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
+/// Beside the manifest from a restore until it records them: each entry it moved home, one a line.
+const HOME_NOTES: &str = "home.new";
+
+/// Open the notes a restore writes after each move, so one cut off before [`record_home`] still knows what went home.
+pub fn home_notes(dir: &Path) -> Result<fs::File> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(HOME_NOTES))
+        .context("noting a restore")?;
+    // A line an earlier run cut off is closed as no number, so it never reads as another one.
+    if !fs::read(dir.join(HOME_NOTES)).is_ok_and(|b| b.is_empty() || b.ends_with(b"\n")) {
+        file.write_all(b"-\n").context("noting a restore")?;
+    }
+    Ok(file)
+}
+
+/// The entries a restore moved home and never recorded, as it was cut off.
+pub fn noted_home(dir: &Path) -> Vec<usize> {
+    let bytes = fs::read(dir.join(HOME_NOTES)).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+    whole
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect()
+}
+
 /// Note in a backup's manifest which entries a restore moved back home.
 pub fn record_home(dir: &Path, entries: &[usize]) -> Result<()> {
-    if entries.is_empty() {
-        return Ok(());
+    // Also what an earlier run noted, which this one may not have moved again.
+    let noted = noted_home(dir);
+    if !entries.is_empty() || !noted.is_empty() {
+        let mut manifest = read_manifest(dir)?;
+        manifest.home.extend_from_slice(entries);
+        manifest.home.extend(noted);
+        manifest.home.sort_unstable();
+        manifest.home.dedup();
+        write_manifest(dir, &manifest)?;
     }
-    let mut manifest = read_manifest(dir)?;
-    manifest.home.extend_from_slice(entries);
-    manifest.home.sort_unstable();
-    manifest.home.dedup();
-    write_manifest(dir, &manifest)
+    // Each note is in the manifest now.
+    let _ = fs::remove_file(dir.join(HOME_NOTES));
+    Ok(())
 }
 
 /// Note in a backup's manifest that everything in it was put back.
@@ -763,7 +877,7 @@ pub fn recorded_publisher(program: &str) -> Option<String> {
         return None;
     }
     list_backups().ok()?.into_iter().find_map(|b| {
-        if crate::util::significant_tokens(&b.program) != wanted {
+        if b.unreadable || crate::util::significant_tokens(&b.program) != wanted {
             return None;
         }
         let entries = fs::read_dir(b.path.join("registry")).ok()?;
@@ -974,9 +1088,31 @@ impl std::error::Error for PartialMove {}
 /// taken part of the original, so the copy is kept and a [`PartialMove`] is
 /// returned instead.
 pub fn move_path(from: &Path, to: &Path) -> Result<()> {
-    if fs::rename(from, to).is_ok() {
+    if rename(from, to) {
         return Ok(());
     }
+    copy_then_remove(from, to, || Ok(()))
+}
+
+/// The rename a move tries first, which fails across drives.
+fn rename(from: &Path, to: &Path) -> bool {
+    #[cfg(all(test, windows))]
+    hooks::moving(from);
+    #[cfg(all(test, windows))]
+    {
+        if hooks::rename_refused() {
+            return false;
+        }
+    }
+    fs::rename(from, to).is_ok()
+}
+
+/// The rest of a move whose rename failed: copy, run `before_remove` once the copy is whole, then delete the original.
+fn copy_then_remove(
+    from: &Path,
+    to: &Path,
+    before_remove: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let to_was_there = fs::symlink_metadata(to).is_ok();
     if let Err(e) = copy_recursive(from, to) {
         // A copy that stopped halfway is no copy; left there it would stand in for the original.
@@ -986,6 +1122,14 @@ pub fn move_path(from: &Path, to: &Path) -> Result<()> {
         return Err(anyhow::Error::new(e))
             .with_context(|| format!("copying {} to {}", from.display(), to.display()));
     }
+    if let Err(e) = before_remove() {
+        if !to_was_there {
+            let _ = remove_path(to);
+        }
+        return Err(e);
+    }
+    #[cfg(all(test, windows))]
+    hooks::deleting(from);
     if let Err(e) = remove_path(from) {
         if !still_whole(from, to) {
             return Err(anyhow::Error::new(PartialMove {
@@ -1108,7 +1252,7 @@ pub fn remove_whole(p: &Path) -> std::io::Result<()> {
     remove_path(p)
 }
 
-/// Test seams in the whole delete. Each test runs on its own thread.
+/// Test seams in the whole delete and in a move. Each test runs on its own thread.
 #[cfg(all(test, windows))]
 pub(crate) mod hooks {
     use std::cell::{Cell, RefCell};
@@ -1120,6 +1264,44 @@ pub(crate) mod hooks {
         static BEFORE_OPEN: RefCell<Option<Hook>> = RefCell::new(None);
         static NO_POSIX: Cell<bool> = const { Cell::new(false) };
         static NO_UNMARK: Cell<bool> = const { Cell::new(false) };
+        static BEFORE_MOVE: RefCell<Option<Hook>> = RefCell::new(None);
+        static NO_RENAME: Cell<bool> = const { Cell::new(false) };
+        static BEFORE_DELETE: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    /// Act as if every move crossed drives: no rename, a copy and then a delete.
+    pub(crate) fn refuse_rename() {
+        NO_RENAME.with(|c| c.set(true));
+    }
+
+    pub(super) fn rename_refused() -> bool {
+        NO_RENAME.with(Cell::get)
+    }
+
+    /// Run `f` on each original right before a move deletes it; a panic there cuts the run off.
+    pub(crate) fn before_delete(f: impl Fn(&Path) + 'static) {
+        BEFORE_DELETE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn deleting(from: &Path) {
+        BEFORE_DELETE.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(from);
+            }
+        });
+    }
+
+    /// Run `f` on each path right before it is moved; a panic there cuts the run off.
+    pub(crate) fn before_move(f: impl Fn(&Path) + 'static) {
+        BEFORE_MOVE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn moving(from: &Path) {
+        BEFORE_MOVE.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(from);
+            }
+        });
     }
 
     /// Run `f` on each folder right before it is opened for deletion.
@@ -1660,6 +1842,55 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_with_something_this_version_cannot_read_never_lists_as_empty() {
+        let base = backups_base().unwrap();
+        let _cleanup = TestCleanup(vec![base.clone()]);
+        let known =
+            r#"{"kind":"File","path":"C:\\a","undo":{"MoveBack":{"from":"C:\\b","to":"C:\\a"}}}"#;
+        let later = r#"{"kind":"Shortcut","path":"C:\\c","undo":{"Shortcut":{"to":"C:\\d"}}}"#;
+        let whole = format!(
+            r#"{{"program":"Oxidize Later","created":"","seq":7,"entries":[{known},{later}]}}"#
+        );
+        let make = |name: &str, manifest: Option<&str>, copy: bool| {
+            let dir = base.join(name);
+            fs::create_dir_all(dir.join("files")).unwrap();
+            if copy {
+                fs::write(dir.join("files").join("a.txt"), "a").unwrap();
+            }
+            if let Some(text) = manifest {
+                fs::write(dir.join(MANIFEST), text).unwrap();
+            }
+        };
+        make("Oxidize Later (1)", Some(&whole), true);
+        make("Oxidize Torn (1)", Some(&whole[..whole.len() / 2]), true);
+        make("Oxidize Lost (1)", None, true);
+        // As a run killed before its first entry leaves it.
+        fs::create_dir_all(base.join("Oxidize Empty (1)").join("files")).unwrap();
+        made("Oxidize Whole");
+
+        let all = list_backups().unwrap();
+        let seen = |name: &str| {
+            let b = all.iter().find(|b| b.name == name).unwrap();
+            // Through the JSON a script reads.
+            let json = serde_json::to_value(b).unwrap();
+            (b.program.clone(), b.items, json["unreadable"].clone())
+        };
+        assert_eq!(
+            seen("Oxidize Later (1)"),
+            ("Oxidize Later".to_string(), 2, true.into())
+        );
+        assert_eq!(seen("Oxidize Torn (1)").2, true);
+        assert_eq!(seen("Oxidize Lost (1)").2, true);
+        assert_eq!(seen("Oxidize Empty (1)").2, false);
+        assert_eq!(
+            seen("Oxidize Whole (1)"),
+            ("Oxidize Whole".to_string(), 1, false.into())
+        );
+        // The one made last stands first, also after one of a later version.
+        assert_eq!(all[0].name, "Oxidize Whole (1)");
+    }
+
+    #[test]
     fn a_backups_name_is_never_given_again() {
         let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
         let program = "Oxidize Number Test";
@@ -2162,6 +2393,42 @@ mod tests {
     }
 
     #[test]
+    fn a_move_across_drives_cut_off_while_it_deletes_is_in_the_manifest() {
+        let root = TestDir::new("oxidize_cut_delete_test");
+        let mut cleanup = TestCleanup(Vec::new());
+        let src = root.join("app");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "first").unwrap();
+        fs::write(src.join("z.txt"), "last").unwrap();
+        let mut session = BackupSession::new("Oxidize Cut Delete Test").unwrap();
+        cleanup.0.push(session.root().to_path_buf());
+        // The delete took one file, then the power went.
+        hooks::refuse_rename();
+        hooks::before_delete(|from| {
+            fs::remove_file(from.join("a.txt")).unwrap();
+            panic!("cut off");
+        });
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.quarantine(LeftoverKind::Directory, &src)
+        }));
+        assert!(cut.is_err());
+        assert!(!src.join("a.txt").exists() && src.join("z.txt").exists());
+        let manifest = read_manifest(session.root()).unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        match &manifest.entries[0].undo {
+            Undo::MoveBack { from, to, partial } => {
+                assert!(partial);
+                assert_eq!(to, &src);
+                assert_eq!(fs::read_to_string(from.join("a.txt")).unwrap(), "first");
+            }
+            other => panic!("unexpected undo: {other:?}"),
+        }
+        let listed = list_backups().unwrap();
+        let info = listed.iter().find(|b| b.path == session.root()).unwrap();
+        assert!(!info.unreadable && info.items == 1, "{info:?}");
+    }
+
+    #[test]
     fn the_publisher_comes_from_an_exported_uninstall_entry() {
         let reg = "Windows Registry Editor Version 5.00\r\n\r\n\
             [HKEY_CURRENT_USER\\SOFTWARE\\Example\\Settings]\r\n\
@@ -2266,6 +2533,7 @@ mod tests {
             items: 1,
             size_bytes: 0,
             restored: None,
+            unreadable: false,
         }
     }
 

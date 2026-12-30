@@ -197,11 +197,11 @@
     }
   },
   "new": {
-    "version": "0.2.30",
+    "version": "0.2.31",
     "items": [
-      "A program with a shortcut among its leftovers can be uninstalled again while the protected list has entries.",
-      "A temp folder that only shares one word with a program's name and has a short word of its own is no longer taken for that program's.",
-      "Uninstall commands with doubled or empty quotes around the program are read correctly."
+      "A restore that was cut off finishes when you run it again.",
+      "Restoring a backup with thousands of files takes seconds, where it took minutes.",
+      "Uninstallers start with their arguments exactly as the uninstall entry has them."
     ]
   },
   "requirements": [

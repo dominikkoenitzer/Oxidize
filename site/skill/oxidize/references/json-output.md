@@ -127,7 +127,7 @@ Enum values, exactly as printed:
 
 ### Backup
 
-`{ "id", "name", "path", "program", "created", "items", "size_bytes", "restored" }`. `id` is the backup's folder name, the same as `name`, and `oxidize restore <id>` takes it as an exact match. `created` is `""`: a backup carries no date. Only one made before 0.2.28 has an RFC 3339 time there. `restored` is null until a restore put back every item, then `"yes"`, or an RFC 3339 time when a version before 0.2.28 restored it; `items` still counts what the backup recorded.
+`{ "id", "name", "path", "program", "created", "items", "size_bytes", "restored", "unreadable" }`. `id` is the backup's folder name, the same as `name`, and `oxidize restore <id>` takes it as an exact match. `created` is `""`: a backup carries no date. Only one made before 0.2.28 has an RFC 3339 time there. `restored` is null until a restore put back every item, then `"yes"`, or an RFC 3339 time when a version before 0.2.28 restored it; `items` still counts what the backup recorded. `unreadable` is true when the backup holds something this version cannot read: `items` may then be 0 although the backup is not empty, and `restore` refuses it.
 
 ## list
 

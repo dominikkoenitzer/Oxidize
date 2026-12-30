@@ -2696,17 +2696,7 @@ fn cmd_backups(args: &BackupsArgs, g: &Global) -> Result<()> {
         if all.is_empty() {
             return report_deleted(&[], g);
         }
-        let total: u64 = all.iter().map(|b| b.size_bytes).sum();
-        if !g.dry_run
-            && !g.confirm(
-                &format!(
-                    "Delete all {} ({})?",
-                    plural(all.len(), "backup", "backups"),
-                    util::human_size(total)
-                ),
-                false,
-            )
-        {
+        if !g.dry_run && !g.confirm(&clear_question(&all), false) {
             return report_cancelled(g);
         }
         return clear_backups(&all, g, backup::delete_backup);
@@ -2733,16 +2723,7 @@ fn cmd_backups(args: &BackupsArgs, g: &Global) -> Result<()> {
     }
     let name_w = column_width(all.iter().map(|b| b.name.as_str()), 60);
     for b in &all {
-        let items = match b.restored {
-            Some(_) => "restored ".to_string(),
-            // "item " keeps the column as wide as "items".
-            None => format!("{:>9}", plural(b.items, "item ", "items")),
-        };
-        println!(
-            "{}  {items}  {:>9}",
-            fit(&b.name, name_w),
-            util::human_size(b.size_bytes)
-        );
+        println!("{}", backup_line(b, name_w));
     }
     println!();
     println!(
@@ -2754,6 +2735,43 @@ fn cmd_backups(args: &BackupsArgs, g: &Global) -> Result<()> {
         ))
     );
     Ok(())
+}
+
+/// One line of `backups`. One that cannot be read says so and never counts 0 items.
+fn backup_line(b: &backup::BackupInfo, name_w: usize) -> String {
+    let items = match b.restored {
+        _ if b.unreadable && b.items == 0 => "? items".to_string(),
+        Some(_) if !b.unreadable => "restored ".to_string(),
+        // "item " keeps the column as wide as "items".
+        _ => plural(b.items, "item ", "items"),
+    };
+    let mut line = format!(
+        "{}  {items:>9}  {:>9}",
+        fit(&b.name, name_w),
+        util::human_size(b.size_bytes)
+    );
+    if b.unreadable {
+        line += &format!(
+            "  {}",
+            term::yellow(&format!("holds {}", backup::UNREADABLE))
+        );
+    }
+    line
+}
+
+fn clear_question(all: &[backup::BackupInfo]) -> String {
+    let total: u64 = all.iter().map(|b| b.size_bytes).sum();
+    let unreadable = all.iter().filter(|b| b.unreadable).count();
+    let note = match unreadable {
+        0 => String::new(),
+        1 => format!("1 of them holds {}. ", backup::UNREADABLE),
+        n => format!("{n} of them hold {}. ", backup::UNREADABLE),
+    };
+    format!(
+        "{note}Delete all {} ({})?",
+        plural(all.len(), "backup", "backups"),
+        util::human_size(total)
+    )
 }
 
 /// `backups --clear` once confirmed: delete each backup with `delete`, or
@@ -2838,8 +2856,13 @@ fn of_program(info: &backup::BackupInfo) -> String {
 }
 
 fn delete_question(info: &backup::BackupInfo) -> String {
+    let note = if info.unreadable {
+        format!("{} holds {}. ", info.name, backup::UNREADABLE)
+    } else {
+        String::new()
+    };
     format!(
-        "Delete backup {}{} ({})?",
+        "{note}Delete backup {}{} ({})?",
         info.name,
         of_program(info),
         util::human_size(info.size_bytes)
@@ -2912,6 +2935,8 @@ fn restore_json(
 
 fn cmd_restore(args: &RestoreArgs, g: &Global) -> Result<()> {
     let info = backup::find_backup(&args.name)?;
+    // Before the question: a yes could not be kept.
+    backup::check_readable(&info)?;
     let (question, default) = restore_question(&info);
     if !restore_goes_ahead(g.dry_run, g.yes, g.json, || {
         term::confirm(&question, default)
@@ -6469,6 +6494,7 @@ mod tests {
             items: 3,
             size_bytes: 0,
             restored: None,
+            unreadable: false,
         };
         let (fresh, yes) = restore_question(&info);
         assert!(yes && fresh.starts_with("Restore 3 items"), "{fresh}");
@@ -6498,6 +6524,7 @@ mod tests {
             items: 3,
             size_bytes: 0,
             restored: None,
+            unreadable: false,
         };
         let asked = restore_question(&info).0;
         assert_eq!(asked, "Restore 3 items of Example from Example (2)?");
@@ -6515,6 +6542,43 @@ mod tests {
         // A backup whose manifest cannot be read has no program to name.
         info.program.clear();
         assert!(!delete_question(&info).contains(" of "));
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_read_says_so_in_the_list_and_before_it_is_deleted() {
+        let mut info = backup::BackupInfo {
+            id: "Example (1)".into(),
+            name: "Example (1)".into(),
+            path: PathBuf::from("b"),
+            program: "Example".into(),
+            created: String::new(),
+            seq: 1,
+            items: 3,
+            size_bytes: 0,
+            restored: None,
+            unreadable: false,
+        };
+        let width = 12;
+        let plain = backup_line(&info, width);
+        assert!(plain.contains(" 3 items ") && !plain.contains("cannot"));
+        assert!(clear_question(&[info.clone()]).starts_with("Delete all 1 backup ("));
+        info.unreadable = true;
+        let line = backup_line(&info, width);
+        assert!(line.starts_with(&plain) && line.contains(backup::UNREADABLE));
+        let asked = delete_question(&info);
+        assert!(
+            asked.starts_with("Example (1) holds something this version of Oxidize cannot read. Delete backup Example (1) of Example ("),
+            "{asked}"
+        );
+        let asked = clear_question(&[info.clone(), info.clone()]);
+        assert!(asked.starts_with("2 of them hold something"), "{asked}");
+        // Nothing of the manifest could be read, or a later version restored it.
+        info.items = 0;
+        assert!(backup_line(&info, width).contains(" ? items "));
+        info.restored = Some("yes".into());
+        assert!(!backup_line(&info, width).contains("restored"));
+        let why = backup::check_readable(&info).unwrap_err().to_string();
+        assert!(why.contains("nothing was restored"), "{why}");
     }
 
     #[test]
@@ -6632,6 +6696,7 @@ mod tests {
                 items: 1,
                 size_bytes: 0,
                 restored: None,
+                unreadable: false,
             })
             .collect();
         let mut tried = Vec::new();

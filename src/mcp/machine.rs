@@ -166,6 +166,7 @@ mod tests {
     fn the_uninstaller_is_waited_for_as_long_as_the_plan_says() {
         let plan = UninstallPlan {
             argv: vec![system::system32("cmd.exe"), "/c".into(), "exit 0".into()],
+            raw_args: None,
             quoted: true,
             is_msi: false,
             source: "test".into(),

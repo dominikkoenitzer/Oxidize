@@ -88,6 +88,53 @@ pub(crate) fn dry_run_refusal<S>(
     }
 }
 
+/// The command line of `exe` as it is shown: the program, in quotes where it holds a blank, then `raw` as written, or each argument quoted as the standard library quotes it to start the program.
+pub(crate) fn command_line(exe: &str, args: &[String], raw: Option<&str>) -> String {
+    let mut line = if exe.contains([' ', '\t']) {
+        format!("\"{exe}\"")
+    } else {
+        exe.to_string()
+    };
+    if let Some(raw) = raw {
+        if !raw.is_empty() {
+            line.push(' ');
+            line.push_str(raw);
+        }
+        return line;
+    }
+    for arg in args {
+        line.push(' ');
+        let quote = arg.is_empty() || arg.contains([' ', '\t']);
+        if quote {
+            line.push('"');
+        }
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            if c == '\\' {
+                backslashes += 1;
+            } else {
+                // A quote in the argument takes a backslash, and so does each backslash before it.
+                if c == '"' {
+                    line.extend(std::iter::repeat_n('\\', backslashes + 1));
+                }
+                backslashes = 0;
+            }
+            line.push(c);
+        }
+        if quote {
+            line.extend(std::iter::repeat_n('\\', backslashes));
+            line.push('"');
+        }
+    }
+    line
+}
+
+/// Is `exe` a script, which Windows runs through its command interpreter? It drops a dot or blank at the end of a name.
+pub(crate) fn is_script(exe: &str) -> bool {
+    extension(exe.trim_end_matches(['.', ' ']))
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
+}
+
 /// The extension of the last part of a path, without the dot.
 fn extension(path: &str) -> Option<&str> {
     let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
@@ -173,6 +220,62 @@ mod tests {
             }),
             Launch::Start
         );
+    }
+
+    #[test]
+    fn the_arguments_are_started_and_shown_as_the_line_wrote_them() {
+        for line in [
+            r#""C:\Program Files\Lumen\uninst.exe" PROP="a b" /qn"#,
+            r#""C:\Lumen Apps\setup.exe" /f1"C:\Program Files\Lumen\uninst.iss" -s"#,
+            r#""C:\Lumen Apps\uninst.exe" "" /S"#,
+            r#""C:\Lumen Apps\uninst.exe" /LOG="C:\Lumen logs\" /S"#,
+            r#""C:\Lumen Apps\uninst.exe" /S    _?=C:\Lumen"#,
+            r#""C:\Lumen Apps\uninst.exe""#,
+            r#"C:\Lumen\uninst.exe PROP="a b" /S"#,
+        ] {
+            let (exe, raw) = crate::util::uninstall_program(line);
+            let argv = crate::util::split_uninstall_command(line);
+            assert_eq!(argv[0], exe);
+            // What the person sees is what starts: the line itself, its blanks and quotes included.
+            assert_eq!(command_line(&exe, &argv[1..], Some(raw)), line);
+            // The plan still reads the arguments by the rules of Windows.
+            assert_eq!(crate::util::split_command_line(raw), argv[1..]);
+        }
+    }
+
+    #[test]
+    fn arguments_without_their_line_are_shown_as_windows_gets_them() {
+        let args: Vec<String> = ["", "a b", "a\"b", r"C:\a b\", "tab\tthere", r"C:\x\y"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let line = command_line(r"C:\Lumen\uninst.exe", &args, None);
+        assert_eq!(
+            line,
+            format!(
+                r#"C:\Lumen\uninst.exe "" "a b" a\"b "C:\a b\\" "tab{}there" C:\x\y"#,
+                '\t'
+            )
+        );
+        // Read back by the rules of Windows, they are the arguments again.
+        let mut back = crate::util::split_command_line(&line);
+        back.remove(0);
+        assert_eq!(back, args);
+        assert_eq!(
+            command_line(r"C:\Lumen\uninst.exe", &[], None),
+            r"C:\Lumen\uninst.exe"
+        );
+        assert_eq!(
+            command_line(r"C:\Lumen Apps\uninst.exe", &[], Some("")),
+            r#""C:\Lumen Apps\uninst.exe""#
+        );
+    }
+
+    #[test]
+    fn a_script_is_told_by_its_extension() {
+        assert!(is_script(r"C:\Lumen\remove.bat") && is_script(r"C:\Lumen\REMOVE.CMD"));
+        assert!(is_script(r"C:\Lumen\remove.cmd.") && is_script(r"C:\Lumen\remove.cmd "));
+        assert!(!is_script(r"C:\Lumen\uninst.exe") && !is_script(r"C:\Lumen.bat\uninst"));
     }
 
     #[test]

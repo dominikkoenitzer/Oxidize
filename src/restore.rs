@@ -1,6 +1,6 @@
 //! Undo a removal from its backup manifest.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -39,15 +39,26 @@ pub fn restore_replacing(
     dry_run: bool,
     replace: &BTreeSet<usize>,
 ) -> Result<Vec<RestoreItem>> {
+    backup::check_readable(info)?;
     let manifest = backup::read_manifest(&info.path)?;
+    // Also what a restore cut off before its end noted as home.
+    let gone_home: HashSet<usize> = manifest
+        .home
+        .iter()
+        .copied()
+        .chain(backup::noted_home(&info.path))
+        .collect();
+    let copies_home = copies(&manifest.entries, gone_home.iter().copied());
     // A backup restored whole before entries were recorded counts as all home.
     // A copy that lay inside one an earlier restore moved home went home with it.
     let came_home = |i: usize| {
         manifest.restored.is_some()
-            || manifest.home.contains(&i)
-            || went_along(&manifest.entries, &manifest.home, &manifest.entries[i].undo)
+            || gone_home.contains(&i)
+            || went_along(&copies_home, &manifest.entries[i].undo)
     };
     let mut moved_home = Vec::new();
+    let mut copies_moved = HashSet::new();
+    let mut notes = None;
     let mut out = Vec::new();
     // Compared before the first write: one entry may write into the key of another.
     let ready: Vec<Result<Compared>> = manifest
@@ -62,7 +73,7 @@ pub fn restore_replacing(
         .collect();
     for ((i, entry), ready) in manifest.entries.iter().enumerate().zip(ready).rev() {
         // A copy inside one this run moved home went home with it.
-        let home = came_home(i) || went_along(&manifest.entries, &moved_home, &entry.undo);
+        let home = came_home(i) || went_along(&copies_moved, &entry.undo);
         let mut differs = None;
         let result = match ready {
             Err(e) => Err(e),
@@ -76,6 +87,9 @@ pub fn restore_replacing(
         };
         if !dry_run && result.is_ok() && matches!(entry.undo, Undo::MoveBack { .. }) {
             moved_home.push(i);
+            copies_moved.extend(copies(&manifest.entries, [i]));
+            // Noted at once, so a run cut off before its end still knows; one that cannot be noted is recorded at the end.
+            let _ = note(&mut notes, &info.path, i);
         }
         out.push(RestoreItem {
             path: entry.path.clone(),
@@ -86,6 +100,7 @@ pub fn restore_replacing(
     // Listed as restored from now on, so its old item count does not read
     // as something still waiting in it. A partial restore stays unmarked.
     if !dry_run {
+        drop(notes);
         let _ = backup::record_home(&info.path, &moved_home);
     }
     if !dry_run && out.iter().all(|i| i.result.is_ok()) {
@@ -96,20 +111,42 @@ pub fn restore_replacing(
     Ok(out)
 }
 
-/// Was the copy `action` moves back inside the copy of an entry in `moved`, which went home whole?
-fn went_along(entries: &[backup::ManifestEntry], moved: &[usize], action: &Undo) -> bool {
+/// Note entry `i` as home, right after its copy moved.
+fn note(notes: &mut Option<fs::File>, dir: &Path, i: usize) -> Result<()> {
+    use std::io::Write;
+    let file = match notes {
+        Some(file) => file,
+        None => notes.insert(backup::home_notes(dir)?),
+    };
+    // One write; a line still torn by a cut is closed when the notes are opened next.
+    file.write_all(format!("{i}\n").as_bytes())
+        .context("noting a restore")
+}
+
+/// Where in the backup the copies of the entries in `moved` lay, as `norm` writes it.
+fn copies(
+    entries: &[backup::ManifestEntry],
+    moved: impl IntoIterator<Item = usize>,
+) -> HashSet<String> {
+    moved
+        .into_iter()
+        .filter_map(|j| match entries.get(j).map(|e| &e.undo) {
+            Some(Undo::MoveBack { from, .. }) => Some(norm(from)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Was the copy `action` moves back inside one of the copies in `moved`, which went home whole?
+fn went_along(moved: &HashSet<String>, action: &Undo) -> bool {
     let Undo::MoveBack { from, .. } = action else {
         return false;
     };
     let inner = norm(from);
-    moved
-        .iter()
-        .any(|&j| match entries.get(j).map(|e| &e.undo) {
-            Some(Undo::MoveBack { from: outer, .. }) => {
-                inner.starts_with(&format!("{}\\", norm(outer)))
-            }
-            _ => false,
-        })
+    // Each folder it lies in, looked up once: a large backup holds thousands of copies.
+    inner
+        .match_indices('\\')
+        .any(|(at, _)| moved.contains(&inner[..at]))
 }
 
 /// Remove `dir` and the folders below it that hold nothing, deepest first.
@@ -295,6 +332,7 @@ fn check(action: &Undo, came_home: bool, dry_run: bool) -> Result<()> {
                 n if n > 0 && dry_run => anyhow::bail!(MADE_ANEW),
                 _ => Ok(()),
             },
+            (true, true) if *partial && nothing_taken(from, to)? => Ok(()),
             (true, true) => anyhow::bail!("already exists: {}", to.display()),
             (false, false) => {
                 anyhow::bail!("the quarantined copy is missing: {}", from.display())
@@ -416,6 +454,13 @@ fn move_back(from: &Path, to: &Path, partial: bool, came_home: bool) -> Result<(
         return backup::remove_path(from)
             .with_context(|| format!("removing the rest of {}", from.display()));
     }
+    if partial && taken && nothing_taken(from, to)? {
+        if let Some(why) = crate::clean::protect::refusal(from, true) {
+            anyhow::bail!(why);
+        }
+        return backup::remove_path(from)
+            .with_context(|| format!("removing the copy at {}", from.display()));
+    }
     if taken {
         anyhow::bail!("already exists: {}", to.display());
     }
@@ -433,6 +478,22 @@ fn missing_part(from: &Path, to: &Path) -> bool {
     // A link is not a folder by this reading, so neither side is followed.
     let dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     dir(from) && dir(to) && !backup::still_whole(to, from)
+}
+
+/// A move cut off before its delete took anything: all of the copy is still where it was, file for file the same.
+fn nothing_taken(from: &Path, to: &Path) -> Result<bool> {
+    let (Ok(copy), Ok(home)) = (fs::symlink_metadata(from), fs::symlink_metadata(to)) else {
+        return Ok(false);
+    };
+    if copy.is_file() && home.is_file() {
+        return same_bytes(from, to).with_context(|| format!("reading {}", to.display()));
+    }
+    Ok(
+        copy.is_dir()
+            && home.is_dir()
+            && backup::still_whole(to, from)
+            && made_anew(from, to)? == 0,
+    )
 }
 
 /// Said when only a part of a folder could go back.
@@ -1223,6 +1284,72 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_cut_off_between_two_moves_finishes_the_next_time() {
+        let root = fixture("cut");
+        let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let mut session = BackupSession::new("Oxidize Cut Test").unwrap();
+        let _cleanup = cleanup(&session, &[&root]);
+        session.quarantine(LeftoverKind::File, &a).unwrap();
+        session.quarantine(LeftoverKind::File, &b).unwrap();
+        // Restored last first: b goes home, then the run is cut off before a moves.
+        let stop = copy_of(&session, &a);
+        backup::hooks::before_move(move |p| assert_ne!(p, stop.as_path(), "cut off"));
+        let info = listed(&session);
+        let cut = std::panic::catch_unwind(|| restore(&info, false));
+        backup::hooks::before_move(|_| {});
+        assert!(cut.is_err());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b");
+        assert!(!a.exists());
+
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
+        }
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a");
+        assert!(listed(&session).restored.is_some());
+    }
+
+    #[test]
+    fn a_dry_run_over_a_large_backup_half_of_which_went_home_does_not_crawl() {
+        let root = fixture("large");
+        let session = BackupSession::new("Oxidize Large Test").unwrap();
+        let _cleanup = cleanup(&session, &[&root]);
+        fs::create_dir_all(session.root()).unwrap();
+        let n = 20000;
+        let entries = (0..n)
+            .map(|i| {
+                let to = root.join(format!("item-{i:05}.bin"));
+                backup::ManifestEntry {
+                    kind: LeftoverKind::File,
+                    path: to.display().to_string(),
+                    undo: Undo::MoveBack {
+                        from: copy_of(&session, &to),
+                        to,
+                        partial: false,
+                    },
+                }
+            })
+            .collect();
+        let manifest = backup::Manifest {
+            program: "Oxidize Large Test".into(),
+            seq: 1,
+            entries,
+            home: (0..n).step_by(2).collect(),
+            ..backup::Manifest::default()
+        };
+        backup::write_manifest(session.root(), &manifest).unwrap();
+        // The copies' folder is there, so the time goes to the restore's own work, not to looking for it.
+        fs::create_dir_all(copy_of(&session, &root)).unwrap();
+        let started = std::time::Instant::now();
+        let items = restore(&listed(&session), true).unwrap();
+        assert_eq!(items.len(), n);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(60), "{took:?}");
+    }
+
+    #[test]
     fn a_complete_restore_lists_the_backup_as_restored() {
         let root = fixture("complete");
         let file = root.join("settings.ini");
@@ -1367,6 +1494,73 @@ mod tests {
         assert!(listed(&session).restored.is_none());
         let copy = copy_of(&session, &app);
         assert_eq!(fs::read_to_string(copy.join("a.txt")).unwrap(), "first");
+    }
+
+    /// A folder moved across drives and cut off right before its original is deleted, once `cut` ran on the original and the copy.
+    fn cut_off(
+        name: &str,
+        cut: fn(&Path, &Path),
+    ) -> (std::path::PathBuf, BackupSession, backup::TestCleanup) {
+        let root = fixture(name);
+        let app = root.join("app");
+        fs::create_dir_all(app.join("sub")).unwrap();
+        fs::write(app.join("a.txt"), "first").unwrap();
+        fs::write(app.join(r"sub\b.txt"), "inner").unwrap();
+        fs::write(app.join("z.txt"), "last").unwrap();
+        let mut session = BackupSession::new(&format!("Oxidize Test {name}")).unwrap();
+        let guard = cleanup(&session, &[&root]);
+        let copy = copy_of(&session, &app);
+        let once = std::cell::Cell::new(false);
+        backup::hooks::refuse_rename();
+        backup::hooks::before_delete(move |from| {
+            if !once.replace(true) {
+                cut(from, &copy);
+                panic!("cut off");
+            }
+        });
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.quarantine(LeftoverKind::Directory, &app)
+        }));
+        assert!(run.is_err());
+        (app, session, guard)
+    }
+
+    fn whole(app: &Path) {
+        for (file, text) in [
+            ("a.txt", "first"),
+            (r"sub\b.txt", "inner"),
+            ("z.txt", "last"),
+        ] {
+            assert_eq!(fs::read_to_string(app.join(file)).unwrap(), text, "{file}");
+        }
+    }
+
+    #[test]
+    fn a_move_cut_off_while_it_deletes_comes_back_whole() {
+        let (app, session, _cleanup) = cut_off("cut_delete", |from, _| {
+            fs::remove_file(from.join("a.txt")).unwrap();
+        });
+        let copy = copy_of(&session, &app);
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
+        }
+        whole(&app);
+        assert!(!copy.exists());
+        assert!(listed(&session).restored.is_some());
+    }
+
+    #[test]
+    fn a_move_cut_off_before_its_delete_leaves_the_folder_and_takes_the_copy() {
+        let (app, session, _cleanup) = cut_off("cut_copy", |_, _| {});
+        let copy = copy_of(&session, &app);
+        whole(&copy);
+        for dry_run in [true, false] {
+            let items = restore(&listed(&session), dry_run).unwrap();
+            assert!(items.iter().all(|i| i.result.is_ok()), "{items:?}");
+        }
+        whole(&app);
+        assert!(!copy.exists());
     }
 
     #[test]

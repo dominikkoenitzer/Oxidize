@@ -1,7 +1,7 @@
 //! Running a program's own registered uninstaller.
 //!
-//! The command is built as an explicit argument vector, never through
-//! `cmd.exe`. MSI products go through a synchronous `msiexec /x`, which has a
+//! The program is started itself, never through `cmd.exe` unless it is a
+//! script, and gets its arguments as the line wrote them. MSI products go through a synchronous `msiexec /x`, which has a
 //! reliable exit code. EXE uninstallers often copy themselves to `%TEMP%` and
 //! exit early, so completion is confirmed by watching the registry and the
 //! process list afterwards.
@@ -47,6 +47,8 @@ pub use wait::Done;
 pub struct UninstallPlan {
     /// `argv[0]` is the executable.
     pub argv: Vec<String>,
+    /// The arguments as the line wrote them, handed over unchanged; `None` quotes `argv` where it has to be.
+    pub raw_args: Option<String>,
     /// The line put its program in quotes, so it is named without doubt.
     pub quoted: bool,
     pub is_msi: bool,
@@ -67,6 +69,7 @@ impl UninstallPlan {
     pub fn without_command(program: &Program) -> Self {
         UninstallPlan {
             argv: Vec::new(),
+            raw_args: None,
             quoted: false,
             is_msi: false,
             source: "none".to_string(),
@@ -76,18 +79,12 @@ impl UninstallPlan {
         }
     }
 
+    /// The command as it is started: the arguments letter for letter, the program as the line names it.
     pub fn display(&self) -> String {
-        self.argv
-            .iter()
-            .map(|a| {
-                if a.contains(' ') {
-                    format!("\"{a}\"")
-                } else {
-                    a.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
+        match self.argv.split_first() {
+            Some((exe, args)) => launch::command_line(exe, args, self.raw_args.as_deref()),
+            None => String::new(),
+        }
     }
 }
 
@@ -118,6 +115,7 @@ pub fn plan(program: &Program, silent: bool) -> Result<UninstallPlan> {
         }
         return Ok(UninstallPlan {
             argv,
+            raw_args: None,
             quoted: true,
             is_msi: true,
             source: "MSI product code".to_string(),
@@ -156,10 +154,14 @@ pub fn plan(program: &Program, silent: bool) -> Result<UninstallPlan> {
 
     let expanded = util::expand_env_vars(&raw);
     let quoted = expanded.trim_start().starts_with('"');
-    let mut argv = util::split_uninstall_command(&expanded);
-    if argv.first().is_none_or(|exe| exe.trim().is_empty()) {
+    let (exe, rest) = util::uninstall_program(&expanded);
+    let mut argv = vec![exe];
+    argv.extend(util::split_command_line(rest));
+    if argv[0].trim().is_empty() {
         bail!("uninstall command parsed to nothing: {raw}");
     }
+    // A program that reads its own command line gets the arguments as written; a script keeps the quoting that guards its interpreter.
+    let mut raw_args = (!launch::is_script(&argv[0])).then(|| rest.to_string());
     // The switch goes right after the program, since `_?=` has to stay last.
     if stamped
         && !argv[1..]
@@ -167,11 +169,13 @@ pub fn plan(program: &Program, silent: bool) -> Result<UninstallPlan> {
             .any(|a| a.eq_ignore_ascii_case(STAMPED_SILENT))
     {
         argv.insert(1, STAMPED_SILENT.to_string());
+        raw_args = raw_args.map(|rest| format!("{STAMPED_SILENT} {rest}").trim_end().to_string());
     }
     let unattended =
         silent && (program.quiet_uninstall_string.is_some() || unins_uninstaller(&raw) || stamped);
     Ok(UninstallPlan {
         argv,
+        raw_args,
         quoted,
         is_msi: false,
         source,
@@ -471,8 +475,20 @@ pub fn start(
     let before = listed_before(plan)?;
     let running =
         system::process_tree().map(|tree| tree.iter().map(|p| (p.pid, p.start)).collect());
-    let mut child = Command::new(exe)
-        .args(args)
+    let mut command = Command::new(exe);
+    match plan.raw_args.as_deref() {
+        #[cfg(windows)]
+        Some(raw) => {
+            use std::os::windows::process::CommandExt;
+            if !raw.is_empty() {
+                command.raw_arg(raw);
+            }
+        }
+        _ => {
+            command.args(args);
+        }
+    }
+    let mut child = command
         .stdin(stdin)
         .stdout(stdout)
         .spawn()
@@ -748,12 +764,15 @@ pub fn wait_for_completion(
         temp_copy: &is_temp_uninstaller,
     };
     let me = std::process::id();
+    // What an ended process of the uninstaller started still descends from it.
+    let family = std::cell::RefCell::new(wait::Family::default());
     let alive = || {
         let tree = system::process_tree()?;
-        let parents: std::collections::HashMap<u32, u32> = tree
-            .iter()
-            .filter_map(|p| p.parent.map(|parent| (p.pid, parent)))
-            .collect();
+        let parents = family.borrow().parents(
+            tree.iter()
+                .filter_map(|p| p.parent.map(|parent| (p.pid, parent)))
+                .collect(),
+        );
         let by_id: std::collections::HashMap<u32, &system::Process> =
             tree.iter().map(|p| (p.pid, p)).collect();
         let ran_before =
@@ -764,16 +783,17 @@ pub fn wait_for_completion(
                 .get(&pid)
                 .is_some_and(|p| ran_before(p) || p.exe.as_deref().is_some_and(wait::is_shell))
         };
-        Some(tree.iter().any(|p| {
-            p.pid != me
-                && places.counts(
-                    p.exe.as_deref(),
-                    started
-                        .pid
-                        .is_some_and(|root| wait::descends(p.pid, root, &parents, stop)),
-                    ran_before(p),
-                )
-        }))
+        let mut any = false;
+        for p in &tree {
+            let descends = started
+                .pid
+                .is_some_and(|root| wait::descends(p.pid, root, &parents, stop));
+            if let Some(&parent) = parents.get(&p.pid).filter(|_| descends) {
+                family.borrow_mut().note(p.pid, parent);
+            }
+            any |= p.pid != me && places.counts(p.exe.as_deref(), descends, ran_before(p));
+        }
+        Some(any)
     };
     wait::until_done(
         || still_installed(program),
@@ -937,6 +957,7 @@ mod tests {
     fn a_missing_program_file_is_known_before_the_launch() {
         let plan_for = |exe: &str| UninstallPlan {
             argv: vec![exe.to_string(), "/S".to_string()],
+            raw_args: None,
             quoted: false,
             is_msi: false,
             source: "UninstallString".to_string(),
@@ -1057,6 +1078,35 @@ mod tests {
     }
 
     #[test]
+    fn the_arguments_are_handed_over_and_shown_as_the_line_wrote_them() {
+        let line =
+            r#""C:\Apps\Example App\setup.exe" /f1"C:\Program Files\App\uninst.iss" PROP="a b" """#;
+        let planned = plan(&program(line, None), false).unwrap();
+        assert_eq!(
+            planned.argv,
+            [
+                r"C:\Apps\Example App\setup.exe",
+                r"/f1C:\Program Files\App\uninst.iss",
+                "PROP=a b",
+                ""
+            ]
+        );
+        assert_eq!(
+            planned.raw_args.as_deref(),
+            Some(r#"/f1"C:\Program Files\App\uninst.iss" PROP="a b" """#)
+        );
+        assert_eq!(planned.display(), line);
+        // A script keeps the quoting that guards its interpreter.
+        let script = plan(
+            &program(r#""C:\Apps\App\remove.cmd" PROP="a b""#, None),
+            false,
+        )
+        .unwrap();
+        assert_eq!(script.raw_args, None);
+        assert_eq!(script.argv, [r"C:\Apps\App\remove.cmd", "PROP=a b"]);
+    }
+
+    #[test]
     fn a_command_that_names_no_program_is_shown_as_recorded() {
         let p = program(r#""" C:\Apps\App\setup.exe"#, None);
         let err = plan(&p, false).unwrap_err();
@@ -1110,6 +1160,10 @@ mod tests {
         let silent = plan(&p, true).unwrap();
         assert!(silent.unattended);
         assert_eq!(silent.argv, [path.as_str(), "/S", r"_?=C:\Apps\Quillmark"]);
+        assert_eq!(
+            silent.display(),
+            format!("\"{path}\" /S _?=C:\\Apps\\Quillmark")
+        );
         let asked = plan(&p, false).unwrap();
         assert!(!asked.unattended);
         assert_eq!(asked.argv, [path.as_str(), r"_?=C:\Apps\Quillmark"]);
@@ -1182,6 +1236,7 @@ mod tests {
     fn cmd_plan(line: &str, folders: Vec<std::path::PathBuf>) -> UninstallPlan {
         UninstallPlan {
             argv: vec![system::system32("cmd.exe"), "/c".into(), line.into()],
+            raw_args: None,
             quoted: true,
             is_msi: false,
             source: "test".into(),
@@ -1307,6 +1362,7 @@ mod tests {
         // No folder recorded, no program to scan: only the command tells where it works.
         let plan = UninstallPlan {
             argv: vec![uninstaller.display().to_string()],
+            raw_args: None,
             quoted: true,
             is_msi: false,
             source: "test".into(),
