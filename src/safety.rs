@@ -1048,10 +1048,20 @@ fn remove_one(
                 }
                 return Ok(ItemStatus::AlreadyGone);
             }
-            if let Some(s) = session {
-                record_path_entries(s, &item.path, hive, &matches)?;
+            let before = session.as_deref().map(BackupSession::entry_count);
+            if let Some(s) = session.as_deref_mut() {
+                if let Err(e) = record_path_entries(s, &item.path, hive, &matches) {
+                    forget_backup(session, before);
+                    return Err(e);
+                }
             }
-            system::remove_path_entry(hive, entry)?;
+            if let Err(e) = system::remove_path_entry(hive, entry) {
+                // What went off Path all the same stays recorded, so a restore can put it back.
+                if !system::matching_path_entries(hive, entry).is_empty() {
+                    forget_backup(session, before);
+                }
+                return Err(e);
+            }
             Ok(ItemStatus::Removed)
         }
     }
