@@ -80,7 +80,8 @@ fn find_process_exes(query: &str, procs: &[Proc]) -> (Vec<PathBuf>, bool) {
     let mut hidden = false;
     for process in procs {
         let name = process.name.to_lowercase();
-        let exe = process.exe.clone();
+        // A process opened only for limited queries gives an empty path: not read either.
+        let exe = process.exe.clone().filter(|p| !p.as_os_str().is_empty());
         let exe_base = exe
             .as_deref()
             .and_then(|p| util::file_basename_lower(&p.to_string_lossy()));
@@ -940,6 +941,14 @@ mod tests {
         let elevated = || vec![proc("agent.exe", None)];
         let traced = trace_in("agent.exe", &programs, &app, elevated);
         assert!(traced.matches.is_empty());
+        assert!(traced.hidden);
+        assert_eq!(
+            untraced("agent.exe", &traced, Vec::new).as_deref(),
+            Some(said)
+        );
+        // Opened only for limited queries, its executable reads as an empty path.
+        let limited = || vec![proc("agent.exe", Some(Path::new("")))];
+        let traced = trace_in("agent.exe", &programs, &app, limited);
         assert!(traced.hidden);
         assert_eq!(
             untraced("agent.exe", &traced, Vec::new).as_deref(),
