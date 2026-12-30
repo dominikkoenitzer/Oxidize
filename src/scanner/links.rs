@@ -902,6 +902,26 @@ mod tests {
     }
 
     #[test]
+    fn a_temp_folder_with_one_common_word_and_a_short_strange_one_is_nobodys_leftover() {
+        let snap = Snapshot::with_programs(Vec::new());
+        let t = name_target("Tale of Quillmark: Lantern of Hours", None);
+        let root = crate::backup::TestDir::new("oxidize_short_strange_word_temp_test");
+        for name in ["hours-pf", "Hours", "Quillmark", "quillmark-de", "hours_2"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let mut found: Vec<String> = scan_temp_dir(&root, &t, &snap)
+            .into_iter()
+            .inspect(|l| assert_eq!(l.confidence, Confidence::Low, "{}", l.path))
+            .map(|l| {
+                let name = Path::new(&l.path).file_name().unwrap();
+                name.to_string_lossy().into_owned()
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found, ["Hours", "Quillmark", "hours_2", "quillmark-de"]);
+    }
+
+    #[test]
     fn a_part_of_a_gone_programs_name_gives_it_no_temp_folder_and_no_link_type() {
         let snap = Snapshot::with_programs(Vec::new());
         let t = crate::scanner::name_only_target_with("Quillmark Studio", None, &snap);

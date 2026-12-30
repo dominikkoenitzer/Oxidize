@@ -375,6 +375,18 @@ fn other_arch(name: &str, own: &str) -> bool {
     !theirs.is_empty() && !mine.is_empty() && !theirs.iter().any(|a| mine.contains(a))
 }
 
+/// Does `name` hold a word of one or two letters that is in none of `own`, the names of the program and its maker, and is no language: "hours-pf" beside "Lantern of Hours"? Such a word is too short to be compared, but it is somebody else's.
+pub(super) fn short_strange_word(name: &str, own: [&str; 2]) -> bool {
+    let known: Vec<String> = own.into_iter().flat_map(plain_words).collect();
+    plain_words(name).iter().any(|w| {
+        w.chars().count() < 3
+            && w.chars().all(char::is_alphabetic)
+            && !is_language_tag(w)
+            && !crate::util::is_stopword(w)
+            && !known.contains(w)
+    })
+}
+
 /// The words of a name as they stand, without accents: short and common ones too.
 pub(super) fn plain_words(name: &str) -> Vec<String> {
     fold(name)
@@ -1191,6 +1203,17 @@ mod tests {
         ));
         assert!(!names_another("lumen", "Lumen Pro", &[], &[], &[]));
         assert!(!names_another("", "Lumen Pro", &others, &others, &[]));
+    }
+
+    #[test]
+    fn a_short_word_of_neither_the_program_nor_its_maker_is_strange() {
+        let own = ["Tale of Quillmark: Lantern of Hours", "Ox Games"];
+        for name in ["hours-pf", "Hours VR", "qt_hours"] {
+            assert!(short_strange_word(name, own), "{name}");
+        }
+        for name in ["Hours", "Tale of Hours", "ox-hours", "hours-de", "hours 2"] {
+            assert!(!short_strange_word(name, own), "{name}");
+        }
     }
 
     #[test]

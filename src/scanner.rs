@@ -2011,7 +2011,14 @@ fn name_hit(name: &str, target: &ScanTarget) -> Option<(bool, String)> {
     let own_word =
         |w: &String| target.name_tokens.contains(w) || target.publisher_tokens.contains(w);
     if product_tokens(&target.display_name, &target.publisher_tokens).len() >= 2
-        && !candidate.iter().all(own_word)
+        && (!candidate.iter().all(own_word)
+            || rules::short_strange_word(
+                name,
+                [
+                    target.display_name.as_str(),
+                    target.publisher.as_deref().unwrap_or_default(),
+                ],
+            ))
     {
         return None;
     }
