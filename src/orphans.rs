@@ -326,7 +326,7 @@ pub fn dangling_references() -> Vec<Leftover> {
 
     for task in system::scheduled_tasks() {
         let Some(exe) = &task.exe else { continue };
-        if task_gone(&task) {
+        if task_gone(&task) && !system::task_has_more_actions(&task.file) {
             let item = Leftover::task(
                 task.name,
                 &exe.to_string_lossy(),

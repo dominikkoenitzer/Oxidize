@@ -217,6 +217,21 @@ pub fn task_program(
     Some(path)
 }
 
+/// Does a task's XML hold more than one action? Then the first program being gone says nothing of the others.
+pub fn has_more_actions(xml: &str) -> bool {
+    // With the sign behind the name, since `<ExecutionTimeLimit>` starts like `<Exec>`.
+    const ACTIONS: [&str; 4] = ["<Exec", "<ComHandler", "<SendEmail", "<ShowMessage"];
+    let count = |name: &str| {
+        xml.match_indices(name)
+            .filter(|(at, _)| {
+                xml[at + name.len()..]
+                    .starts_with(|c: char| c == '>' || c == '/' || c.is_whitespace())
+            })
+            .count()
+    };
+    ACTIONS.iter().map(|name| count(name)).sum::<usize>() > 1
+}
+
 /// Split a registry uninstall command into argv.
 ///
 /// `CommandLineToArgvW` splits an unquoted program path on its spaces, but
@@ -675,6 +690,33 @@ mod tests {
         let start = system.find("pub fn scheduled_tasks(").unwrap();
         let end = start + system[start..].find("fn read_task_command(").unwrap();
         assert!(system[start..end].contains("util::task_program("));
+    }
+
+    #[test]
+    fn a_task_with_a_second_action_is_told_from_one_with_a_single_program() {
+        let task = |actions: &str| {
+            format!(
+                "<Task><Settings><ExecutionTimeLimit>PT1H</ExecutionTimeLimit></Settings>\
+                 <Actions Context=\"Author\">{actions}</Actions></Task>"
+            )
+        };
+        let gone = r"<Exec><Command>C:\Tools\Gone\agent.exe</Command></Exec>";
+        assert!(!has_more_actions(&task(gone)));
+        for other in [
+            r"<Exec><Command>C:\Tools\Sync\agent.exe</Command></Exec>",
+            "<Exec id=\"b\"><Command>agent.exe</Command></Exec>",
+            "<ComHandler><ClassId>{1}</ClassId></ComHandler>",
+        ] {
+            assert!(
+                has_more_actions(&task(&format!("{gone}{other}"))),
+                "{other}"
+            );
+        }
+        // The list of what is gone asks this before a task is on it.
+        let orphans = include_str!("orphans.rs");
+        let start = orphans.find("fn dangling_references(").unwrap();
+        let end = start + orphans[start..].find("fn while_gone(").unwrap();
+        assert!(orphans[start..end].contains("!system::task_has_more_actions(&task.file)"));
     }
 
     #[test]

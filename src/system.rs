@@ -856,6 +856,11 @@ fn read_task_command(file: &Path) -> Option<String> {
     Some(unescape_xml(raw))
 }
 
+/// Does the task defined in `file` do more than start its first program? A file that cannot be read may.
+pub fn task_has_more_actions(file: &Path) -> bool {
+    fs::read(file).map_or(true, |b| util::has_more_actions(&decode_utf16_or_utf8(&b)))
+}
+
 fn unescape_xml(s: &str) -> String {
     s.replace("&quot;", "\"")
         .replace("&apos;", "'")
