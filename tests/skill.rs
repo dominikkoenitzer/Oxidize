@@ -293,6 +293,7 @@ fn clearing_no_backups_is_not_told_as_cancelled() {
     let told = sentence_of(&backups, "With `--json` and without `-y`");
     assert!(told.contains("no backup"), "{told}");
     assert!(told.contains("`\"cancelled\": false`"), "{told}");
+}
 
 #[test]
 fn the_dry_restore_is_told_to_find_what_is_in_the_way() {
