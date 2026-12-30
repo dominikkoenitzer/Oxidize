@@ -1128,6 +1128,10 @@ pub fn protected_panel(ui: &mut egui::Ui, t: &Tint, state: &mut Cleanup) {
         if add.clicked() || (enter && state.can_change_list()) {
             state.add_protected();
         }
+        // Enter takes the focus out of the field; it stays for the next entry or a correction.
+        if enter {
+            field.request_focus();
+        }
     });
     for e in state.protect_lines() {
         ui.add(egui::Label::new(RichText::new(e).small().color(t.red)).wrap());
@@ -1743,6 +1747,61 @@ pub(crate) mod tests {
             left.unwrap().is_empty(),
             "Enter on Remove takes the entry off"
         );
+    }
+
+    #[test]
+    fn enter_in_the_protected_field_adds_and_keeps_the_focus_there() {
+        let dir =
+            std::env::temp_dir().join(format!("oxidize-gui-test-listenter-{}", std::process::id()));
+        let file = dir.join("protected.txt");
+        let mut c = tab();
+        c.list_file = Ok(file.clone());
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tint::of(false);
+        let key = |key: egui::Key, pressed: bool| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // One frame with these events; the name of what has the focus after it.
+        let frame = |c: &mut Cleanup, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| protected_panel(ui, &t, c));
+            out.textures_delta.clear();
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit is on");
+            update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == update.focus)
+                .and_then(|(_, node)| node.label())
+                .unwrap_or_default()
+                .to_string()
+        };
+        frame(&mut c, Vec::new());
+        assert_eq!(
+            frame(&mut c, vec![key(egui::Key::Tab, true)]),
+            "Folder or file"
+        );
+        frame(&mut c, vec![egui::Event::Text(r"C:\Example Keep".into())]);
+        frame(
+            &mut c,
+            vec![key(egui::Key::Enter, true), key(egui::Key::Enter, false)],
+        );
+        let after: Vec<String> = (0..2).map(|_| frame(&mut c, Vec::new())).collect();
+        let saved = protect::load_from(&file).map(|p| p.entries().to_vec());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(saved.unwrap(), [r"C:\Example Keep"]);
+        assert_eq!(after, ["Folder or file", "Folder or file"]);
     }
 
     /// Every text the side panel draws for `state` in one frame.
