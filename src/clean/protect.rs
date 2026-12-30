@@ -715,12 +715,17 @@ fn link_into_list_within(folder: &Path, cap: usize) -> Option<(PathBuf, Verdict)
     link_into_list_read(folder, cap, read_folder)
 }
 
-/// The items of a folder with their kinds, as the look for links reads them.
+/// The items of a folder with their kinds, as the look for links reads them; a file, such as a shortcut, has none.
 fn read_folder(
     dir: &Path,
 ) -> std::io::Result<impl Iterator<Item = std::io::Result<(PathBuf, std::io::Result<links::Kind>)>>>
 {
-    Ok(std::fs::read_dir(dir)?.map(|item| {
+    let items = match std::fs::read_dir(dir) {
+        Ok(items) => Some(items),
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory && is_file(dir) => None,
+        Err(e) => return Err(e),
+    };
+    Ok(items.into_iter().flatten().map(|item| {
         item.map(|entry| {
             let kind = entry.file_type().map(|t| {
                 if t.is_symlink() {
@@ -734,6 +739,11 @@ fn read_folder(
             (entry.path(), kind)
         })
     }))
+}
+
+/// Is `path` a file, links followed? One that cannot be looked at is none.
+fn is_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
 /// `link_into_list_within` with the reading of a folder behind `read`. Without an entry in a list that holds there is no walk; a list that cannot be used cannot tell.
@@ -1683,6 +1693,28 @@ mod tests {
         let found = link_into_list_within(&dir.join("Big"), 3);
         assert!(matches!(found, Some((_, Verdict::Unsure(_)))), "{found:?}");
         assert!(link_into_list_within(&dir.join("Big"), 10).is_none());
+    }
+
+    #[test]
+    fn a_file_beside_the_programs_folders_has_no_inside_to_look_through() {
+        let dir = crate::backup::TestDir::new("oxidize_protect_link_walk_file_test");
+        let keep = dir.join("Keep");
+        std::fs::create_dir_all(&keep).unwrap();
+        let shortcut = dir.join("Lumen Launcher.lnk");
+        std::fs::write(&shortcut, "L").unwrap();
+        let folder = list_file(&dir, "folder", &format!("{}\n", keep.display()));
+        let file = list_file(&dir, "file", &format!("{}\n", shortcut.display()));
+        use_test_list(&folder);
+        assert_eq!(link_into_list(&shortcut), None);
+        // A listed file is still told by its own path.
+        use_test_list(&file);
+        assert!(matches!(verdict(&shortcut, false), Verdict::Listed(_)));
+        // The same error for what is no file still cannot tell.
+        let odd = |_: &Path| -> std::io::Result<Vec<_>> {
+            Err(std::io::Error::from(std::io::ErrorKind::NotADirectory))
+        };
+        let found = link_into_list_read(&keep, LINK_WALK, odd);
+        assert!(matches!(found, Some((_, Verdict::Unsure(_)))), "{found:?}");
     }
 
     #[test]
