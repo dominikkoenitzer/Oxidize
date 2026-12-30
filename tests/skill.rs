@@ -187,7 +187,12 @@ fn orphans_alone_is_told_to_take_no_folder() {
     let help = orphans.get_help().unwrap().to_string();
     // The flag's own help: a removed program's folder is Medium at most.
     assert!(help.contains("Medium at most"), "{help}");
-    for (place, text) in [("docs/cli.md", CLI_DOC), ("SKILL.md", SKILL)] {
+    let places = [
+        ("docs/cli.md", CLI_DOC),
+        ("SKILL.md", SKILL),
+        ("commands.md", REFERENCES[0]),
+    ];
+    for (place, text) in places {
         let told = sentence_of(text, "`--orphans` takes");
         assert!(!told.contains("high-confidence"), "{place}: {told}");
         assert!(
