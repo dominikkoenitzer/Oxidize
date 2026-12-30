@@ -10,6 +10,8 @@
   when it holds documents, photos, drawings, sound, films or archives.
 - A program of another name in a program's folder is pointed out before the
   folder goes. `oxidize clean --orphans` names files that may be your own.
+- A program you put into another program's folder no longer makes your files
+  there look like part of it.
 - `--json` lists every file that may be your own in `own_files_list`.
 - Before a program's own uninstaller runs in a folder that may hold files of
   your own, Oxidize says so and names a file.
