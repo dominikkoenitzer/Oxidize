@@ -677,3 +677,35 @@ fn a_refusal_from_windows_reads_without_the_chain() {
         }
     }
 }
+
+#[test]
+fn a_folder_that_cannot_be_read_is_said_and_never_counted_as_nothing() {
+    let unread = |f: &TraceFinding| f.kept.iter().any(|k| k.reason == KeptReason::Unreadable);
+    // A file where the folder should be cannot be listed, as a folder closed to this account cannot.
+    let p = Profile::new("unread_recent");
+    p.file(&p.recent(), b"not a folder");
+    let shell = FakeShell::new(&p.places, ClipboardState::Absent);
+    let a = analyse(&p.places, &Protected::default(), &shell);
+    assert!(unread(find(&a, Trace::RecentItems)), "{a:#?}");
+    let done = clear(&p.places, &Protected::default(), &shell);
+    assert!(unread(find(&done, Trace::RecentItems)), "{done:#?}");
+
+    let p = Profile::new("unread_lists");
+    p.file(&p.recent().join("Notes.lnk"), &[1; 100]);
+    p.file(&p.recent().join("AutomaticDestinations"), b"not a folder");
+    p.file(&p.recent().join("CustomDestinations"), b"not a folder");
+    p.file(&p.thumbs(), b"not a folder");
+    let a = analyse(&p.places, &Protected::default(), &shell);
+    assert!(!unread(find(&a, Trace::RecentItems)), "{a:#?}");
+    assert!(unread(find(&a, Trace::JumpLists)), "{a:#?}");
+    assert!(unread(find(&a, Trace::Thumbnails)), "{a:#?}");
+    let done = clear(&p.places, &Protected::default(), &shell);
+    assert!(unread(find(&done, Trace::JumpLists)), "{done:#?}");
+    assert!(unread(find(&done, Trace::Thumbnails)), "{done:#?}");
+    assert_eq!(find(&done, Trace::RecentItems).count, 1);
+
+    // A folder that is not there is simply empty.
+    let p = Profile::new("unread_none");
+    let a = analyse(&p.places, &Protected::default(), &shell);
+    assert!(a.iter().all(|f| !unread(f)), "{a:#?}");
+}
