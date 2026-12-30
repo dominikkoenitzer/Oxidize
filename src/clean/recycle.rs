@@ -5,6 +5,7 @@
 //! else in the folder is left alone.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -78,17 +79,41 @@ fn from_filetime(ft: u64) -> Option<SystemTime> {
 /// The items in one `$Recycle.Bin\<SID>` folder. Entries that do not read as
 /// an item are not listed.
 pub fn items(bin: &Path) -> Vec<BinItem> {
-    let Ok(entries) = fs::read_dir(bin) else {
-        return Vec::new();
+    read(bin, &mut Vec::new())
+}
+
+/// `items`, with the bin or the entries that could not be read counted in `kept`.
+pub fn read(bin: &Path, kept: &mut Vec<Kept>) -> Vec<BinItem> {
+    let entries = match fs::read_dir(bin) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                super::files::add(kept, KeptReason::Unreadable, 0, 0);
+            }
+            return Vec::new();
+        }
     };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            super::files::add(kept, KeptReason::Unreadable, 1, 0);
+            continue;
+        };
         let name = entry.file_name().to_string_lossy().to_string();
         let Some(id) = name.strip_prefix("$I") else {
             continue;
         };
         let info_path = entry.path();
-        let Some(info) = fs::read(&info_path).ok().and_then(|b| parse_info(&b)) else {
+        let bytes = match fs::read(&info_path) {
+            Ok(bytes) => bytes,
+            // Emptied since it was listed: not there any more.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                super::files::add(kept, KeptReason::Unreadable, 1, 0);
+                continue;
+            }
+        };
+        let Some(info) = parse_info(&bytes) else {
             continue;
         };
         let data = bin.join(format!("$R{id}"));
@@ -486,6 +511,37 @@ pub(crate) mod tests {
         assert!(kept.is_empty(), "{kept:?}");
         assert!(!data.is_symlink() && !bin.join("$IAAAAAA").exists());
         let _ = fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn a_bin_or_an_entry_that_cannot_be_read_is_said() {
+        let unread = |kept: &[Kept]| {
+            kept.iter()
+                .find(|k| k.reason == KeptReason::Unreadable)
+                .map(|k| k.count)
+        };
+        // A file where the bin should be cannot be listed, as a bin closed to this account cannot.
+        let root = fixture("bin_unread_folder");
+        let bin = root.join("S-1-5-21-0");
+        fs::write(&bin, "not a folder").unwrap();
+        let mut kept = Vec::new();
+        assert!(read(&bin, &mut kept).is_empty());
+        assert_eq!(unread(&kept), Some(0), "{kept:?}");
+
+        // An entry that cannot be read is said, one that is no item is not.
+        let bin = fixture("bin_unread_entry");
+        recycled(&bin, "AAAAAA.txt", 300, 45, r"C:\Docs\old.txt");
+        fs::create_dir_all(bin.join("$IBBBBBB.txt")).unwrap();
+        fs::write(bin.join("$RBBBBBB.txt"), vec![b'r'; 70]).unwrap();
+        fs::write(bin.join("$IBROKEN"), "short").unwrap();
+        let mut kept = Vec::new();
+        assert_eq!(read(&bin, &mut kept).len(), 1);
+        assert_eq!(unread(&kept), Some(1), "{kept:?}");
+
+        // A bin that is not there holds nothing.
+        let mut kept = Vec::new();
+        assert!(read(&root.join("S-1-5-21-1"), &mut kept).is_empty());
+        assert!(kept.is_empty(), "{kept:?}");
     }
 
     #[test]
