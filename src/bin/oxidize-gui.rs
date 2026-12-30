@@ -2994,7 +2994,10 @@ fn scan_results(
             }
         }
         if ui.small_button("Check all").clicked() {
-            checked.iter_mut().for_each(|c| *c = true);
+            // What the protected list keeps stays, so it is never ticked.
+            for (i, l) in report.all().enumerate() {
+                checked[i] = l.protected.is_none();
+            }
         }
         if ui.small_button("Uncheck all").clicked() {
             checked.iter_mut().for_each(|c| *c = false);
@@ -3154,8 +3157,11 @@ fn leftover_row(ui: &mut egui::Ui, t: &Tint, item: &Leftover, checked: Option<&m
     ui.horizontal_top(|ui| {
         if let Some(checked) = checked {
             // The path beside the box names it for a screen reader.
-            ui.add(egui::Checkbox::without_text(checked))
-                .accessible_name(item.path.clone());
+            ui.add_enabled(
+                item.protected.is_none(),
+                egui::Checkbox::without_text(checked),
+            )
+            .accessible_name(item.path.clone());
         }
         let (tag, response) = ui.allocate_exact_size(egui::vec2(46.0, 18.0), egui::Sense::hover());
         response.widget_info(|| {
@@ -3179,6 +3185,9 @@ fn leftover_row(ui: &mut egui::Ui, t: &Tint, item: &Leftover, checked: Option<&m
                 about.push_str(", empty");
             }
             ui.add(egui::Label::new(RichText::new(about).small().color(t.weak)).wrap());
+            if let Some(why) = &item.protected {
+                ui.add(egui::Label::new(RichText::new(why).small().color(t.amber)).wrap());
+            }
         });
     });
     ui.add_space(4.0);
@@ -7842,6 +7851,116 @@ mod tests {
             .filter_map(|(_, node)| node.label().or(node.value()))
             .collect();
         assert!(heard.contains(&"low"), "{heard:?}");
+    }
+
+    #[test]
+    fn a_protected_item_says_so_and_is_neither_ticked_nor_counted() {
+        use egui::accesskit::{Action as Ak, ActionRequest, NodeId, TreeId, TreeUpdate};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tint::of(false);
+        let program = example_program();
+        let item = |path: &str| {
+            Leftover::fs(
+                LeftoverKind::Directory,
+                std::path::PathBuf::from(path),
+                Confidence::High,
+                "named after the program",
+                None,
+                false,
+            )
+        };
+        let why = r"D:\Kept\Example Player is kept: it is on the protected list, inside an entry of it or holds one (D:\Kept).";
+        let mut kept = item(r"D:\Kept\Example Player");
+        kept.protected = Some(why.to_string());
+        let report = ScanReport {
+            machine_only: false,
+            program_name: "Example Player".to_string(),
+            installed: false,
+            items: vec![
+                item(r"D:\Apps\Example Player"),
+                item(r"D:\Data\Example Player"),
+                kept,
+            ],
+        };
+        let mut checked = vec![false; 3];
+        let click = |id: NodeId| {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Ak::Click,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: None,
+            })]
+        };
+        let run = |checked: &mut [bool], events: Vec<egui::Event>| {
+            let mut action = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1180.0, 760.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                scan_results(
+                    ui,
+                    &t,
+                    &program,
+                    (&report, None),
+                    checked,
+                    false,
+                    &mut action,
+                );
+            });
+            out.textures_delta.clear();
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit is on");
+            (update, action)
+        };
+        let named = |update: &TreeUpdate, name: &str| {
+            update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label().or(node.value()) == Some(name))
+                .map(|(id, _)| *id)
+                .unwrap_or_else(|| panic!("nothing is named {name}"))
+        };
+        let (update, _) = run(&mut checked, Vec::new());
+        let (update, _) = run(&mut checked, click(named(&update, "Check all")));
+        assert_eq!(checked, [true, true, false]);
+        // Its own box does not tick it either.
+        let kept_box = update
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == egui::accesskit::Role::CheckBox
+                    && node.label() == Some(r"D:\Kept\Example Player")
+            })
+            .map(|(id, _)| *id)
+            .expect("the protected item has its box");
+        let (update, _) = run(&mut checked, click(kept_box));
+        assert_eq!(checked, [true, true, false]);
+        // The row says why it stays, and the button counts only what goes.
+        let heard: Vec<&str> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or(node.value()))
+            .collect();
+        assert!(heard.contains(&why), "{heard:?}");
+        let (_, action) = run(
+            &mut checked,
+            click(named(&update, "Remove 2 checked items")),
+        );
+        match action {
+            Some(Action::Remove(items, _)) => {
+                assert_eq!(items.len(), 2);
+                assert!(items.iter().all(|i| i.protected.is_none()));
+            }
+            _ => panic!("the removal is asked for"),
+        }
     }
 
     #[test]

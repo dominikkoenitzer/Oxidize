@@ -3703,7 +3703,18 @@ fn print_items(items: &[Leftover], show_conf: bool) {
             line.push_str(&" ".repeat(path_w - l.path.chars().count()));
             print_trailer(&line, &size, &l.reason);
         }
+        if let Some(kept) = kept_line(l, show_conf) {
+            println!("{kept}");
+        }
     }
+}
+
+/// The line under an item the protected list keeps: why it stays when the rest goes.
+fn kept_line(l: &Leftover, show_conf: bool) -> Option<String> {
+    let tail = if show_conf { "        " } else { "    " };
+    l.protected
+        .as_ref()
+        .map(|why| format!("{tail}{}", term::dim(why)))
 }
 
 fn print_trailer(prefix: &str, size: &str, reason: &str) {
@@ -5132,6 +5143,45 @@ mod tests {
             high.starts_with("Remove the high-confidence items:"),
             "{high}"
         );
+    }
+
+    #[test]
+    fn a_listed_item_the_protected_list_keeps_says_so() {
+        let item = |path: &str| {
+            Leftover::fs(
+                LeftoverKind::Directory,
+                PathBuf::from(path),
+                Confidence::High,
+                "named after the program",
+                None,
+                false,
+            )
+        };
+        let why = r"D:\Kept\Example Player is kept: it is on the protected list, inside an entry of it or holds one (D:\Kept).";
+        let mut kept = item(r"D:\Kept\Example Player");
+        kept.protected = Some(why.to_string());
+        let items = [
+            item(r"D:\Apps\Example Player"),
+            item(r"D:\Data\Example Player"),
+            kept,
+        ];
+        for show_conf in [true, false] {
+            let lines: Vec<Option<String>> =
+                items.iter().map(|l| kept_line(l, show_conf)).collect();
+            assert!(lines[..2].iter().all(Option::is_none), "{lines:?}");
+            assert!(
+                lines[2].as_deref().is_some_and(|l| l.contains(why)),
+                "{lines:?}"
+            );
+        }
+        let report = ScanReport {
+            machine_only: false,
+            program_name: "Example Player".to_string(),
+            installed: false,
+            items: items.to_vec(),
+        };
+        let levels = LevelOpts::default();
+        assert_eq!(selected_leftovers(&report, &levels).len(), 2);
     }
 
     #[test]
