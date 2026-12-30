@@ -7,6 +7,18 @@
   rights, and `cleaned` says why. Before it ended with 0 and said nothing.
 - `--keep` waits for a running uninstaller as long as an ordinary uninstall
   does.
+- `trace NAME` takes the running process of that name before a file or folder
+  called the same in the current folder, and says which it took. With
+  `--uninstall` it could pick a program that only held such a folder.
+- `trace` says when a process runs where only an administrator can read its
+  location, and names the Store app that holds a path. Both looked like
+  nothing installed. For scripts: these end with an error, also with `--json`.
+- The window blames missing rights for a failed removal only when it lacks
+  them.
+- After a scan, protected items show that they are kept, and Check all leaves
+  them out.
+- Clearing usage traces says "kept" where something was found and stays, and
+  names an amount only where something went.
 
 ## 0.2.34, 2026-12-30
 
