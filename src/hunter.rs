@@ -44,9 +44,30 @@ fn same_file(a: &Path, b: &Path) -> bool {
     )
 }
 
-/// Find the executable paths of running processes whose name matches `query`
-/// (with or without a `.exe` suffix).
-fn find_process_exes(query: &str) -> Vec<PathBuf> {
+/// A running process: its name and, when it could be read, the executable it runs from.
+#[derive(Debug, Clone)]
+struct Proc {
+    name: String,
+    exe: Option<PathBuf>,
+}
+
+/// The running processes, read now.
+fn running() -> Vec<Proc> {
+    let Some(sys) = crate::system::process_table() else {
+        return Vec::new();
+    };
+    sys.processes()
+        .values()
+        .map(|p| Proc {
+            name: p.name().to_string_lossy().into_owned(),
+            exe: p.exe().map(Path::to_path_buf),
+        })
+        .collect()
+}
+
+/// Find the executable paths of the processes in `procs` whose name matches
+/// `query` (with or without a `.exe` suffix).
+fn find_process_exes(query: &str, procs: &[Proc]) -> Vec<PathBuf> {
     let q = query.to_lowercase();
     let q_exe = if q.ends_with(".exe") {
         q.clone()
@@ -54,14 +75,10 @@ fn find_process_exes(query: &str) -> Vec<PathBuf> {
         format!("{q}.exe")
     };
 
-    let Some(sys) = crate::system::process_table() else {
-        return Vec::new();
-    };
-
     let mut out = Vec::new();
-    for process in sys.processes().values() {
-        let name = process.name().to_string_lossy().to_lowercase();
-        let exe = process.exe().map(Path::to_path_buf);
+    for process in procs {
+        let name = process.name.to_lowercase();
+        let exe = process.exe.clone();
         let exe_base = exe
             .as_deref()
             .and_then(|p| util::file_basename_lower(&p.to_string_lossy()));
@@ -87,49 +104,120 @@ fn dedup(paths: &mut Vec<PathBuf>) {
     paths.retain(|p| seen.insert(p.to_string_lossy().to_lowercase()));
 }
 
+/// What `trace` read a query as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Read {
+    /// A path, as written.
+    Path,
+    /// A bare name, as the file or folder of that name in the current folder.
+    Here,
+    /// A bare name, as the running processes of that name.
+    Process,
+    /// A bare name that no process runs under and nothing in the current folder is called.
+    Name,
+}
+
+/// The programs `trace` found, best first, and what it read the query as.
+#[derive(Debug, Clone)]
+pub struct Traced {
+    pub matches: Vec<HunterMatch>,
+    pub read: Read,
+    /// A bare name read as a running process also names a file or folder in the current folder.
+    pub here_too: bool,
+}
+
 /// Trace `query` (an exe/folder path, or a process name) back to installed
 /// programs. Returns matches sorted best-first.
 pub fn hunt(query: &str, programs: &[Program]) -> Vec<HunterMatch> {
+    trace(query, programs).matches
+}
+
+/// `hunt`, saying what the query was read as. A bare name is a running process before it is a file or folder in the current folder.
+pub fn trace(query: &str, programs: &[Program]) -> Traced {
+    let here = std::env::current_dir().unwrap_or_default();
+    trace_in(query, programs, &here, running)
+}
+
+/// `trace` with `query` read in the folder `here` and among the processes `procs` returns.
+fn trace_in(
+    query: &str,
+    programs: &[Program],
+    here: &Path,
+    procs: impl FnOnce() -> Vec<Proc>,
+) -> Traced {
     let mut exe_paths: Vec<PathBuf> = Vec::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
 
-    let raw = Path::new(query);
-    if raw.exists() {
-        let abs = absolutize(raw);
-        if abs.is_dir() {
-            dirs.push(abs);
+    let raw = here.join(query);
+    let mut here_too = false;
+    let read = if looks_like_path(query) {
+        if raw.exists() {
+            seed_existing(&raw, &mut exe_paths, &mut dirs);
         } else {
-            if let Some(parent) = abs.parent() {
-                dirs.push(parent.to_path_buf());
+            // Path-shaped but not present right now (partial removal, disconnected
+            // drive, typo). Still seed from it so a registry InstallLocation can match.
+            let abs = absolutize(&raw);
+            if abs.extension().is_some() {
+                if let Some(parent) = abs.parent() {
+                    dirs.push(parent.to_path_buf());
+                }
+                exe_paths.push(abs);
+            } else {
+                dirs.push(abs);
             }
-            exe_paths.push(abs);
         }
-    } else if looks_like_path(query) {
-        // Path-shaped but not present right now (partial removal, disconnected
-        // drive, typo). Still seed from it so a registry InstallLocation can match.
-        let abs = absolutize(raw);
-        if abs.extension().is_some() {
-            if let Some(parent) = abs.parent() {
-                dirs.push(parent.to_path_buf());
-            }
-            exe_paths.push(abs);
-        } else {
-            dirs.push(abs);
-        }
+        Read::Path
     } else {
         // Treat as a process / executable name and look it up among running
-        // processes.
-        for exe in find_process_exes(query) {
+        // processes; a file or folder of that name here only when none runs.
+        for exe in find_process_exes(query, &procs()) {
             if let Some(parent) = exe.parent() {
                 dirs.push(parent.to_path_buf());
             }
             exe_paths.push(exe);
         }
-    }
+        if !exe_paths.is_empty() {
+            here_too = raw.exists();
+            Read::Process
+        } else if raw.exists() {
+            seed_existing(&raw, &mut exe_paths, &mut dirs);
+            Read::Here
+        } else {
+            Read::Name
+        }
+    };
 
     dedup(&mut exe_paths);
     dedup(&mut dirs);
-    rank(query, &exe_paths, &dirs, programs)
+    Traced {
+        matches: rank(query, &exe_paths, &dirs, programs),
+        read,
+        here_too,
+    }
+}
+
+/// The line `trace` prints under its answer when a bare name could also have meant something else, saying which was read.
+pub fn read_note(query: &str, traced: &Traced) -> Option<String> {
+    match traced.read {
+        Read::Process if traced.here_too => Some(format!(
+            "read as the running process; for the file or folder here, write .\\{query}"
+        )),
+        Read::Here => Some("read as the file or folder here, not as a running process".to_string()),
+        _ => None,
+    }
+}
+
+/// Seed the search from a file or folder that is on disk.
+fn seed_existing(path: &Path, exe_paths: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
+    let abs = absolutize(path);
+    if abs.is_dir() {
+        dirs.push(abs);
+    } else {
+        if let Some(parent) = abs.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+        exe_paths.push(abs);
+    }
 }
 
 /// The programs `hunt` matched to the executables and folders it found for `query`, best first.
@@ -678,7 +766,7 @@ mod tests {
         let me = std::env::current_exe().unwrap();
         let stem = me.file_stem().unwrap().to_string_lossy().into_owned();
         for query in [stem.clone(), format!("{stem}.exe"), stem.to_uppercase()] {
-            let found = find_process_exes(&query);
+            let found = find_process_exes(&query, &running());
             assert!(
                 found
                     .iter()
@@ -686,7 +774,67 @@ mod tests {
                 "{query}: {found:?}"
             );
         }
-        assert!(find_process_exes("no-such-process-at-all").is_empty());
+        assert!(find_process_exes("no-such-process-at-all", &running()).is_empty());
+    }
+
+    /// A made-up process.
+    fn proc(name: &str, exe: Option<&Path>) -> Proc {
+        Proc {
+            name: name.to_string(),
+            exe: exe.map(Path::to_path_buf),
+        }
+    }
+
+    #[test]
+    fn a_bare_name_is_the_running_process_before_a_folder_of_that_name_here() {
+        let root = crate::backup::TestDir::new("oxidize_trace_bare_name_test");
+        let here = root.join("Downloads");
+        let local = here.join("steamline");
+        let app = root.join("Apps").join("Steamline");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let exe = app.join("steamline.exe");
+        let programs = vec![
+            program("Archive Tool", Some(&local.to_string_lossy())),
+            program("Steamline", Some(&app.to_string_lossy())),
+        ];
+        let running = || vec![proc("steamline.exe", Some(&exe))];
+        let names = |t: &Traced| -> Vec<String> {
+            t.matches
+                .iter()
+                .map(|m| m.program.display_name.clone())
+                .collect()
+        };
+
+        let traced = trace_in("steamline", &programs, &here, running);
+        assert_eq!(names(&traced), ["Steamline"]);
+        assert!(traced.matches[0].score >= 1000);
+        assert_eq!((traced.read, traced.here_too), (Read::Process, true));
+        assert_eq!(
+            read_note("steamline", &traced).as_deref(),
+            Some(r"read as the running process; for the file or folder here, write .\steamline")
+        );
+
+        // Written as a path, the folder here is read.
+        let dotted = format!(".{}steamline", std::path::MAIN_SEPARATOR);
+        let traced = trace_in(&dotted, &programs, &here, running);
+        assert_eq!(names(&traced)[0], "Archive Tool");
+        assert_eq!(traced.read, Read::Path);
+        assert_eq!(read_note(&dotted, &traced), None);
+
+        // With nothing of that name running, the folder here is read, and the answer says so.
+        let traced = trace_in("steamline", &programs, &here, Vec::new);
+        assert_eq!(names(&traced)[0], "Archive Tool");
+        assert_eq!(traced.read, Read::Here);
+        assert_eq!(
+            read_note("steamline", &traced).as_deref(),
+            Some("read as the file or folder here, not as a running process")
+        );
+
+        // Neither running nor here.
+        let traced = trace_in("steamline", &programs, &root, Vec::new);
+        assert_eq!(traced.read, Read::Name);
+        assert!(traced.matches.is_empty());
     }
 
     #[test]

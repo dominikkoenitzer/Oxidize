@@ -2507,10 +2507,11 @@ pub(crate) fn package_stop(
 
 fn cmd_trace(args: &TraceArgs, g: &Global) -> Result<()> {
     let programs = registry::enumerate_installed_programs(true);
-    let matches = hunter::hunt(&args.query, &programs);
+    let traced = hunter::trace(&args.query, &programs);
+    let matches = &traced.matches;
 
     if g.json && !args.uninstall {
-        println!("{}", serde_json::to_string_pretty(&trace_json(&matches))?);
+        println!("{}", serde_json::to_string_pretty(&trace_json(matches))?);
         return Ok(());
     }
 
@@ -2542,6 +2543,9 @@ fn cmd_trace(args: &TraceArgs, g: &Global) -> Result<()> {
             }
         );
         println!("  {}", term::dim(&best.reason));
+        if let Some(note) = hunter::read_note(&args.query, &traced) {
+            println!("  {}", term::dim(&note));
+        }
         if matches.len() > 1 {
             println!();
             println!("{}", term::dim("also possible"));
