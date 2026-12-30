@@ -1414,11 +1414,7 @@ fn run_uninstall(
     let name = &program.display_name;
     let level = levels.threshold();
     // An uninstaller someone clicks through gets the time it needs.
-    let wait = if plan.unattended || g.yes || g.json {
-        complete::VENDOR_WAIT
-    } else {
-        Duration::from_secs(120)
-    };
+    let wait = uninstall::leave_wait(plan.unattended, g.yes, g.json, complete::VENDOR_WAIT);
     let pc = CliPc {
         g,
         wait,
@@ -1976,7 +1972,8 @@ fn run_uninstall_keep(
         }
         // An entry of the protected list gone once it is done, or a wait that ran out, ends it here.
         let looked = ran.gone(|| {
-            uninstall::wait_for_completion(program, plan, Duration::from_secs(120), ran.started())
+            let wait = uninstall::leave_wait(plan.unattended, g.yes, g.json, complete::VENDOR_WAIT);
+            uninstall::wait_for_completion(program, plan, wait, ran.started())
         });
         json_out["uninstaller"] = json!(ran.said);
         gone = match looked {
