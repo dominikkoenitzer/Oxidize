@@ -6,6 +6,14 @@
   Before, that looked like nothing found.
 - A folder in the Recycle Bin that could only be deleted in part is reported
   with what went and what is left.
+- An uninstaller named without a folder, such as `RunDll32`, starts only from
+  where Windows looks for programs, never from beside Oxidize.
+- A scheduled task is no longer listed as left behind when its program is
+  written without `.exe`, or when it has more than one action.
+- An uninstaller that runs on its own is waited for up to 60 seconds in the
+  window and with `--keep`. After that, Oxidize says that it may still be
+  running. Before, the wait had no end.
+- A dry run no longer counts items that would stay.
 - For scripts: `clean --traces --yes` ends with exit code 4 when the list of
   program starts cannot be opened. Before it ended with 0, though nothing was
   cleared.

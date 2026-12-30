@@ -65,6 +65,29 @@ pub(crate) fn launch(
     }
 }
 
+/// The file `exe` starts. A name without a folder, as `RunDll32`, is only the one `locate` finds where Windows looks, since `Command::new` looks beside Oxidize first.
+pub(crate) fn program_file(
+    exe: &str,
+    locate: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    if exe.contains(['\\', '/', ':']) {
+        Some(exe.to_string())
+    } else {
+        locate(exe)
+    }
+}
+
+/// How long an uninstaller is waited for: as long as it takes only when someone clicks through it, else up to `wait`.
+pub fn wait_limit(
+    unattended: bool,
+    yes: bool,
+    json: bool,
+    wait: std::time::Duration,
+) -> Option<std::time::Duration> {
+    let attended = !unattended && !yes && !json;
+    (!attended).then_some(wait)
+}
+
 /// The protected list's stop a dry run names: only for an uninstaller the run would start, and only when its file starts, since the run says that first.
 pub(crate) fn dry_run_stop<S>(
     starts: bool,
@@ -276,6 +299,67 @@ mod tests {
         assert!(is_script(r"C:\Lumen\remove.bat") && is_script(r"C:\Lumen\REMOVE.CMD"));
         assert!(is_script(r"C:\Lumen\remove.cmd.") && is_script(r"C:\Lumen\remove.cmd "));
         assert!(!is_script(r"C:\Lumen\uninst.exe") && !is_script(r"C:\Lumen.bat\uninst"));
+    }
+
+    #[test]
+    fn a_bare_program_name_starts_only_the_file_windows_finds() {
+        let windows = |name: &str| {
+            name.eq_ignore_ascii_case("RunDll32")
+                .then(|| r"C:\Windows\System32\rundll32.exe".to_string())
+        };
+        assert_eq!(
+            program_file("RunDll32", windows).as_deref(),
+            Some(r"C:\Windows\System32\rundll32.exe")
+        );
+        // A name Windows finds nowhere starts nothing, so no file beside Oxidize stands in.
+        assert_eq!(program_file("MsiExec.exe", |_| None), None);
+        // A program named with a folder is started as named.
+        fn unasked(_: &str) -> Option<String> {
+            panic!("nothing is looked up")
+        }
+        for named in [r"C:\Lumen\uninst.exe", r"Lumen\uninst.exe", "C:uninst.exe"] {
+            assert_eq!(program_file(named, unasked).as_deref(), Some(named));
+        }
+        // The shown command names the found file, the launch starts it, and a name found nowhere is missing.
+        let uninstall = include_str!("../uninstall.rs");
+        let uninstall = uninstall.split("#[cfg(test)]").next().unwrap();
+        let part = |from: &str, to: &str| {
+            let start = uninstall.find(from).unwrap();
+            &uninstall[start..start + uninstall[start..].find(to).unwrap()]
+        };
+        let shown = part("pub fn display(", "fn looks_like_guid(");
+        assert!(shown.contains("program_file(exe)"), "{shown}");
+        // The plan keeps the name as written, so a folder found on the PATH is never taken for the program's.
+        let plan = part("pub fn plan(", "pub fn plan_or_none(");
+        assert!(!plan.contains("program_file("), "{plan}");
+        let start = part("pub fn start(", "pub struct Started");
+        assert!(start.contains("Command::new(file)") && !start.contains("Command::new(exe)"));
+        let missing = part("pub fn missing_program(", "pub fn dry_run_stop(");
+        assert!(missing.contains("program_file(exe)"), "{missing}");
+    }
+
+    #[test]
+    fn only_an_uninstaller_someone_clicks_through_is_waited_for_without_end() {
+        let wait = std::time::Duration::from_secs(60);
+        assert_eq!(wait_limit(false, false, false, wait), None);
+        for (unattended, yes, json) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert_eq!(wait_limit(unattended, yes, json, wait), Some(wait));
+        }
+        // The command line's run, its --keep run and the window's Uninstall all wait by this rule.
+        let body = |source: &'static str| source.split("#[cfg(test)]").next().unwrap();
+        let commands = body(include_str!("../commands.rs"));
+        assert_eq!(commands.matches("uninstall::wait_limit(").count(), 2);
+        let keep = &commands[commands.find("fn run_uninstall_keep(").unwrap()..];
+        let keep = &keep[..keep.find("uninstall::start(").unwrap()];
+        assert!(keep.contains("uninstall::wait_limit(plan.unattended, g.yes, g.json"));
+        let window = body(include_str!("../bin/oxidize-gui.rs"));
+        let start = &window[window.find("fn start_uninstall(").unwrap()..];
+        let start = &start[..start.find("uninstall::start(").unwrap()];
+        assert!(start.contains("uninstall::wait_limit(plan.unattended, false, false"));
     }
 
     #[test]

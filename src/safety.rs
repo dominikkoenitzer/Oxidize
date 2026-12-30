@@ -549,9 +549,15 @@ pub(crate) fn remove_as_shown(
         }
         let changed = |i: &&ItemOutcome| matches!(i.status, ItemStatus::Changed);
         outcome.kept = outcome.items.iter().filter(changed).count();
-        let for_documents = |i: &&ItemOutcome| matches!(i.status, ItemStatus::DocumentsKept(_));
+        // What stays for its documents, or because it is kept, is not among what would go.
+        let staying = |i: &&ItemOutcome| {
+            matches!(
+                i.status,
+                ItemStatus::DocumentsKept(_) | ItemStatus::Failed(_)
+            )
+        };
         outcome.attempted =
-            items.len() - outcome.kept - outcome.items.iter().filter(for_documents).count();
+            items.len() - outcome.kept - outcome.items.iter().filter(staying).count();
         (outcome.emptied_parents, outcome.emptied_keys) =
             would_empty(items, ctx.keep_emptied_parents);
         return Ok(outcome);
@@ -1934,6 +1940,8 @@ mod tests {
             let items = [folder_item(&data, confidence)];
             let dry = remove_leftovers(&items, "Lumen", &removal(true, false)).unwrap();
             assert!(kept(&dry), "{:?}", dry.items);
+            // It is not counted among what would be removed.
+            assert_eq!((dry.attempted, dry.failed), (0, 0));
             for backup in [false, true] {
                 let out = remove_leftovers(&items, "Lumen", &removal(false, backup)).unwrap();
                 assert!(kept(&out), "{:?}", out.items);

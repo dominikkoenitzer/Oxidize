@@ -829,9 +829,7 @@ pub fn scheduled_tasks() -> Vec<TaskInfo> {
                 // `<Command>` holds only the program, arguments live elsewhere.
                 let exe = command
                     .as_deref()
-                    .map(|c| util::expand_env_vars(c.trim().trim_matches('"')))
-                    .filter(|c| !c.is_empty())
-                    .map(PathBuf::from);
+                    .and_then(|c| util::task_program(c, Path::exists, Path::is_file));
                 out.push(TaskInfo {
                     name,
                     file: path,
@@ -856,6 +854,11 @@ fn read_task_command(file: &Path) -> Option<String> {
         return None;
     }
     Some(unescape_xml(raw))
+}
+
+/// Does the task defined in `file` do more than start its first program? A file that cannot be read may.
+pub fn task_has_more_actions(file: &Path) -> bool {
+    fs::read(file).map_or(true, |b| util::has_more_actions(&decode_utf16_or_utf8(&b)))
 }
 
 fn unescape_xml(s: &str) -> String {

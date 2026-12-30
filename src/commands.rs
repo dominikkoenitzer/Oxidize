@@ -1788,9 +1788,6 @@ impl complete::Pc for CliPc<'_> {
 
     fn run_uninstaller(&self, plan: &uninstall::UninstallPlan) -> Result<uninstall::Ran> {
         use std::process::Stdio;
-        // Someone clicking through it gets all the time they need; one that
-        // runs on its own is not waited for longer than the flow allows.
-        let attended = !plan.unattended && !self.g.yes && !self.g.json;
         // With --json our output is the result; the uninstaller gets none.
         let io = || {
             if self.g.json {
@@ -1799,7 +1796,9 @@ impl complete::Pc for CliPc<'_> {
                 Stdio::inherit()
             }
         };
-        let max = (!attended).then_some(self.wait);
+        // Someone clicking through it gets all the time they need; one that
+        // runs on its own is not waited for longer than the flow allows.
+        let max = uninstall::wait_limit(plan.unattended, self.g.yes, self.g.json, self.wait);
         let ran = uninstall::start(plan, io(), io(), max, || {
             format!("was still running after {} s", self.wait.as_secs())
         })?;
@@ -1956,11 +1955,12 @@ fn run_uninstall_keep(
         json_out["still_installed"] = json!(false);
     } else {
         // With --json our output is the result; the uninstaller gets none.
-        let (io, max): (fn() -> std::process::Stdio, _) = if g.json {
-            (std::process::Stdio::null, Some(complete::VENDOR_WAIT))
+        let io: fn() -> std::process::Stdio = if g.json {
+            std::process::Stdio::null
         } else {
-            (std::process::Stdio::inherit, None)
+            std::process::Stdio::inherit
         };
+        let max = uninstall::wait_limit(plan.unattended, g.yes, g.json, complete::VENDOR_WAIT);
         let ran = match uninstall::start(plan, io(), io(), max, || {
             format!(
                 "was still running after {} s",

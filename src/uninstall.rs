@@ -41,6 +41,7 @@ pub(crate) mod wait;
 
 pub use end::{run_until_stopped, End};
 pub use failure::{failure_of, Failure, FailureKind, Missing};
+pub use launch::wait_limit;
 pub use wait::Done;
 
 #[derive(Debug, Clone)]
@@ -79,10 +80,13 @@ impl UninstallPlan {
         }
     }
 
-    /// The command as it is started: the arguments letter for letter, the program as the line names it.
+    /// The command as it is started: the arguments letter for letter, the program as the file that starts.
     pub fn display(&self) -> String {
         match self.argv.split_first() {
-            Some((exe, args)) => launch::command_line(exe, args, self.raw_args.as_deref()),
+            Some((exe, args)) => {
+                let file = program_file(exe).unwrap_or_else(|| exe.clone());
+                launch::command_line(&file, args, self.raw_args.as_deref())
+            }
             None => String::new(),
         }
     }
@@ -472,10 +476,11 @@ pub fn start(
         .argv
         .split_first()
         .context("the plan names no uninstaller")?;
+    let file = program_file(exe).ok_or_else(|| Missing(format!("{UNINSTALLER_MISSING}: {exe}")))?;
     let before = listed_before(plan)?;
     let running =
         system::process_tree().map(|tree| tree.iter().map(|p| (p.pid, p.start)).collect());
-    let mut command = Command::new(exe);
+    let mut command = Command::new(file);
     match plan.raw_args.as_deref() {
         #[cfg(windows)]
         Some(raw) => {
@@ -548,14 +553,16 @@ impl Eq for Started {}
 
 /// Why the uninstaller is not started, known before anything runs: its file
 /// is really not there, it is no kind of file Oxidize starts, or where its
-/// program ends cannot be told (`launch::launch`). Bare names are left to the
-/// search path.
+/// program ends cannot be told (`launch::launch`). A bare name is missing
+/// where Windows finds it in none of its folders and the PATH.
 pub fn missing_program(plan: &UninstallPlan) -> Option<String> {
     let Some(exe) = plan.argv.first() else {
         return Some(NO_COMMAND.to_string());
     };
     if !Path::new(exe).is_absolute() {
-        return None;
+        return program_file(exe)
+            .is_none()
+            .then(|| format!("{UNINSTALLER_MISSING}: {exe}"));
     }
     // The launcher would open and could do nothing for a program that is not there.
     let folder = plan
@@ -582,6 +589,13 @@ pub fn missing_program(plan: &UninstallPlan) -> Option<String> {
         launch::Launch::OtherKind => Some(format!("{NOT_STARTED}: {exe}")),
         launch::Launch::Unreadable => Some(format!("{UNREADABLE} {}", plan.argv.join(" "))),
     }
+}
+
+/// The file `exe` starts: a name without a folder as Windows finds it, never beside Oxidize.
+fn program_file(exe: &str) -> Option<String> {
+    launch::program_file(exe, |name| {
+        system::locate_bare_exe(Path::new(name)).map(|p| p.to_string_lossy().into_owned())
+    })
 }
 
 /// What a dry run names as the stop of `plan`, read now as the run reads it; `starts` is false where the run would not start the uninstaller.
