@@ -1009,8 +1009,12 @@ mod tests {
         }
     }
 
-    /// A made-up service whose backup holds `DeleteFlag`. None without administrator rights, which a service key needs; CI has them.
-    fn marked_service(name: &str, session: &BackupSession) -> Option<(ServiceKey, Undo)> {
+    /// A made-up service whose backup holds `DeleteFlag` when `marked`. None without administrator rights, which a service key needs; CI has them.
+    fn backed_up_service(
+        name: &str,
+        marked: bool,
+        session: &BackupSession,
+    ) -> Option<(ServiceKey, Undo)> {
         if !crate::safety::is_elevated() {
             assert!(std::env::var_os("CI").is_none(), "CI has to run this test");
             return None;
@@ -1020,9 +1024,14 @@ mod tests {
         let full = format!(r"HKEY_LOCAL_MACHINE\{}", key.0);
         let file = session.root().join("registry").join("own.reg");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mark = if marked {
+            "\"DeleteFlag\"=dword:00000001\r\n"
+        } else {
+            ""
+        };
         let text = format!(
             "\u{feff}Windows Registry Editor Version 5.00\r\n\r\n[{full}]\r\n\
-             \"Start\"=dword:00000004\r\n\"DeleteFlag\"=dword:00000001\r\n\r\n"
+             \"Start\"=dword:00000004\r\n{mark}\r\n"
         );
         let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         fs::write(&file, bytes).unwrap();
@@ -1037,7 +1046,7 @@ mod tests {
     fn a_service_backed_up_with_its_mark_comes_back_without_it() {
         let session = BackupSession::new("Oxidize Marked Service Test").unwrap();
         let _cleanup = cleanup(&session, &[]);
-        let Some((key, import)) = marked_service("Marked", &session) else {
+        let Some((key, import)) = backed_up_service("Marked", true, &session) else {
             return;
         };
         add_entry(&session, import);
@@ -1049,10 +1058,26 @@ mod tests {
     }
 
     #[test]
+    fn a_service_backed_up_without_a_mark_comes_back_as_it_was() {
+        let session = BackupSession::new("Oxidize Ordinary Service Test").unwrap();
+        let _cleanup = cleanup(&session, &[]);
+        let Some((key, import)) = backed_up_service("Ordinary", false, &session) else {
+            return;
+        };
+        add_entry(&session, import.clone());
+        let items = restore(&listed(&session), false).unwrap();
+        assert_eq!(items[0].result, Ok(()));
+        let read = |value: &str| registry::read_u32(Hive::LocalMachine, &key.0, value);
+        assert_eq!(read("Start"), Some(4));
+        assert_eq!(read("DeleteFlag"), None);
+        assert_eq!(now::compare(&import), Compared::Same);
+    }
+
+    #[test]
     fn a_restored_service_without_its_mark_is_nothing_to_do() {
         let session = BackupSession::new("Oxidize Unmarked Service Test").unwrap();
         let _cleanup = cleanup(&session, &[]);
-        let Some((key, import)) = marked_service("Unmarked", &session) else {
+        let Some((key, import)) = backed_up_service("Unmarked", true, &session) else {
             return;
         };
         let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
