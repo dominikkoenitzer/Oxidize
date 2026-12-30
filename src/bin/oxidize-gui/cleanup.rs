@@ -50,6 +50,8 @@ pub struct Cleanup {
     pub show_protected: bool,
     /// The category the panel beside the list shows.
     pub focus: Option<Category>,
+    /// Opens the folder list once, however long, after its row chose folders.
+    pub open_folders: bool,
     /// Something runs. The protected list stays as it is until it is done:
     /// a cleaning already under way works from the list it started with.
     pub busy: bool,
@@ -167,6 +169,7 @@ impl Cleanup {
             view: View::Files,
             show_protected: false,
             focus: None,
+            open_folders: false,
             busy: false,
             cleaning: false,
             analysis_jobs: 0,
@@ -274,21 +277,26 @@ impl Cleanup {
     }
 
     /// Tick or untick the category of `f`. Ticking the folders of removed
-    /// programs with none of them ticked takes the high-confidence ones.
+    /// programs shows their list, and with none of them ticked takes those
+    /// named for one. When there are none the tick stays off, since it would
+    /// choose nothing.
     pub fn set(&mut self, f: &Finding, on: bool) {
         let c = f.category;
         self.ticked.retain(|t| *t != c);
-        if on {
-            self.ticked.push(c);
-            if c == Category::Orphans && self.folders.is_empty() {
-                self.folders = f
-                    .folders
-                    .iter()
-                    .filter(|o| o.confidence == Confidence::High)
-                    .map(|o| o.path.clone())
-                    .collect();
+        if !on {
+            return;
+        }
+        if c == Category::Orphans {
+            self.focus = Some(c);
+            self.open_folders = true;
+            if self.folders.is_empty() {
+                self.folders = named_folders(f);
+            }
+            if self.folders.is_empty() {
+                return;
             }
         }
+        self.ticked.push(c);
     }
 
     pub fn set_folder(&mut self, path: &PathBuf, on: bool) {
@@ -603,6 +611,16 @@ fn headline(state: &Cleanup, analysing: bool) -> (String, String) {
             }
         }
     }
+}
+
+/// The folders named for a program that was removed. A low one only has no
+/// program that claims it, so the user ticks it by hand.
+fn named_folders(f: &Finding) -> Vec<PathBuf> {
+    f.folders
+        .iter()
+        .filter(|o| o.confidence <= Confidence::Medium)
+        .map(|o| o.path.clone())
+        .collect()
 }
 
 /// The action of the files view: clean what is ticked.
@@ -979,6 +997,7 @@ fn folder_list(ui: &mut egui::Ui, t: &Tint, state: &mut Cleanup, f: &Finding) {
     egui::CollapsingHeader::new(format!("{folders}, {ticked} ticked"))
         .id_salt("cleanup_folders")
         .default_open(f.folders.len() <= 20)
+        .open(std::mem::take(&mut state.open_folders).then_some(true))
         .show(ui, |ui| {
             for o in &f.folders {
                 ui.horizontal_top(|ui| {
@@ -1252,16 +1271,19 @@ pub(crate) mod tests {
         }
     }
 
-    /// An analysis of an empty PC with three unclaimed folders, elevated so
-    /// the Windows tools count.
+    /// An analysis of an empty PC with three unclaimed folders.
     pub(crate) fn analysis() -> Analysis {
-        let orphans = || {
-            vec![
-                folder("Quillmark", Confidence::High),
-                folder("Quill Tools", Confidence::Medium),
-                folder("Portable", Confidence::Low),
-            ]
-        };
+        analysis_with(&[
+            folder("Quillmark", Confidence::High),
+            folder("Quill Tools", Confidence::Medium),
+            folder("Portable", Confidence::Low),
+        ])
+    }
+
+    /// An analysis of an empty PC with these unclaimed folders, elevated so
+    /// the Windows tools count.
+    fn analysis_with(folders: &[OrphanItem]) -> Analysis {
+        let orphans = || folders.to_vec();
         analyse(
             &Places::default(),
             &Options {
@@ -1297,6 +1319,7 @@ pub(crate) mod tests {
             view: View::Files,
             show_protected: false,
             focus: None,
+            open_folders: false,
             busy: false,
             cleaning: false,
             analysis_jobs: 0,
@@ -1898,15 +1921,87 @@ pub(crate) mod tests {
         c.set(&dopt, true);
         assert_eq!(c.choice().categories, [Category::DeliveryOptimization]);
 
-        // Ticking the folders again with none ticked takes the high ones.
+        // Ticking the folders again with none ticked takes the named ones.
         c.folders.clear();
         c.set(&orphans, true);
-        assert_eq!(c.choice().folders.len(), 1);
+        assert_eq!(c.choice().folders.len(), 2);
         let low = orphans.folders[2].path.clone();
         c.set_folder(&low, true);
-        assert_eq!(c.choice().folders.len(), 2);
+        assert_eq!(c.choice().folders.len(), 3);
         c.set_folder(&low, false);
-        assert_eq!(c.choice().folders.len(), 1);
+        assert_eq!(c.choice().folders.len(), 2);
+    }
+
+    #[test]
+    fn ticking_the_row_of_removed_programs_chooses_their_folders_and_shows_them() {
+        // What a real PC has: a name alone is Medium at most.
+        let a = analysis_with(&[
+            folder("Quill Tools", Confidence::Medium),
+            folder("Portable", Confidence::Low),
+        ]);
+        let orphans = a.finding(Category::Orphans).unwrap().clone();
+        let mut c = tab();
+        c.take_analysis(Places::default(), a);
+        assert!(c.choice().categories.is_empty(), "nothing starts ticked");
+        c.focus = Some(Category::Temp);
+
+        c.set(&orphans, true);
+        assert_eq!(c.choice().categories, [Category::Orphans]);
+        assert_eq!(c.choice().folders, [orphans.folders[0].path.clone()]);
+        assert_eq!(c.focus, Some(Category::Orphans), "the list is shown");
+
+        // What the user ticked by hand is kept as it is.
+        let low = orphans.folders[1].path.clone();
+        c.set(&orphans, false);
+        c.folders = vec![low.clone()];
+        c.set(&orphans, true);
+        assert_eq!(c.choice().folders, [low]);
+    }
+
+    #[test]
+    fn ticking_the_row_opens_a_list_too_long_to_open_by_itself() {
+        let many: Vec<OrphanItem> = (0..30)
+            .map(|n| folder(&format!("Quill {n:02}"), Confidence::Medium))
+            .collect();
+        let a = analysis_with(&many);
+        let orphans = a.finding(Category::Orphans).unwrap().clone();
+        let mut c = tab();
+        c.take_analysis(Places::default(), a);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let boxes = |c: &mut Cleanup| {
+            let mut nodes = Vec::new();
+            // The list opens over some frames.
+            for _ in 0..60 {
+                let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let t = Tint::for_ui(ui);
+                    folder_list(ui, &t, c, &orphans);
+                });
+                full.textures_delta.clear();
+                nodes = full.platform_output.accesskit_update.expect("a tree").nodes;
+            }
+            nodes
+                .iter()
+                .filter(|(_, node)| node.role() == egui::accesskit::Role::CheckBox)
+                .count()
+        };
+        assert_eq!(boxes(&mut c), 0, "a long list starts closed");
+        c.set(&orphans, true);
+        assert!(boxes(&mut c) > 0, "the user sees what is ticked");
+        assert!(!c.open_folders, "only once, so it can be closed again");
+    }
+
+    #[test]
+    fn the_row_takes_no_tick_when_no_folder_is_named_for_a_removed_program() {
+        let a = analysis_with(&[folder("Portable", Confidence::Low)]);
+        let orphans = a.finding(Category::Orphans).unwrap().clone();
+        let mut c = tab();
+        c.take_analysis(Places::default(), a);
+        c.focus = None;
+        c.set(&orphans, true);
+        assert!(!c.ticked.contains(&Category::Orphans));
+        assert!(c.choice().folders.is_empty());
+        assert_eq!(c.focus, Some(Category::Orphans), "its list says why");
     }
 
     #[test]

@@ -6,6 +6,8 @@
   were ticked. Before, the new window had both off, so a removal meant as a
   preview was a real one.
 - While Dry run is on, Remove completely and Run uninstaller say Preview.
+- In Clean up, ticking the row of removed programs' folders ticks the ones
+  named like a removed program and shows the list. Before, it chose nothing.
 
 ## 0.2.32, 2026-12-30
 
