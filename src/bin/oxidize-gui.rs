@@ -292,6 +292,8 @@ struct OxidizeApp {
     sort: Sort,
     /// The search field takes the keyboard once, when the window opens.
     focus_search: bool,
+    /// What had the focus when an action started, to get it back once its question and work are over.
+    give_back: Option<egui::Id>,
     /// Scroll the table to the selected program on the next frame.
     reveal: bool,
     /// The table's scroll offset and visible height, from the last frame.
@@ -409,6 +411,7 @@ impl OxidizeApp {
             selected: None,
             sort: Sort::default(),
             focus_search: true,
+            give_back: None,
             reveal: false,
             table_view: (0.0, 0.0),
             search_id: None,
@@ -1999,6 +2002,7 @@ impl eframe::App for OxidizeApp {
             self.programs_tab(ui, &t, today, &mut action);
         }
 
+        self.give_focus_back(ctx);
         focus_ring(ctx, &t);
 
         // ---- Execute the requested action (outside the panel borrows) ----
@@ -2131,6 +2135,31 @@ impl OxidizeApp {
             });
     }
 
+    /// Once no question is open and nothing runs, the focus goes back where the action started, else to the search field.
+    fn give_focus_back(&mut self, ctx: &egui::Context) {
+        let Some(id) = self
+            .give_back
+            .filter(|_| self.confirm.is_none() && !self.busy())
+        else {
+            return;
+        };
+        // In the frame after a question closes, its layer still takes the focus.
+        if ctx.memory(|m| m.top_modal_layer()).is_some() {
+            ctx.request_repaint();
+            return;
+        }
+        self.give_back = None;
+        if ctx.memory(|m| m.focused()).is_some() {
+            return;
+        }
+        if ctx.viewport(|v| v.this_pass.widgets.get(id).is_some_and(|w| w.enabled)) {
+            ctx.memory_mut(|m| m.request_focus(id));
+        } else if self.tab == Tab::Programs {
+            self.focus_search = true;
+            ctx.request_repaint();
+        }
+    }
+
     /// Carry out what a click asked for, after the panels are drawn.
     fn act(&mut self, ctx: &egui::Context, action: Action) {
         // One thing at a time: a Refresh, a second removal or a restart
@@ -2148,6 +2177,8 @@ impl OxidizeApp {
             self.status = why;
             return;
         }
+        // Only a key gives a button the focus, so after a click there is none to give back.
+        self.give_back = ctx.memory(|m| m.focused());
         {
             match action {
                 Action::Refresh => self.load_programs(ctx),
@@ -7622,6 +7653,72 @@ mod tests {
             .filter_map(|(_, node)| node.label().or(node.value()))
             .collect();
         assert!(heard.contains(&"low"), "{heard:?}");
+    }
+
+    #[test]
+    fn the_focus_comes_back_to_the_button_after_its_question_is_cancelled_by_key() {
+        use eframe::App as _;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        apply_style(&ctx);
+        let mut app = app();
+        let program = example_program();
+        app.selected = Some(pick(&program));
+        app.programs = vec![program];
+        let mut frame = eframe::Frame::_new_kittest();
+        // One frame with a key pressed and let go; the name of what has the focus after it.
+        let mut run = |app: &mut OxidizeApp, key: Option<egui::Key>| {
+            let events = key.map_or(Vec::new(), |key| {
+                [true, false]
+                    .map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .to_vec()
+            });
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1180.0, 760.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit is on");
+            update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == update.focus)
+                .and_then(|(_, node)| node.label())
+                .unwrap_or_default()
+                .to_string()
+        };
+        run(&mut app, None);
+        let mut tabs = 0;
+        while run(&mut app, Some(egui::Key::Tab)) != "Run uninstaller" {
+            tabs += 1;
+            assert!(tabs < 80, "Tab never reaches Run uninstaller");
+        }
+        run(&mut app, Some(egui::Key::Enter));
+        assert!(matches!(app.confirm, Some(Confirm::Uninstall(..))));
+        // The question is drawn in the frame after Enter and takes Escape from the next one.
+        run(&mut app, None);
+        run(&mut app, Some(egui::Key::Escape));
+        assert!(app.confirm.is_none());
+        let after: Vec<String> = (0..3).map(|_| run(&mut app, None)).collect();
+        assert_eq!(
+            after.last().map(String::as_str),
+            Some("Run uninstaller"),
+            "{after:?}"
+        );
     }
 
     #[test]
