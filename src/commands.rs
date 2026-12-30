@@ -75,7 +75,7 @@ impl Global {
         if self.json {
             return false;
         }
-        term::confirm(question, default_yes)
+        term::confirm_or_yes(question, default_yes)
     }
 
     /// The question that is only about a person's own documents. `-y` is the yes to the rest and never to them, so with it, as with JSON, nothing is asked and they stay.
@@ -510,11 +510,9 @@ fn cmd_scan(args: &ScanArgs, g: &Global) -> Result<()> {
         let selected = selected_leftovers(&report, &args.levels).len();
         removal_verdict(selected, removal.as_ref(), g)?;
     } else if !report.is_empty() && !report.installed {
-        let high = report
-            .all()
-            .filter(|l| l.confidence == Confidence::High)
-            .count();
-        print_remove_hint(high, &format!("oxidize scan \"{}\" --remove", args.target));
+        let hint = remove_hint(&args.target, args.publisher.as_deref(), &report.items);
+        println!();
+        println!("{}", term::dim(&hint));
     }
     Ok(())
 }
@@ -553,20 +551,20 @@ pub(crate) fn refuse_wordless(name: &str, target: &ScanTarget) -> Result<()> {
     Ok(())
 }
 
-fn print_remove_hint(high: usize, command: &str) {
-    println!();
-    if high > 0 {
-        println!(
-            "{}",
-            term::dim(&format!("Remove the high-confidence items: {command}"))
-        );
-    } else {
-        println!(
-            "{}",
-            term::dim(&format!(
-                "Nothing is high confidence. Review the list; {command} --medium removes the medium items too."
-            ))
-        );
+/// The line under a scan's list with the command that removes it, by the same name and publisher so it finds the same items.
+fn remove_hint(name: &str, publisher: Option<&str>, found: &[Leftover]) -> String {
+    let publisher = publisher
+        .map(|p| format!(" --publisher \"{p}\""))
+        .unwrap_or_default();
+    let command = format!("oxidize scan \"{name}\"{publisher} --remove");
+    match found.iter().map(|l| l.confidence).min() {
+        Some(Confidence::High) => format!("Remove the high-confidence items: {command}"),
+        Some(Confidence::Low) => format!(
+            "Nothing is high confidence. Review the list; {command} --all removes the low items too."
+        ),
+        _ => format!(
+            "Nothing is high confidence. Review the list; {command} --medium removes the medium items too."
+        ),
     }
 }
 
@@ -1085,7 +1083,7 @@ fn print_batch_summary(runs: &[ProgramRun], untouched: &[&Step], dry_run: bool) 
         .iter()
         .any(|r| r.removal.as_ref().is_some_and(|o| o.backup_name.is_some()))
     {
-        println!("{}", term::dim("Undo one: oxidize restore <backup>"));
+        println!("{}", term::dim("Undo one: oxidize restore \"<backup>\""));
     }
 }
 
@@ -2726,15 +2724,17 @@ fn cmd_backups(args: &BackupsArgs, g: &Global) -> Result<()> {
         println!("{}", backup_line(b, name_w));
     }
     println!();
-    println!(
-        "{}",
-        term::dim(&format!(
-            "{} in {}. Undo one: oxidize restore <name>",
-            all.len(),
-            backup::backups_base()?.display()
-        ))
-    );
+    let footer = backups_footer(all.len(), &backup::backups_base()?);
+    println!("{}", term::dim(&footer));
     Ok(())
+}
+
+/// The line under `backups`, with the restore command quoted as a name with spaces needs.
+fn backups_footer(count: usize, base: &Path) -> String {
+    format!(
+        "{count} in {}. Undo one: oxidize restore \"<name>\"",
+        base.display()
+    )
 }
 
 /// One line of `backups`. One that cannot be read says so and never counts 0 items.
@@ -5070,6 +5070,68 @@ mod tests {
         assert!(unseen_line("Example", &two)
             .unwrap()
             .ends_with("--remove --medium"));
+    }
+
+    #[test]
+    fn the_remove_hint_keeps_the_publisher_the_scan_was_given() {
+        let key = |c| Leftover::reg_key(Hive::CurrentUser, r"Software\Fernleaf\Quillmark", c, "x");
+        assert_eq!(
+            remove_hint("Quillmark", Some("Fernleaf Labs"), &[key(Confidence::High)]),
+            "Remove the high-confidence items: oxidize scan \"Quillmark\" --publisher \"Fernleaf Labs\" --remove"
+        );
+        assert_eq!(
+            remove_hint("Quillmark", None, &[key(Confidence::High)]),
+            "Remove the high-confidence items: oxidize scan \"Quillmark\" --remove"
+        );
+    }
+
+    #[test]
+    fn the_remove_hint_names_the_flag_that_takes_what_was_found() {
+        let key = |c| Leftover::reg_key(Hive::CurrentUser, r"Software\Quillmark", c, "x");
+        let medium = remove_hint(
+            "Quillmark",
+            None,
+            &[key(Confidence::Low), key(Confidence::Medium)],
+        );
+        assert!(
+            medium.ends_with("--remove --medium removes the medium items too."),
+            "{medium}"
+        );
+        let low = remove_hint("Quillmark", None, &[key(Confidence::Low)]);
+        assert_eq!(
+            low,
+            "Nothing is high confidence. Review the list; oxidize scan \"Quillmark\" --remove --all removes the low items too."
+        );
+        let high = remove_hint(
+            "Quillmark",
+            None,
+            &[key(Confidence::Low), key(Confidence::High)],
+        );
+        assert!(
+            high.starts_with("Remove the high-confidence items:"),
+            "{high}"
+        );
+    }
+
+    #[test]
+    fn the_restore_command_under_the_backups_takes_a_name_with_spaces_and_brackets() {
+        let footer = backups_footer(2, Path::new(r"C:\Users\me\AppData\Local\Oxidize\Backups"));
+        let (_, command) = footer.split_once("Undo one: ").unwrap();
+        let command = command.replace("<name>", "Example Player [x64] (1)");
+        // Split as a shell does: at spaces outside double quotes.
+        let (mut argv, mut word, mut quoted) = (Vec::new(), String::new(), false);
+        for c in command.chars() {
+            match c {
+                '"' => quoted = !quoted,
+                ' ' if !quoted => argv.push(std::mem::take(&mut word)),
+                c => word.push(c),
+            }
+        }
+        argv.push(word);
+        match Cli::try_parse_from(&argv).map(|cli| cli.command) {
+            Ok(Commands::Restore(args)) => assert_eq!(args.name, "Example Player [x64] (1)"),
+            other => panic!("{argv:?} gives {other:?}"),
+        }
     }
 
     fn outcome(dry_run: bool) -> complete::Outcome {

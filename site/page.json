@@ -197,11 +197,11 @@
     }
   },
   "new": {
-    "version": "0.2.31",
+    "version": "0.2.32",
     "items": [
-      "A restore that was cut off finishes when you run it again.",
-      "Restoring a backup with thousands of files takes seconds, where it took minutes.",
-      "Uninstallers start with their arguments exactly as the uninstall entry has them."
+      "Traces and the Recycle Bin say when a folder or a list could not be read.",
+      "An uninstaller that runs on its own no longer keeps Oxidize waiting without end.",
+      "An entry can be taken off the protected list with the keyboard."
     ]
   },
   "requirements": [

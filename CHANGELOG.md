@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.32, 2026-12-30
 
 - Traces and the Recycle Bin say when a folder or a list could not be read.
   Before, that looked like nothing found.
@@ -17,6 +17,18 @@
 - For scripts: `clean --traces --yes` ends with exit code 4 when the list of
   program starts cannot be opened. Before it ended with 0, though nothing was
   cleared.
+- When a scan finds only low-confidence items, its hint names `--all`, which
+  is needed to remove them. A scan narrowed with `--publisher` keeps that in
+  the command it prints.
+- When input is not a terminal, the question is printed with the reason why
+  the answer is no.
+- On the protected list, Remove also shows on the row with the focus, so an
+  entry can be taken off with the keyboard. The focus then goes to the field
+  above the list, and it stays there after Enter.
+- After a question was answered with the keyboard, the focus returns to the
+  button that asked it.
+- A screen reader reads the name of each fact and the confidence of each
+  leftover.
 
 ## 0.2.31, 2026-12-30
 

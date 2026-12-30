@@ -137,6 +137,20 @@ pub fn confirm(question: &str, default_yes: bool) -> bool {
     )
 }
 
+/// [`confirm`] for a question `--yes` answers. Where nobody can answer, the question is still printed, with why the answer is no.
+pub fn confirm_or_yes(question: &str, default_yes: bool) -> bool {
+    if !io::stdin().is_terminal() {
+        info(&unanswered(question));
+        return false;
+    }
+    confirm(question, default_yes)
+}
+
+/// The line for a question `--yes` answers when stdin is not a terminal.
+fn unanswered(question: &str) -> String {
+    format!("{question} Input is not a terminal, so the answer is no; add --yes to answer yes.")
+}
+
 /// One typed line; end of input, such as Ctrl+Z, is no answer.
 fn read_answer(input: &mut impl io::BufRead) -> Option<String> {
     let mut line = String::new();
@@ -287,6 +301,14 @@ mod tests {
         assert!(typed("yes\n", false));
         assert!(!typed("n\n", true));
         assert!(!answer(true, || true, || None), "a failed read is a no");
+    }
+
+    #[test]
+    fn a_question_nobody_can_answer_is_printed_with_the_answer_and_the_flag() {
+        assert_eq!(
+            unanswered("Remove it completely?"),
+            "Remove it completely? Input is not a terminal, so the answer is no; add --yes to answer yes."
+        );
     }
 
     #[test]
