@@ -223,10 +223,14 @@ fn every_flag_of_every_command_is_in_the_command_reference() {
 }
 
 /// The part of json-output.md under the heading `## name`.
-fn json_section(name: &str) -> &'static str {
-    let start = format!("\n## {name}\n");
-    let rest = REFERENCES[1].split(&start).nth(1).unwrap();
-    rest.split("\n## ").next().unwrap()
+fn json_section(name: &str) -> String {
+    let heading = format!("## {name}");
+    let mut lines = REFERENCES[1]
+        .lines()
+        .skip_while(|l| l.trim_end() != heading);
+    assert!(lines.next().is_some(), "no {heading}");
+    let section: Vec<_> = lines.take_while(|l| !l.starts_with("## ")).collect();
+    section.join("\n")
 }
 
 #[test]
@@ -264,7 +268,7 @@ fn every_field_clean_prints_is_in_the_json_reference() {
 fn clearing_no_backups_is_not_told_as_cancelled() {
     // cmd_backups answers --clear with no backup before any question: cancelled false, exit 0.
     let backups = json_section("backups");
-    let told = sentence_of(backups, "With `--json` and without `-y`");
+    let told = sentence_of(&backups, "With `--json` and without `-y`");
     assert!(told.contains("no backup"), "{told}");
     assert!(told.contains("`\"cancelled\": false`"), "{told}");
 }
