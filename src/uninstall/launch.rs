@@ -129,9 +129,10 @@ pub(crate) fn command_line(exe: &str, args: &[String], raw: Option<&str>) -> Str
     line
 }
 
-/// Is `exe` a script, which Windows runs through its command interpreter?
+/// Is `exe` a script, which Windows runs through its command interpreter? It drops a dot or blank at the end of a name.
 pub(crate) fn is_script(exe: &str) -> bool {
-    extension(exe).is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
+    extension(exe.trim_end_matches(['.', ' ']))
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
 }
 
 /// The extension of the last part of a path, without the dot.
@@ -273,6 +274,7 @@ mod tests {
     #[test]
     fn a_script_is_told_by_its_extension() {
         assert!(is_script(r"C:\Lumen\remove.bat") && is_script(r"C:\Lumen\REMOVE.CMD"));
+        assert!(is_script(r"C:\Lumen\remove.cmd.") && is_script(r"C:\Lumen\remove.cmd "));
         assert!(!is_script(r"C:\Lumen\uninst.exe") && !is_script(r"C:\Lumen.bat\uninst"));
     }
 
