@@ -4,6 +4,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::model::Confidence;
+
 use super::rules::{is_version, GENERIC_PUBLISHER_WORDS};
 
 /// Folder names that say what is in them is made anew by the program that runs: logs, caches, crash reports and updates. A word too many here costs a person's file, so nothing that can hold work is on it: no data, shared, common, settings, backup or projects.
@@ -150,6 +152,10 @@ pub(crate) struct InstallLook {
     pub stays_open: Option<String>,
     /// The one of `persons` that was changed last: a manual that came with the program is older than what a person made.
     pub latest: Option<String>,
+    /// Programs in it whose name says nothing of this one. Only told, as many a program ships such a one.
+    pub tools: BTreeSet<String>,
+    /// The one of `tools` that was changed last.
+    pub latest_tool: Option<String>,
     pub shipped: Shipped,
 }
 
@@ -158,7 +164,8 @@ impl InstallLook {
     pub fn reason(&self) -> Option<String> {
         self.stays_open.clone().or_else(|| {
             (!self.persons.is_empty()).then(|| {
-                let what = self.named().unwrap_or_default();
+                let what = self.latest.as_ref().or_else(|| self.persons.first());
+                let what = one_and_more(what, self.persons.len() + self.tools.len());
                 format!("the install folder holds {what}, which may be your own")
             })
         })
@@ -167,10 +174,30 @@ impl InstallLook {
     /// What a sentence names of a person's files: the one changed last, and how many more.
     pub fn named(&self) -> Option<String> {
         let one = self.latest.as_ref().or_else(|| self.persons.first())?;
-        Some(match self.persons.len() {
-            0 | 1 => one.clone(),
-            n => format!("{one} and {} more", n - 1),
-        })
+        Some(one_and_more(Some(one), self.persons.len()))
+    }
+
+    /// `reason` with what this look adds to it, and the grade: a person's file makes a sure folder one that is asked about, a program of another name is only told.
+    pub fn told(&self, conf: Confidence, reason: String) -> (Confidence, String) {
+        match (self.reason(), conf) {
+            (Some(why), Confidence::High) => (Confidence::Medium, why),
+            (Some(why), _) if reason.contains(&why) => (conf, reason),
+            (Some(why), _) => (conf, format!("{reason}; {why}")),
+            (None, _) if self.tools.is_empty() => (conf, reason),
+            (None, _) => {
+                let one = self.latest_tool.as_ref().or_else(|| self.tools.first());
+                let what = one_and_more(one, self.tools.len());
+                (
+                    conf,
+                    format!("{reason}; it also holds {what}, which may be your own"),
+                )
+            }
+        }
+    }
+
+    /// The programs in it that are only told, by whole path.
+    pub fn tools_in<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
+        self.tools.iter().map(|f| dir.join(f))
     }
 
     /// A person's files by whole path, `dir` the folder looked into.
@@ -188,6 +215,8 @@ impl InstallLook {
         self.persons.extend(earlier.persons.iter().cloned());
         self.stays_open = self.stays_open.or_else(|| earlier.stays_open.clone());
         self.latest = self.latest.or_else(|| earlier.latest.clone());
+        self.tools.extend(earlier.tools.iter().cloned());
+        self.latest_tool = self.latest_tool.or_else(|| earlier.latest_tool.clone());
         self.shipped
             .extend(earlier.shipped.iter().map(|(k, v)| (k.clone(), *v)));
         self
@@ -282,11 +311,40 @@ fn changed_last(files: &[FileSeen], names: &BTreeSet<String>) -> Option<String> 
         .map(|f| f.path.clone())
 }
 
-/// `look` without the program files in it. In a folder no entry proves to be the program's own a helper in a subfolder is no person's tool.
-pub(super) fn without_program_files(mut look: InstallLook, files: &[FileSeen]) -> InstallLook {
+/// `one`, and how many more of `all` there are.
+fn one_and_more(one: Option<&String>, all: usize) -> String {
+    let one = one.map(String::as_str).unwrap_or_default();
+    match all {
+        0 | 1 => one.to_string(),
+        n => format!("{one} and {} more", n - 1),
+    }
+}
+
+/// Parts of the names of programs that many a program ships beside its own.
+const SHIPPED_PROGRAMS: &[&str] = &[
+    "crash", "helper", "install", "launcher", "redist", "setup", "unins", "update",
+];
+
+/// `look` with its program files only told. In a folder no entry proves to be the program's own a helper in a subfolder is no person's file, but a program whose name says neither this one, as `is_own` tells, nor a helper may be.
+pub(super) fn with_programs_told(
+    mut look: InstallLook,
+    files: &[FileSeen],
+    is_own: impl Fn(&str) -> bool,
+) -> InstallLook {
     look.persons
         .retain(|f| !PROGRAM_KINDS.contains(&ending(f).as_str()));
     look.latest = changed_last(files, &look.persons);
+    look.tools = files
+        .iter()
+        .filter(|f| ending(&f.path) == "exe")
+        .filter(|f| {
+            let name = f.path.rsplit('\\').next().unwrap_or_default();
+            let stem = squash(&name[..name.len() - ".exe".len()]);
+            !SHIPPED_PROGRAMS.iter().any(|h| stem.contains(h)) && !is_own(name)
+        })
+        .map(|f| f.path.clone())
+        .collect();
+    look.latest_tool = changed_last(files, &look.tools);
     look
 }
 

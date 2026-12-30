@@ -1294,6 +1294,7 @@ pub(crate) mod tests {
             needs_admin: false,
             proven_dead: false,
             seen: None,
+            held: None,
         }
     }
 

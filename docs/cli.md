@@ -18,7 +18,7 @@ already gone; while it is still installed, use `oxidize uninstall`.
 category flag it takes the safe set, with one or more it takes exactly those.
 `--orphans` alone takes no folder; `--medium` and `--all` widen it as
 for leftovers; a removed program's folder is found by its name alone, so it is
-Medium. `--elevate` brings back the elevated run's output, because
+Medium. A file in it that may be your own is named beside it. `--elevate` brings back the elevated run's output, because
 `clean` never asks a question.
 
 `oxidize uninstall <program> --yes` removes a program completely in one go.
@@ -87,6 +87,9 @@ Medium too, with the reason beside it:
   is never High. The folder of a program that is already gone is looked into in
   the same way; nothing tells there what came with the program, so more of them
   are Medium.
+  Where no entry records the folder, a program in it with another name is named
+  in the reason and stays at its level, since many a program ships such a one.
+  Look at the reason before you say yes.
 - a vendor's folder with something in it that is not known to be the program's.
 - a place all accounts share, when what another person installed on this PC
   cannot be read. Windows shows that only while they are signed in, and only to

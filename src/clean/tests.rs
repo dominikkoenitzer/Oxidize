@@ -1804,6 +1804,7 @@ fn only_a_high_confidence_folder_is_ever_deleted_outright() {
             needs_admin: false,
             proven_dead: false,
             seen: None,
+            held: None,
         })
         .collect();
     let source = move || items.clone();
@@ -2192,6 +2193,35 @@ fn a_windows_tool_that_fails_reads_as_the_words_of_windows() {
     for c in all {
         let d = done.iter().find(|d| d.category == c).unwrap();
         plain(&d.kept, &format!("cleaning {c:?}"));
+    }
+}
+
+#[test]
+fn a_removed_programs_folder_names_a_persons_file_and_the_removal_knows_it() {
+    let pc = Pc::new("orphans_own_files");
+    let programs = pc.root.join(r"AppData\Local\Programs");
+    let folder = |name: &str| {
+        let path = programs.join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("plan.odt"), "x").unwrap();
+        OrphanFolder {
+            path,
+            size_bytes: 1,
+            modified: None,
+        }
+    };
+    let folders = [folder("Oldmark"), folder("Unknown Thing")];
+    let snap = scanner::Snapshot::with_programs(Vec::new()).with_store_apps(Vec::new());
+    let found = score_orphans(&folders, &[("Oldmark".to_string(), None)], &snap);
+    let conf: Vec<_> = found.iter().map(|o| o.confidence).collect();
+    assert_eq!(conf, [Confidence::Medium, Confidence::Low]);
+    for item in &found {
+        let file = item.path.join("plan.odt");
+        assert!(item.reason.contains("holds plan.odt,"), "{}", item.reason);
+        let json = serde_json::to_value(item).unwrap();
+        assert_eq!(json["own_files_list"], serde_json::json!([file]));
+        let taken = orphan_leftover(item);
+        assert!(taken.held.unwrap().own_files.contains(&file));
     }
 }
 

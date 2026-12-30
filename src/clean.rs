@@ -33,7 +33,7 @@ use serde::ser::SerializeStruct;
 use serde::Serialize;
 
 use crate::documents;
-use crate::model::{Confidence, Leftover, LeftoverKind, Program};
+use crate::model::{Confidence, Held, Leftover, LeftoverKind, Program};
 use crate::orphans::OrphanFolder;
 use crate::reach::Reach;
 use crate::safety::{self, ItemStatus, SafetyContext};
@@ -311,6 +311,13 @@ pub struct OrphanItem {
     /// What was installed when it was found unclaimed, to ask once more right before it goes.
     #[serde(skip)]
     pub seen: Option<Arc<Seen>>,
+    /// What a look inside found. Written out are the files that may be a person's.
+    #[serde(
+        rename = "own_files_list",
+        serialize_with = "crate::model::own_files_of",
+        skip_serializing_if = "crate::model::holds_no_own_files"
+    )]
+    pub held: Option<Arc<Held>>,
 }
 
 /// What the analysis found in one category.
@@ -1398,14 +1405,22 @@ pub fn score_orphans(
                 .zip(&seen_for)
                 .filter_map(|(t, seen)| {
                     let (c, why) = scanner::folder_score(&name, t)?;
-                    Some((c, format!("{why}, a program that was removed"), seen))
+                    Some((
+                        c,
+                        format!("{why}, a program that was removed"),
+                        seen,
+                        Some(t),
+                    ))
                 })
                 .min_by_key(|(c, ..)| *c);
-            let (confidence, reason, seen) = best.unwrap_or((
+            let (confidence, reason, seen, target) = best.unwrap_or((
                 Confidence::Low,
                 "no installed program claims it".to_string(),
                 &seen_alone,
+                None,
             ));
+            let (confidence, reason, held) =
+                scanner::look_into_unclaimed(&f.path, target, confidence, reason);
             OrphanItem {
                 needs_admin: safety::needs_elevation(&[folder_leftover(&f.path, f.size_bytes)]),
                 path: f.path.clone(),
@@ -1415,6 +1430,7 @@ pub fn score_orphans(
                 reason,
                 proven_dead: false,
                 seen: Some(seen.clone()),
+                held,
             }
         })
         .collect()
@@ -1431,6 +1447,7 @@ fn orphan_leftover(o: &OrphanItem) -> Leftover {
         o.bytes == 0,
     );
     item.seen = o.seen.clone();
+    item.held = o.held.clone();
     item
 }
 

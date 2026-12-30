@@ -291,11 +291,11 @@ impl Held {
     }
 }
 
-fn holds_no_own_files(held: &Option<Arc<Held>>) -> bool {
+pub(crate) fn holds_no_own_files(held: &Option<Arc<Held>>) -> bool {
     held.as_ref().is_none_or(|h| h.own_files.is_empty())
 }
 
-fn own_files_of<S: serde::Serializer>(
+pub(crate) fn own_files_of<S: serde::Serializer>(
     held: &Option<Arc<Held>>,
     to: S,
 ) -> std::result::Result<S::Ok, S::Error> {

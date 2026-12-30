@@ -339,23 +339,36 @@ impl Again {
 
 /// Is there something in the folder that nobody vouches for and the list did not name? Looked at now, right before the folder goes.
 fn holds_something_new(item: &Leftover, seen: &Seen) -> bool {
-    let (Some(shown), Some(target)) = (&item.held, &seen.target) else {
+    let Some(shown) = &item.held else {
         return false;
     };
-    let mut target = target.clone();
+    // A folder nobody knows has no program.
+    let nobodys = || shown.looked.as_deref().map(named_as_its_folder);
+    let Some(mut target) = seen.target.clone().or_else(nobodys) else {
+        return false;
+    };
     target.look = OnceLock::new();
     let mut names: BTreeSet<String> = shown
         .vendor_dirs
         .iter()
         .flat_map(|dir| vendor_folder_strangers(dir, &target))
         .collect();
+    let mut tools = BTreeSet::new();
     if shown.install {
-        names.extend(install_look(&target).names());
+        let look = install_look(&target);
+        names.extend(look.names());
+        tools.extend(
+            looked_into(&target)
+                .iter()
+                .flat_map(|dir| look.tools_in(dir)),
+        );
     }
     if let Some(dir) = &shown.looked {
-        names.extend(sure_look(dir, &target).names());
+        let look = sure_look(dir, &target);
+        names.extend(look.names());
+        tools.extend(look.tools_in(dir));
     }
-    !names.is_subset(&shown.names)
+    !names.is_subset(&shown.names) || !tools.is_subset(&shown.own_files)
 }
 
 #[cfg(test)]
@@ -613,6 +626,11 @@ mod tests {
         item.seen = Some(Arc::new(Seen::of_scan(&target, then.clone())));
         let items = [item];
         let again = Again::new(&items, &|| Ok(then.clone())).unwrap();
+        assert!(!again.changed(&items[0]));
+        // A program of another name that came since, too.
+        fs::write(glide.join("mytool.exe"), "x").unwrap();
+        assert!(again.changed(&items[0]));
+        fs::remove_file(glide.join("mytool.exe")).unwrap();
         assert!(!again.changed(&items[0]));
         fs::write(glide.join("plan.odt"), "x").unwrap();
         assert!(again.changed(&items[0]));
