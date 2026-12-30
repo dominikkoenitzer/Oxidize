@@ -1832,7 +1832,8 @@ mod tests {
         assert!(named.iter().all(|b| b.size_bytes == 0), "{named:#?}");
 
         // The two callers that read only names take the listing that weighs nothing.
-        let body = |source: &'static str, from: &str| {
+        let body = |source: &str, from: &str| {
+            let source = source.replace("\r\n", "\n");
             let source = source.split("\nmod tests").next().unwrap();
             let from = &source[source.find(from).unwrap()..];
             from[..from.find("\n}\n").unwrap()].to_string()
