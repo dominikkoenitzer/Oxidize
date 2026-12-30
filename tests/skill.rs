@@ -196,3 +196,61 @@ fn orphans_alone_is_told_to_take_no_folder() {
         );
     }
 }
+
+#[test]
+fn every_flag_of_every_command_is_in_the_command_reference() {
+    let commands = REFERENCES[0];
+    let cli = Cli::command();
+    let mut missing = Vec::new();
+    for sub in cli.get_subcommands() {
+        for arg in sub.get_arguments().filter(|a| !a.is_hide_set()) {
+            let Some(long) = arg.get_long() else {
+                continue;
+            };
+            if !commands.contains(&format!("`--{long}"))
+                && !commands.contains(&format!(" [--{long}"))
+            {
+                missing.push(format!("{} --{long}", sub.get_name()));
+            }
+        }
+    }
+    assert_eq!(missing, Vec::<String>::new());
+}
+
+/// The part of json-output.md under the heading `## name`.
+fn json_section(name: &str) -> &'static str {
+    let start = format!("\n## {name}\n");
+    let rest = REFERENCES[1].split(&start).nth(1).unwrap();
+    rest.split("\n## ").next().unwrap()
+}
+
+#[test]
+fn every_field_clean_prints_is_in_the_json_reference() {
+    let clean = json_section("clean");
+    // As cmd_clean, clean_plan_json, Analysis and cmd_clean_traces print them.
+    let plan = [
+        "backup",
+        "analysis",
+        "chosen",
+        "chosen_folders",
+        "chosen_outright",
+    ];
+    let plan_more = ["chosen_bytes", "summary", "orphans_waiting", "machine_only"];
+    let cleaned = [
+        "cleaned",
+        "freed",
+        "summary",
+        "machine_only",
+        "orphans_waiting",
+    ];
+    let summary = ["bytes", "count", "protected", "categories"];
+    let traces = ["traces", "cleared", "count", "bytes", "machine_only"];
+    let trace = ["trace", "count", "bytes", "count_known", "kept", "notes"];
+    let all = [&plan[..], &plan_more, &cleaned, &summary, &traces, &trace];
+    for field in all.concat() {
+        let named =
+            clean.contains(&format!("\"{field}\"")) || clean.contains(&format!("`{field}`"));
+        assert!(named, "{field}");
+    }
+    assert!(clean.contains("--traces"));
+}
