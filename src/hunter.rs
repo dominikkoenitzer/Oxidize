@@ -143,7 +143,10 @@ pub fn hunt(query: &str, programs: &[Program]) -> Vec<HunterMatch> {
 /// `hunt`, saying what the query was read as. A bare name is a running process before it is a file or folder in the current folder.
 pub fn trace(query: &str, programs: &[Program]) -> Traced {
     let here = std::env::current_dir().unwrap_or_default();
-    trace_in(query, programs, &here, running)
+    let mut traced = trace_in(query, programs, &here, running);
+    // An administrator terminal that cannot read a location has nowhere better to send the user.
+    traced.hidden &= !crate::safety::is_elevated();
+    traced
 }
 
 /// `trace` with `query` read in the folder `here` and among the processes `procs` returns.
@@ -249,7 +252,8 @@ pub fn untraced(
             ));
         }
     }
-    (traced.matches.is_empty() && traced.hidden).then(|| {
+    // When another copy's location was read, its answer stands.
+    (traced.matches.is_empty() && traced.hidden && traced.read != Read::Process).then(|| {
         format!(
             "\"{query}\" is running, but its location could not be read; an administrator terminal can read it"
         )
@@ -967,6 +971,12 @@ mod tests {
         let both = || vec![proc("agent.exe", None), proc("agent.exe", Some(&exe))];
         let traced = trace_in("agent", &programs, &root, both);
         assert_eq!(traced.matches[0].program.display_name, "Agentry");
+        assert_eq!(untraced("agent", &traced, Vec::new), None);
+        // Nor when the copy that is read belongs to nothing: its location was read.
+        let loose = root.join("agent.exe");
+        let loose_too = || vec![proc("agent.exe", None), proc("agent.exe", Some(&loose))];
+        let traced = trace_in("agent", &programs, &app, loose_too);
+        assert!(traced.matches.is_empty());
         assert_eq!(untraced("agent", &traced, Vec::new), None);
 
         // Nothing of that name running: an empty answer, nothing to say.

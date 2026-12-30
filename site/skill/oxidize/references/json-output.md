@@ -210,7 +210,7 @@ Cancelled: every entry is `{ "kind", "program", "command", "cancelled": true }`,
 
 ## trace
 
-Without `--uninstall`: an array, best match first. Each entry is `{ "id", "name", "publisher", "version", "score", "reason" }`. No match prints `[]` with exit code 0. A path in a Store app's own folder, or a running process of that name whose location cannot be read, is an error instead, with exit code 1.
+Without `--uninstall`: an array, best match first. Each entry is `{ "id", "name", "publisher", "version", "score", "reason" }`. No match prints `[]` with exit code 0. A path in a Store app's own folder or a process running from there, or a running process of that name whose location cannot be read, is an error with the code `error` instead, also with `--uninstall`.
 
 With `--uninstall`: the one-program `uninstall` object. No match is an error with the code `not_found`.
 
