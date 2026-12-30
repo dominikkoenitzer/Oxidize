@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- For scripts: `clean` ends with exit code 4 when a category named by its flag
+  could not be tried, for example `--windows-old` without administrator
+  rights, and `cleaned` says why. Before it ended with 0 and said nothing.
+- `--keep` waits for a running uninstaller as long as an ordinary uninstall
+  does.
+
 ## 0.2.33, 2026-12-30
 
 - Restart as administrator keeps Dry run and Back up before deleting as they
