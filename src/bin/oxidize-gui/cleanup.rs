@@ -1118,7 +1118,7 @@ pub fn protected_panel(ui: &mut egui::Ui, t: &Tint, state: &mut Cleanup) {
         );
     }
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
+    let field_row = ui.horizontal(|ui| {
         let field = ui
             .add(
                 egui::TextEdit::singleline(&mut state.new_protected)
@@ -1135,6 +1135,7 @@ pub fn protected_panel(ui: &mut egui::Ui, t: &Tint, state: &mut Cleanup) {
         if enter {
             field.request_focus();
         }
+        field.id
     });
     for e in state.protect_lines() {
         ui.add(egui::Label::new(RichText::new(e).small().color(t.red)).wrap());
@@ -1176,21 +1177,24 @@ pub fn protected_panel(ui: &mut egui::Ui, t: &Tint, state: &mut Cleanup) {
                             ui.add(label)
                         },
                     );
-                    if hovered
-                        && ui
-                            .add_enabled(
-                                state.can_change_list(),
-                                egui::Button::new("Remove").small(),
-                            )
-                            .clicked()
-                    {
-                        remove = Some(entry.clone());
+                    if hovered {
+                        let button = ui.add_enabled(
+                            state.can_change_list(),
+                            egui::Button::new("Remove").small(),
+                        );
+                        if button.clicked() {
+                            remove = Some((entry.clone(), button.has_focus()));
+                        }
                     }
                 });
             }
         });
-    if let Some(entry) = remove {
+    if let Some((entry, by_key)) = remove {
         state.remove_protected(&entry);
+        // The row goes and its focus with it, so the keys go on in the field.
+        if by_key {
+            ui.memory_mut(|m| m.request_focus(field_row.inner));
+        }
     }
 }
 
@@ -1734,6 +1738,7 @@ pub(crate) mod tests {
             focused.push(frame(&mut c, Some(egui::Key::Tab)));
         }
         frame(&mut c, Some(egui::Key::Enter));
+        let then = frame(&mut c, None);
         let left = protect::load_from(&file).map(|p| p.entries().to_vec());
         std::fs::remove_dir_all(&dir).unwrap();
 
@@ -1750,6 +1755,7 @@ pub(crate) mod tests {
             left.unwrap().is_empty(),
             "Enter on Remove takes the entry off"
         );
+        assert_eq!(then, "Folder or file", "the keys go on in the field");
     }
 
     #[test]
