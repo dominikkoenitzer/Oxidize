@@ -201,7 +201,9 @@ pub fn delete(items: &[BinItem], protected: &Protected, kept: &mut Vec<Kept>) ->
             if let Err(e) = result {
                 // A folder can go in part: only what is left stays, the rest is freed.
                 let left = match fs::symlink_metadata(data) {
-                    Ok(meta) if meta.is_dir() => crate::scanner::dir_size(data).min(item.bytes),
+                    Ok(meta) if meta.is_dir() => {
+                        left_in(data).map_or(item.bytes, |n| n.min(item.bytes))
+                    }
                     _ => item.bytes,
                 };
                 freed += item.bytes - left;
@@ -219,6 +221,24 @@ pub fn delete(items: &[BinItem], protected: &Protected, kept: &mut Vec<Kept>) ->
         }
     }
     (freed, gone)
+}
+
+/// The bytes still in a folder, or None when not all of it can be read. No link is followed.
+fn left_in(dir: &Path) -> Option<u64> {
+    let mut bytes = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).ok()? {
+            let path = entry.ok()?.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                bytes += meta.len();
+            }
+        }
+    }
+    Some(bytes)
 }
 
 fn reason_of(e: &std::io::Error) -> KeptReason {
