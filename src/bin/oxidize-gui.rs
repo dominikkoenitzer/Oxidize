@@ -8183,6 +8183,11 @@ mod tests {
             assert!(tabs < 80, "Tab never reaches Run uninstaller");
         }
         run(&mut app, Some(egui::Key::Enter));
+        // The folder is looked at first, on a thread of its own; the button waits meanwhile.
+        for msg in wait_for_answers(&mut app, 1) {
+            app.tx.send(msg).unwrap();
+        }
+        run(&mut app, None);
         assert!(matches!(app.confirm, Some(Confirm::Uninstall(..))));
         // The question is drawn in the frame after Enter and takes Escape from the next one.
         run(&mut app, None);
