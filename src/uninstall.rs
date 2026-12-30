@@ -41,6 +41,7 @@ pub(crate) mod wait;
 
 pub use end::{run_until_stopped, End};
 pub use failure::{failure_of, Failure, FailureKind, Missing};
+pub use launch::wait_limit;
 pub use wait::Done;
 
 #[derive(Debug, Clone)]

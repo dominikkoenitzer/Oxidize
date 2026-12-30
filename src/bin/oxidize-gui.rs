@@ -593,7 +593,8 @@ impl OxidizeApp {
                 quiet: true,
             };
             let io = std::process::Stdio::inherit;
-            let ran = uninstall::start(&plan, io(), io(), None, String::new);
+            let max = uninstall::wait_limit(plan.unattended, false, false, complete::VENDOR_WAIT);
+            let ran = uninstall::start(&plan, io(), io(), max, String::new);
             let done = ran.and_then(|ran| {
                 let gone = ran.gone(|| {
                     uninstall::wait_for_completion(

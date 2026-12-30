@@ -77,6 +77,17 @@ pub(crate) fn program_file(
     }
 }
 
+/// How long an uninstaller is waited for: as long as it takes only when someone clicks through it, else up to `wait`.
+pub fn wait_limit(
+    unattended: bool,
+    yes: bool,
+    json: bool,
+    wait: std::time::Duration,
+) -> Option<std::time::Duration> {
+    let attended = !unattended && !yes && !json;
+    (!attended).then_some(wait)
+}
+
 /// The protected list's stop a dry run names: only for an uninstaller the run would start, and only when its file starts, since the run says that first.
 pub(crate) fn dry_run_stop<S>(
     starts: bool,
@@ -325,6 +336,30 @@ mod tests {
         assert!(start.contains("Command::new(file)") && !start.contains("Command::new(exe)"));
         let missing = part("pub fn missing_program(", "pub fn dry_run_stop(");
         assert!(missing.contains("program_file(exe)"), "{missing}");
+    }
+
+    #[test]
+    fn only_an_uninstaller_someone_clicks_through_is_waited_for_without_end() {
+        let wait = std::time::Duration::from_secs(60);
+        assert_eq!(wait_limit(false, false, false, wait), None);
+        for (unattended, yes, json) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert_eq!(wait_limit(unattended, yes, json, wait), Some(wait));
+        }
+        // The command line's run, its --keep run and the window's Uninstall all wait by this rule.
+        let body = |source: &'static str| source.split("#[cfg(test)]").next().unwrap();
+        let commands = body(include_str!("../commands.rs"));
+        assert_eq!(commands.matches("uninstall::wait_limit(").count(), 2);
+        let keep = &commands[commands.find("fn run_uninstall_keep(").unwrap()..];
+        let keep = &keep[..keep.find("uninstall::start(").unwrap()];
+        assert!(keep.contains("uninstall::wait_limit(plan.unattended, g.yes, g.json"));
+        let window = body(include_str!("../bin/oxidize-gui.rs"));
+        let start = &window[window.find("fn start_uninstall(").unwrap()..];
+        let start = &start[..start.find("uninstall::start(").unwrap()];
+        assert!(start.contains("uninstall::wait_limit(plan.unattended, false, false"));
     }
 
     #[test]
