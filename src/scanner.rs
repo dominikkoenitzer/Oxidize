@@ -8357,7 +8357,8 @@ mod tests {
         put(&q, "notes.db", 1);
         let (conf, why) = q.install_folder();
         assert_eq!(conf, Confidence::Medium, "{why}");
-        assert!(why.contains("drawing.blend and 1 more"), "{why}");
+        // Both came at once, so either may be the one that is named.
+        assert!(why.contains(" and 1 more"), "{why}");
         // The program itself gone, as after its uninstaller.
         fs::remove_file(q.path("quillmark.exe")).unwrap();
         assert_eq!(q.install_folder().0, Confidence::Medium);
