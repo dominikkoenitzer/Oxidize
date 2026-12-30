@@ -510,11 +510,9 @@ fn cmd_scan(args: &ScanArgs, g: &Global) -> Result<()> {
         let selected = selected_leftovers(&report, &args.levels).len();
         removal_verdict(selected, removal.as_ref(), g)?;
     } else if !report.is_empty() && !report.installed {
-        let high = report
-            .all()
-            .filter(|l| l.confidence == Confidence::High)
-            .count();
-        print_remove_hint(high, &format!("oxidize scan \"{}\" --remove", args.target));
+        let hint = remove_hint(&args.target, args.publisher.as_deref(), &report.items);
+        println!();
+        println!("{}", term::dim(&hint));
     }
     Ok(())
 }
@@ -553,20 +551,18 @@ pub(crate) fn refuse_wordless(name: &str, target: &ScanTarget) -> Result<()> {
     Ok(())
 }
 
-fn print_remove_hint(high: usize, command: &str) {
-    println!();
-    if high > 0 {
-        println!(
-            "{}",
-            term::dim(&format!("Remove the high-confidence items: {command}"))
-        );
+/// The line under a scan's list with the command that removes it, by the same name and publisher so it finds the same items.
+fn remove_hint(name: &str, publisher: Option<&str>, found: &[Leftover]) -> String {
+    let publisher = publisher
+        .map(|p| format!(" --publisher \"{p}\""))
+        .unwrap_or_default();
+    let command = format!("oxidize scan \"{name}\"{publisher} --remove");
+    if found.iter().any(|l| l.confidence == Confidence::High) {
+        format!("Remove the high-confidence items: {command}")
     } else {
-        println!(
-            "{}",
-            term::dim(&format!(
-                "Nothing is high confidence. Review the list; {command} --medium removes the medium items too."
-            ))
-        );
+        format!(
+            "Nothing is high confidence. Review the list; {command} --medium removes the medium items too."
+        )
     }
 }
 
@@ -5070,6 +5066,19 @@ mod tests {
         assert!(unseen_line("Example", &two)
             .unwrap()
             .ends_with("--remove --medium"));
+    }
+
+    #[test]
+    fn the_remove_hint_keeps_the_publisher_the_scan_was_given() {
+        let key = |c| Leftover::reg_key(Hive::CurrentUser, r"Software\Fernleaf\Quillmark", c, "x");
+        assert_eq!(
+            remove_hint("Quillmark", Some("Fernleaf Labs"), &[key(Confidence::High)]),
+            "Remove the high-confidence items: oxidize scan \"Quillmark\" --publisher \"Fernleaf Labs\" --remove"
+        );
+        assert_eq!(
+            remove_hint("Quillmark", None, &[key(Confidence::High)]),
+            "Remove the high-confidence items: oxidize scan \"Quillmark\" --remove"
+        );
     }
 
     fn outcome(dry_run: bool) -> complete::Outcome {
