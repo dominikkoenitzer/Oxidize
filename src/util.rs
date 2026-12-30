@@ -197,6 +197,26 @@ pub fn expand_env_vars(s: &str) -> String {
     out
 }
 
+/// The program a task's `<Command>` names, expanded. Windows adds `.exe` to one without an extension, as `command_exe` does for a service.
+pub fn task_program(
+    command: &str,
+    exists: impl Fn(&std::path::Path) -> bool,
+    is_file: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    let s = expand_env_vars(command.trim().trim_matches('"'));
+    if s.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(&s);
+    if path.extension().is_none() && !exists(&path) {
+        let with_exe = std::path::PathBuf::from(format!("{s}.exe"));
+        if is_file(&with_exe) {
+            return Some(with_exe);
+        }
+    }
+    Some(path)
+}
+
 /// Split a registry uninstall command into argv.
 ///
 /// `CommandLineToArgvW` splits an unquoted program path on its spaces, but
@@ -625,6 +645,37 @@ pub fn file_basename_lower(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_program_without_an_extension_is_the_exe_windows_starts() {
+        use std::path::{Path, PathBuf};
+        let disk = [r"C:\Tools\Sync\agent.exe", r"C:\Tools\Sync\run.cmd"];
+        let there = |p: &Path| disk.iter().any(|f| Path::new(f) == p);
+        let program = |command: &str| task_program(command, there, there);
+        assert_eq!(
+            program(r"C:\Tools\Sync\agent"),
+            Some(PathBuf::from(r"C:\Tools\Sync\agent.exe"))
+        );
+        assert_eq!(
+            program(r#""C:\Tools\Sync\agent""#),
+            Some(PathBuf::from(r"C:\Tools\Sync\agent.exe"))
+        );
+        // A file with an extension, or one that is nowhere, stays as named, so a gone program is still gone.
+        assert_eq!(
+            program(r"C:\Tools\Sync\run.cmd"),
+            Some(PathBuf::from(r"C:\Tools\Sync\run.cmd"))
+        );
+        assert_eq!(
+            program(r"C:\Tools\Gone\agent"),
+            Some(PathBuf::from(r"C:\Tools\Gone\agent"))
+        );
+        assert_eq!(program(r#"  "" "#), None);
+        // The task list reads every task's program this way.
+        let system = include_str!("system.rs");
+        let start = system.find("pub fn scheduled_tasks(").unwrap();
+        let end = start + system[start..].find("fn read_task_command(").unwrap();
+        assert!(system[start..end].contains("util::task_program("));
+    }
 
     #[test]
     fn a_failure_reads_as_the_words_of_the_system_error_in_it() {

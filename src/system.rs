@@ -829,9 +829,7 @@ pub fn scheduled_tasks() -> Vec<TaskInfo> {
                 // `<Command>` holds only the program, arguments live elsewhere.
                 let exe = command
                     .as_deref()
-                    .map(|c| util::expand_env_vars(c.trim().trim_matches('"')))
-                    .filter(|c| !c.is_empty())
-                    .map(PathBuf::from);
+                    .and_then(|c| util::task_program(c, Path::exists, Path::is_file));
                 out.push(TaskInfo {
                     name,
                     file: path,
