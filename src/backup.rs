@@ -729,6 +729,15 @@ fn holds_anything(dir: &Path) -> bool {
 
 /// Every backup, newest first.
 pub fn list_backups() -> Result<Vec<BackupInfo>> {
+    list(true)
+}
+
+/// Every backup, newest first, for callers that show no size: `size_bytes` is 0, as no file is weighed.
+pub fn list_backups_unsized() -> Result<Vec<BackupInfo>> {
+    list(false)
+}
+
+fn list(weigh: bool) -> Result<Vec<BackupInfo>> {
     let base = backups_base()?;
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(&base) else {
@@ -748,7 +757,11 @@ pub fn list_backups() -> Result<Vec<BackupInfo>> {
             items: seen.items,
             restored: seen.restored,
             unreadable: read_manifest(&path).is_err() && holds_anything(&path),
-            size_bytes: crate::scanner::dir_size(&path),
+            size_bytes: if weigh {
+                crate::scanner::dir_size(&path)
+            } else {
+                0
+            },
             id: name.clone(),
             name,
             path,
@@ -876,7 +889,7 @@ pub fn recorded_publisher(program: &str) -> Option<String> {
     if wanted.is_empty() {
         return None;
     }
-    list_backups().ok()?.into_iter().find_map(|b| {
+    list_backups_unsized().ok()?.into_iter().find_map(|b| {
         if b.unreadable || crate::util::significant_tokens(&b.program) != wanted {
             return None;
         }
@@ -1794,6 +1807,43 @@ mod tests {
             .into_iter()
             .map(|b| b.name)
             .collect()
+    }
+
+    #[test]
+    fn a_listing_for_names_alone_weighs_no_file() {
+        let _cleanup = TestCleanup(vec![backups_base().unwrap()]);
+        let root = test_path("oxidize_backup_unsized");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _gone = TestCleanup(vec![root.clone()]);
+        for program in ["Oxidize Unsized A", "Oxidize Unsized B"] {
+            let file = root.join(format!("{program}.ini"));
+            fs::write(&file, "x=1").unwrap();
+            let mut session = BackupSession::new(program).unwrap();
+            session.quarantine(LeftoverKind::File, &file).unwrap();
+        }
+        let weighed = list_backups().unwrap();
+        let named = list_backups_unsized().unwrap();
+        let key = |b: &BackupInfo| (b.id.clone(), b.program.clone(), b.items, b.unreadable);
+        let keys = |all: &[BackupInfo]| all.iter().map(key).collect::<Vec<_>>();
+        assert_eq!(keys(&named), keys(&weighed));
+        assert_eq!(weighed.len(), 2);
+        assert!(weighed.iter().all(|b| b.size_bytes > 0), "{weighed:#?}");
+        assert!(named.iter().all(|b| b.size_bytes == 0), "{named:#?}");
+
+        // The two callers that read only names take the listing that weighs nothing.
+        let body = |source: &'static str, from: &str| {
+            let source = source.split("\nmod tests").next().unwrap();
+            let from = &source[source.find(from).unwrap()..];
+            from[..from.find("\n}\n").unwrap()].to_string()
+        };
+        for f in [
+            body(include_str!("backup.rs"), "pub fn recorded_publisher("),
+            body(include_str!("clean.rs"), "pub fn removed_programs("),
+        ] {
+            assert!(f.contains("list_backups_unsized()"), "{f}");
+            assert!(!f.contains("list_backups()"), "{f}");
+        }
     }
 
     #[test]
