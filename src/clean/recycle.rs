@@ -5,6 +5,7 @@
 //! else in the folder is left alone.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -78,17 +79,41 @@ fn from_filetime(ft: u64) -> Option<SystemTime> {
 /// The items in one `$Recycle.Bin\<SID>` folder. Entries that do not read as
 /// an item are not listed.
 pub fn items(bin: &Path) -> Vec<BinItem> {
-    let Ok(entries) = fs::read_dir(bin) else {
-        return Vec::new();
+    read(bin, &mut Vec::new())
+}
+
+/// `items`, with the bin or the entries that could not be read counted in `kept`.
+pub fn read(bin: &Path, kept: &mut Vec<Kept>) -> Vec<BinItem> {
+    let entries = match fs::read_dir(bin) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                super::files::add(kept, KeptReason::Unreadable, 0, 0);
+            }
+            return Vec::new();
+        }
     };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            super::files::add(kept, KeptReason::Unreadable, 1, 0);
+            continue;
+        };
         let name = entry.file_name().to_string_lossy().to_string();
         let Some(id) = name.strip_prefix("$I") else {
             continue;
         };
         let info_path = entry.path();
-        let Some(info) = fs::read(&info_path).ok().and_then(|b| parse_info(&b)) else {
+        let bytes = match fs::read(&info_path) {
+            Ok(bytes) => bytes,
+            // Emptied since it was listed: not there any more.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                super::files::add(kept, KeptReason::Unreadable, 1, 0);
+                continue;
+            }
+        };
+        let Some(info) = parse_info(&bytes) else {
             continue;
         };
         let data = bin.join(format!("$R{id}"));
@@ -174,7 +199,15 @@ pub fn delete(items: &[BinItem], protected: &Protected, kept: &mut Vec<Kept>) ->
                 }
             };
             if let Err(e) = result {
-                super::files::add(kept, reason_of(&e), 1, item.bytes);
+                // A folder can go in part: only what is left stays, the rest is freed.
+                let left = match fs::symlink_metadata(data) {
+                    Ok(meta) if meta.is_dir() => {
+                        left_in(data).map_or(item.bytes, |n| n.min(item.bytes))
+                    }
+                    _ => item.bytes,
+                };
+                freed += item.bytes - left;
+                super::files::add(kept, reason_of(&e), 1, left);
                 continue;
             }
         }
@@ -188,6 +221,24 @@ pub fn delete(items: &[BinItem], protected: &Protected, kept: &mut Vec<Kept>) ->
         }
     }
     (freed, gone)
+}
+
+/// The bytes still in a folder, or None when not all of it can be read. No link is followed.
+fn left_in(dir: &Path) -> Option<u64> {
+    let mut bytes = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).ok()? {
+            let path = entry.ok()?.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                bytes += meta.len();
+            }
+        }
+    }
+    Some(bytes)
 }
 
 fn reason_of(e: &std::io::Error) -> KeptReason {
@@ -485,6 +536,92 @@ pub(crate) mod tests {
         assert_eq!(delete(&items(&bin), &Protected::default(), &mut kept).1, 1);
         assert!(kept.is_empty(), "{kept:?}");
         assert!(!data.is_symlink() && !bin.join("$IAAAAAA").exists());
+        let _ = fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn a_bin_or_an_entry_that_cannot_be_read_is_said() {
+        let unread = |kept: &[Kept]| {
+            kept.iter()
+                .find(|k| k.reason == KeptReason::Unreadable)
+                .map(|k| k.count)
+        };
+        // A file where the bin should be cannot be listed, as a bin closed to this account cannot.
+        let root = fixture("bin_unread_folder");
+        let bin = root.join("S-1-5-21-0");
+        fs::write(&bin, "not a folder").unwrap();
+        let mut kept = Vec::new();
+        assert!(read(&bin, &mut kept).is_empty());
+        assert_eq!(unread(&kept), Some(0), "{kept:?}");
+
+        // An entry that cannot be read is said, one that is no item is not.
+        let bin = fixture("bin_unread_entry");
+        recycled(&bin, "AAAAAA.txt", 300, 45, r"C:\Docs\old.txt");
+        fs::create_dir_all(bin.join("$IBBBBBB.txt")).unwrap();
+        fs::write(bin.join("$RBBBBBB.txt"), vec![b'r'; 70]).unwrap();
+        fs::write(bin.join("$IBROKEN"), "short").unwrap();
+        let mut kept = Vec::new();
+        assert_eq!(read(&bin, &mut kept).len(), 1);
+        assert_eq!(unread(&kept), Some(1), "{kept:?}");
+
+        // A bin that is not there holds nothing.
+        let mut kept = Vec::new();
+        assert!(read(&root.join("S-1-5-21-1"), &mut kept).is_empty());
+        assert!(kept.is_empty(), "{kept:?}");
+    }
+
+    /// Keep `file` from being deleted until the guard goes.
+    #[cfg(windows)]
+    fn undeletable(file: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(file)
+            .unwrap()
+    }
+
+    /// Keep `file` from being deleted until the guard goes.
+    #[cfg(not(windows))]
+    fn undeletable(file: &Path) -> impl Drop {
+        use std::os::unix::fs::PermissionsExt;
+        struct Open(PathBuf);
+        impl Drop for Open {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let dir = file.parent().unwrap().to_path_buf();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        Open(dir)
+    }
+
+    #[test]
+    fn a_folder_that_goes_in_part_frees_what_went_and_keeps_what_is_left() {
+        let bin = fixture("bin_in_part");
+        let data = bin.join("$RAAAAAA");
+        for i in 0..12 {
+            let dir = data.join(format!("d{i}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("f.bin"), vec![1u8; 100]).unwrap();
+        }
+        let deleted = SystemTime::now() - Duration::from_secs(40 * 86_400);
+        fs::write(
+            bin.join("$IAAAAAA"),
+            info_v2(1200, deleted, r"C:\Docs\folder"),
+        )
+        .unwrap();
+        let all = items(&bin);
+        let held = undeletable(&data.join("d5").join("f.bin"));
+        let mut kept = Vec::new();
+        let (freed, gone) = delete(&all, &Protected::default(), &mut kept);
+        drop(held);
+        let left = crate::scanner::dir_size(&data);
+        assert!(left > 0 && gone == 0, "{kept:?}");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!((kept[0].count, kept[0].bytes), (1, left));
+        assert_eq!(freed, 1200 - left);
+        assert!(bin.join("$IAAAAAA").exists());
         let _ = fs::remove_dir_all(&bin);
     }
 

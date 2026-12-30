@@ -1020,7 +1020,7 @@ fn recycle_bin(places: &Places, opts: &Options) -> Finding {
     let days = opts.recycle_bin_days;
     let mut chosen = Vec::new();
     for bin in &places.recycle_bins {
-        let items = recycle::items(bin);
+        let items = recycle::read(bin, &mut f.kept);
         chosen.extend(recycle::select(
             items,
             days_ago(days),

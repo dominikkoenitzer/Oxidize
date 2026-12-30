@@ -345,7 +345,14 @@ fn look(
         Trace::JumpLists => jump_lists(places, protected).0,
         Trace::Thumbnails => thumbnails(places, protected),
         Trace::Clipboard => clipboard(shell),
-        Trace::LaunchCounts => registry(trace, &launch_count_keys(places), places),
+        Trace::LaunchCounts => match launch_count_keys(places) {
+            Ok(keys) => registry(trace, &keys, places),
+            Err(e) => {
+                let mut f = TraceFinding::new(trace);
+                add_list(&mut f, Err(e));
+                f
+            }
+        },
         _ => {
             let keys: Vec<String> = trace.keys().iter().map(|k| k.to_string()).collect();
             registry(trace, &keys, places)
@@ -356,8 +363,14 @@ fn look(
 /// The files directly in `dir` whose lower-case name passes `keep`, with
 /// their sizes. Links and folders are never among them.
 fn files_in(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<(PathBuf, u64)> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+    listed(dir, keep).0
+}
+
+/// `files_in`, and whether the folder could not be read. One that is not there holds nothing.
+fn listed(dir: &Path, keep: impl Fn(&str) -> bool) -> (Vec<(PathBuf, u64)>, bool) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return (Vec::new(), e.kind() != io::ErrorKind::NotFound),
     };
     let mut out: Vec<(PathBuf, u64)> = entries
         .filter_map(Result::ok)
@@ -368,7 +381,7 @@ fn files_in(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<(PathBuf, u64)> {
         })
         .collect();
     out.sort();
-    out
+    (out, false)
 }
 
 fn recent_items(places: &TracePlaces, protected: &Protected) -> TraceFinding {
@@ -376,7 +389,11 @@ fn recent_items(places: &TracePlaces, protected: &Protected) -> TraceFinding {
     let Some(dir) = &places.recent else {
         return f;
     };
-    for (path, bytes) in recent_files(dir) {
+    let (files, unread) = listed(dir, is_recent_item);
+    if unread {
+        f.keep(KeptReason::Unreadable, 0, 0);
+    }
+    for (path, bytes) in files {
         if protected.covers(&path) {
             f.keep(KeptReason::Protected, 1, bytes);
             continue;
@@ -387,12 +404,20 @@ fn recent_items(places: &TracePlaces, protected: &Protected) -> TraceFinding {
     f
 }
 
+fn is_recent_item(name: &str) -> bool {
+    name.ends_with(".lnk")
+}
+
+fn is_thumbnail_cache(name: &str) -> bool {
+    name.starts_with("thumbcache_") && name.ends_with(".db")
+}
+
 fn recent_files(dir: &Path) -> Vec<(PathBuf, u64)> {
-    files_in(dir, |n| n.ends_with(".lnk"))
+    files_in(dir, is_recent_item)
 }
 
 fn thumbnail_files(dir: &Path) -> Vec<(PathBuf, u64)> {
-    files_in(dir, |n| n.starts_with("thumbcache_") && n.ends_with(".db"))
+    files_in(dir, is_thumbnail_cache)
 }
 
 /// Whether Windows may clear the recent items and jump lists itself. It
@@ -409,7 +434,11 @@ fn jump_lists(places: &TracePlaces, protected: &Protected) -> (TraceFinding, Vec
     let mut items = 0u64;
     let mut pinned_lists = 0;
     if let Some(dir) = places.automatic() {
-        for (path, bytes) in files_in(&dir, |n| n.ends_with(".automaticdestinations-ms")) {
+        let (lists, unread) = listed(&dir, |n| n.ends_with(".automaticdestinations-ms"));
+        if unread {
+            f.keep(KeptReason::Unreadable, 0, 0);
+        }
+        for (path, bytes) in lists {
             if protected.covers(&path) {
                 f.keep(KeptReason::Protected, 1, bytes);
                 continue;
@@ -435,7 +464,11 @@ fn jump_lists(places: &TracePlaces, protected: &Protected) -> (TraceFinding, Vec
         }
     }
     if let Some(dir) = places.custom() {
-        for (path, bytes) in files_in(&dir, |n| n.ends_with(".customdestinations-ms")) {
+        let (lists, unread) = listed(&dir, |n| n.ends_with(".customdestinations-ms"));
+        if unread {
+            f.keep(KeptReason::Unreadable, 0, 0);
+        }
+        for (path, bytes) in lists {
             if protected.covers(&path) {
                 f.keep(KeptReason::Protected, 1, bytes);
                 continue;
@@ -470,7 +503,10 @@ fn thumbnails(places: &TracePlaces, protected: &Protected) -> TraceFinding {
         }
         return f;
     }
-    let files = thumbnail_files(dir);
+    let (files, unread) = listed(dir, is_thumbnail_cache);
+    if unread {
+        f.keep(KeptReason::Unreadable, 0, 0);
+    }
     f.count = files.len();
     f.bytes = files.iter().map(|(_, b)| b).sum();
     f
@@ -507,10 +543,12 @@ fn open(places: &TracePlaces, rel: &str, access: u32) -> io::Result<RegKey> {
     hkcu().open_subkey_with_flags(format!(r"{}\{rel}", places.explorer_key), access)
 }
 
-/// The `Count` key under each of UserAssist's keys.
-fn launch_count_keys(places: &TracePlaces) -> Vec<String> {
-    let Ok(key) = open(places, "UserAssist", KEY_READ) else {
-        return Vec::new();
+/// The `Count` key under each of UserAssist's keys; none when UserAssist is not there.
+fn launch_count_keys(places: &TracePlaces) -> io::Result<Vec<String>> {
+    let key = match open(places, "UserAssist", KEY_READ) {
+        Ok(key) => key,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
     let mut out: Vec<String> = key
         .enum_keys()
@@ -518,7 +556,7 @@ fn launch_count_keys(places: &TracePlaces) -> Vec<String> {
         .map(|g| format!(r"UserAssist\{g}\Count"))
         .collect();
     out.sort();
-    out
+    Ok(out)
 }
 
 /// The entries of a list and the bytes it holds. A list split by type, such
@@ -554,13 +592,21 @@ fn measure(key: &RegKey) -> (usize, u64) {
 fn registry(trace: Trace, keys: &[String], places: &TracePlaces) -> TraceFinding {
     let mut f = TraceFinding::new(trace);
     for rel in keys {
-        if let Ok(key) = open(places, rel, KEY_READ) {
-            let (n, b) = measure(&key);
+        add_list(&mut f, open(places, rel, KEY_READ).map(|key| measure(&key)));
+    }
+    f
+}
+
+/// Count one list. One that is not there holds nothing; one that cannot be opened is said.
+fn add_list(f: &mut TraceFinding, list: io::Result<(usize, u64)>) {
+    match list {
+        Ok((n, b)) => {
             f.count += n;
             f.bytes += b;
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => f.keep(KeptReason::Unreadable, 0, 0),
     }
-    f
 }
 
 /// Delete every value and subkey of a list. The key itself stays.
@@ -642,7 +688,13 @@ pub fn clear(places: &TracePlaces, protected: &Protected, shell: &dyn Shell) -> 
 
     for trace in Trace::ALL {
         let keys: Vec<String> = match trace {
-            Trace::LaunchCounts => launch_count_keys(places),
+            Trace::LaunchCounts => match launch_count_keys(places) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    note(trace, reason_of(&e), 0, 0);
+                    Vec::new()
+                }
+            },
             _ => trace.keys().iter().map(|k| k.to_string()).collect(),
         };
         for rel in keys {
@@ -698,6 +750,10 @@ pub fn clear(places: &TracePlaces, protected: &Protected, shell: &dyn Shell) -> 
             done.count = b.count.saturating_sub(a.count);
             done.bytes = b.bytes.saturating_sub(a.bytes);
             done.kept = a.kept.clone();
+            if !b.trace.keys().is_empty() || b.trace == Trace::LaunchCounts {
+                // A list that cannot be opened was noted with its reason when it was cleared.
+                done.kept.retain(|k| k.reason != KeptReason::Unreadable);
+            }
             let mut explained = 0;
             for (_, r, n, bytes) in problems.iter().filter(|p| p.0 == b.trace) {
                 explained += n;

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Traces and the Recycle Bin say when a folder or a list could not be read.
+  Before, that looked like nothing found.
+- A folder in the Recycle Bin that could only be deleted in part is reported
+  with what went and what is left.
+- For scripts: `clean --traces --yes` ends with exit code 4 when the list of
+  program starts cannot be opened. Before it ended with 0, though nothing was
+  cleared.
+
 ## 0.2.31, 2026-12-30
 
 - A restore that was cut off finishes when you run it again. Before, it said
