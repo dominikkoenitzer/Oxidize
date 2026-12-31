@@ -112,6 +112,11 @@ pub fn restore_replacing(
     Ok(out)
 }
 
+/// Does `text` read whole as `reg export` writes the key `root`, with no section outside it?
+pub(crate) fn reads_as_export(text: &str, root: &str) -> bool {
+    now::reads_as_export(text, root)
+}
+
 /// Note entry `i` as home, right after its copy moved.
 fn note(notes: &mut Option<fs::File>, dir: &Path, i: usize) -> Result<()> {
     use std::io::Write;
@@ -847,6 +852,46 @@ mod tests {
             assert!(
                 backup::reg_file_in_scope(&file, key).is_err(),
                 "{sections:?} {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_value_with_a_line_in_brackets_is_no_section_of_its_own() {
+        let root = backup::TestDir::new("oxidize_restore_reg_lines");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("export.reg");
+        let own = r"HKEY_CURRENT_USER\SOFTWARE\Example Vendor";
+        let write = |body: &str| {
+            let text = format!("Windows Registry Editor Version 5.00\r\n\r\n[{own}]\r\n{body}");
+            let mut bytes = vec![0xFF, 0xFE];
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            fs::write(&file, &bytes).unwrap();
+        };
+        // A text over lines is written as it is, so a line of it may read like a section.
+        let notes = "\"Notes\"=\"one\r\n[two]\r\n[-three]\r\n\\\"[four]\\\"\r\n\"\r\n\"Path\"=\"C:\\\\\"\r\n\r\n";
+        write(&format!(
+            "{notes}[{own}\\Settings]\r\n\"Size\"=dword:00000002\r\n\r\n"
+        ));
+        assert!(backup::reg_file_in_scope(&file, Some(own)).is_ok());
+        assert!(backup::reg_file_in_scope(&file, None).is_ok());
+
+        let run = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        for planted in [
+            // A section after the text still counts.
+            format!("{notes}[HKEY_CURRENT_USER\\SOFTWARE\\Other]\r\n\"Size\"=dword:00000002\r\n"),
+            // A line that names a key counts also inside a text.
+            format!("\"Notes\"=\"one\r\n[{run}]\r\n\"\r\n"),
+            format!("\"Notes\"=\"one\r\n[\t-\u{a0}{run}]\r\n\"\r\n"),
+            // A file reg export would not write is read line by line, as before.
+            format!("; \"\r\n[{run}]\r\n\"x\"=\"C:\\\\x.exe\"\r\n"),
+        ] {
+            write(&planted);
+            assert!(
+                backup::reg_file_in_scope(&file, Some(own)).is_err(),
+                "{planted}"
             );
         }
     }

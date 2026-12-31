@@ -1058,8 +1058,17 @@ pub fn reg_file_in_scope(path: &Path, key: Option<&str>) -> Result<()> {
     if crate::registry::is_shared_root_key(sub) {
         bail!("{root} is a key every program shares");
     }
+    // In a file that reads whole as `reg export` writes it, a line that names no key is a line of a text.
+    let exported = crate::restore::reads_as_export(&text, &root);
     for section in &sections {
         let s = section.to_lowercase();
+        if exported
+            && !s
+                .trim_start_matches(|c: char| !c.is_alphanumeric())
+                .starts_with("hk")
+        {
+            continue;
+        }
         if s.starts_with('-') {
             bail!("the export deletes [{section}]");
         }
