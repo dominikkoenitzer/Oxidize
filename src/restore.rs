@@ -74,6 +74,10 @@ pub fn restore_replacing(
     for ((i, entry), ready) in manifest.entries.iter().enumerate().zip(ready).rev() {
         // A copy inside one this run moved home went home with it.
         let home = came_home(i) || went_along(&copies_moved, &entry.undo);
+        // A partial copy that fills in what its folder lacks puts back a copy of an entry inside it too, also when it stops after.
+        let fills = !dry_run
+            && ready.is_ok()
+            && matches!(&entry.undo, Undo::MoveBack { from, to, partial: true } if missing_part(from, to));
         let mut differs = None;
         let result = match ready {
             Err(e) => Err(e),
@@ -91,6 +95,9 @@ pub fn restore_replacing(
             copies_moved.extend(copies(&manifest.entries, [i]));
             // Noted at once, so a run cut off before its end still knows; one that cannot be noted is recorded at the end.
             let _ = note(&mut notes, &info.path, i);
+        }
+        if fills {
+            copies_moved.extend(copies(&manifest.entries, [i]));
         }
         out.push(RestoreItem {
             path: entry.path.clone(),
@@ -1587,6 +1594,45 @@ mod tests {
         assert!(listed(&session).restored.is_none());
         let copy = copy_of(&session, &app);
         assert_eq!(fs::read_to_string(copy.join("z.txt")).unwrap(), "last");
+    }
+
+    #[test]
+    fn a_folder_inside_a_partly_removed_one_is_home_once_that_put_it_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = fixture("inside_partly");
+        let app = root.join("app");
+        fs::create_dir_all(app.join("sub")).unwrap();
+        fs::write(app.join("a.txt"), "first").unwrap();
+        fs::write(app.join(r"sub\b.txt"), "inner").unwrap();
+        fs::write(app.join("z.txt"), "last").unwrap();
+        let mut session = BackupSession::new("Oxidize Test inside partly").unwrap();
+        let _cleanup = cleanup(&session, &[&root]);
+        session
+            .quarantine(LeftoverKind::Directory, &app.join("sub"))
+            .unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(app.join("z.txt"))
+            .unwrap();
+        let err = session
+            .quarantine(LeftoverKind::Directory, &app)
+            .unwrap_err();
+        drop(held);
+        assert!(format!("{err:#}").contains("partially removed"), "{err:#}");
+        fs::write(app.join("z.txt"), "changed").unwrap();
+
+        // Newest first: the outer folder puts back what it lacks, the one inside it among that.
+        let dry = restore(&listed(&session), true).unwrap();
+        let items = restore(&listed(&session), false).unwrap();
+        for said in [&dry, &items] {
+            assert_eq!(said[0].result.as_ref().unwrap_err(), MADE_ANEW);
+            assert!(said[1].result.is_ok(), "{said:?}");
+        }
+        assert_eq!(fs::read_to_string(app.join(r"sub\b.txt")).unwrap(), "inner");
+        assert!(listed(&session).restored.is_none());
+        let again = restore(&listed(&session), false).unwrap();
+        assert!(again[1].result.is_ok(), "{again:?}");
     }
 
     #[test]
