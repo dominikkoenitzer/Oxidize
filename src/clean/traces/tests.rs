@@ -548,6 +548,28 @@ fn the_clipboard_is_cleared_only_when_there_is_one() {
 }
 
 #[test]
+fn only_a_trace_something_went_from_counts_as_cleared() {
+    let p = Profile::used("went");
+    let shell = FakeShell::new(&p.places, ClipboardState::Unreadable);
+    let protected = Protected::new([p.thumbs().display().to_string()]);
+    let done = clear(&p.places, &protected, &shell);
+    let thumbs = find(&done, Trace::Thumbnails);
+    assert!(thumbs
+        .kept
+        .iter()
+        .any(|k| k.reason == KeptReason::Protected));
+    assert!(!thumbs.went(), "{thumbs:#?}");
+    assert!(find(&done, Trace::RecentItems).went());
+    assert!(find(&done, Trace::Clipboard).went(), "{done:#?}");
+    // A second run finds the lists empty; a refused purge takes nothing either.
+    let mut refusing = FakeShell::new(&p.places, ClipboardState::Off);
+    refusing.fail = true;
+    let again = clear(&p.places, &Protected::default(), &refusing);
+    assert!(find(&again, Trace::Thumbnails).failed(), "{again:#?}");
+    assert!(again.iter().all(|f| !f.went()), "{again:#?}");
+}
+
+#[test]
 fn an_empty_profile_has_nothing_to_clear() {
     let p = Profile::new("empty");
     let shell = FakeShell::new(&p.places, ClipboardState::Absent);

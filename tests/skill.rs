@@ -91,6 +91,29 @@ fn says_when_a_removal_is_permanent(skill: &str) -> bool {
         && rule(skill, 9).contains("`removal.permanent` is true there is no backup")
 }
 
+/// The step with this number of the task with this title.
+fn step<'a>(skill: &'a str, task: &str, number: usize) -> &'a str {
+    let task = skill.split(&format!("\n### {task}")).nth(1).unwrap();
+    let task = task.split("\n#").next().unwrap();
+    let start = format!("{number}. ");
+    task.lines()
+        .find(|l| l.starts_with(&start))
+        .unwrap_or_default()
+}
+
+/// The dry run of `restore` fails an item with `already exists` as the real run does, and the pages say so.
+fn says_the_dry_restore_finds_what_is_in_the_way(skill: &str, commands: &str) -> bool {
+    let restore = commands.split("\n## restore").nth(1).unwrap_or_default();
+    let restore = restore.split("\n## ").next().unwrap_or_default();
+    let dry = restore
+        .lines()
+        .find(|l| l.starts_with("- With `--dry-run`"))
+        .unwrap_or_default();
+    step(skill, "Undo a removal", 2).contains("`already exists`")
+        && dry.contains("`already exists`")
+        && !skill.contains("dry run does not catch")
+}
+
 #[test]
 fn every_task_shows_what_would_go_before_it_goes() {
     assert_eq!(without_preview(SKILL), Vec::<&str>::new());
@@ -270,4 +293,82 @@ fn clearing_no_backups_is_not_told_as_cancelled() {
     let told = sentence_of(&backups, "With `--json` and without `-y`");
     assert!(told.contains("no backup"), "{told}");
     assert!(told.contains("`\"cancelled\": false`"), "{told}");
+}
+
+#[test]
+fn the_dry_restore_is_told_to_find_what_is_in_the_way() {
+    let commands = REFERENCES[0];
+    assert!(says_the_dry_restore_finds_what_is_in_the_way(
+        SKILL, commands
+    ));
+    let caught = "the dry run reports that too";
+    assert!(SKILL.contains(caught));
+    let skill = SKILL.replace(caught, "the dry run does not catch that");
+    assert!(!says_the_dry_restore_finds_what_is_in_the_way(
+        &skill, commands
+    ));
+}
+
+/// The JSON status of each `ItemStatus` a dry run of a removal gives, read from the code that serves it.
+fn dry_run_statuses() -> Vec<String> {
+    let safety = include_str!("../src/safety.rs");
+    let branch = &safety[safety.find("if ctx.dry_run {").unwrap()..];
+    let branch = &branch[..branch.find(".collect();").unwrap()];
+    let commands = include_str!("../src/commands.rs");
+    let mut out = Vec::new();
+    for part in branch.split("ItemStatus::").skip(1) {
+        let variant: String = part.chars().take_while(|c| c.is_alphanumeric()).collect();
+        let arm = format!("ItemStatus::{variant}");
+        let line = commands
+            .lines()
+            .find(|l| l.trim_start().starts_with(&arm) && l.contains("=> \""))
+            .unwrap();
+        let status = line.split('"').nth(1).unwrap().to_string();
+        if !out.contains(&status) {
+            out.push(status);
+        }
+    }
+    out
+}
+
+#[test]
+fn the_dry_run_of_a_removal_is_told_with_every_status_it_gives() {
+    let statuses = dry_run_statuses();
+    assert!(statuses.len() >= 4, "{statuses:?}");
+    let told = SKILL
+        .lines()
+        .find(|l| l.starts_with("- A dry run asks nothing and lists every item."))
+        .unwrap();
+    for status in &statuses {
+        assert!(told.contains(&format!("\"{status}\"")), "{status}: {told}");
+    }
+}
+
+#[test]
+fn the_json_page_names_each_command_whose_dry_run_has_another_shape() {
+    let commands = include_str!("../src/commands.rs");
+    let commands = commands.split("#[cfg(test)]").next().unwrap();
+    let intro = REFERENCES[1]
+        .lines()
+        .find(|l| l.starts_with("Optional fields are"))
+        .unwrap();
+    // A key of its own in a dry run.
+    let keys: Vec<&str> = commands
+        .split("if g.dry_run { \"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap())
+        .collect();
+    assert_eq!(keys, ["would_delete"]);
+    for key in keys {
+        assert!(intro.contains(&format!("`{key}`")), "{key}: {intro}");
+    }
+    // A command that prints its plan in a dry run, even with `--yes`.
+    let plans: Vec<&str> = commands
+        .split("\nfn cmd_")
+        .skip(1)
+        .filter(|f| f.contains("let run = g.yes && !g.dry_run;"))
+        .map(|f| f.split('(').next().unwrap())
+        .collect();
+    assert_eq!(plans, ["clean", "clean_traces"]);
+    assert!(intro.contains("`clean`"), "{intro}");
 }

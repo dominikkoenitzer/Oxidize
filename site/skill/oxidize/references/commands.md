@@ -88,7 +88,7 @@ Lists folders no installed program claims, and PATH entries, autostart values, s
 
 Finds the program behind a running process or an executable.
 
-- `EXE_OR_PROCESS`: a path to an `.exe` or a folder, or the name of a running process.
+- `EXE_OR_PROCESS`: a path to an `.exe` or a folder, or the name of a running process. A bare name is the running process first, then a file or folder of that name in the current folder; write `.\NAME` for the one in the folder. When a process of that name runs and its location cannot be read, trace takes no file or folder of that name for it and ends with an error, unless another copy can be read or a program's icon has that name. A program from the Store is refused, with its name.
 - `--uninstall`: remove the best match completely, as `uninstall` does. Refused when two programs match equally well or the best score is below 80.
 - `--silent`, `--keep`: as for `uninstall`, with `--uninstall` only.
 
@@ -110,7 +110,7 @@ Lists the backups of earlier removals, newest first. Reads only unless a delete 
 Puts back everything a backup holds, in reverse order of removal, after the question "Restore N items of PROGRAM from NAME?", which defaults to yes; a backup restored before is asked about again, and that question defaults to no. `-y` skips either; with `--json` it needs `-y`, or nothing is restored.
 
 - `NAME`: the backup's `id` or name as shown by `oxidize backups`, which matches exactly, or a part of it or of the program name that matches exactly one backup. Case does not matter. A part that matches several backups is refused.
-- With `--dry-run` it asks nothing, checks that the saved copies are still in the backup and restores nothing.
+- With `--dry-run` it asks nothing, checks that the saved copies are still in the backup, fails an item with `already exists` if something is at its old path again, and restores nothing.
 - Files and folders: an item fails with `already exists` if something is at its old path. Restoring the same backup twice is harmless for files and folders, and what is already back as it was counts as done.
 - A registry value, key or task that is different now stays as it is and is listed as kept. In a terminal each one gets a question of its own, which defaults to no; `-y` and `--json` never replace one. Registry keys are merged with `reg import`.
 - A folder that was only partly removed gets back what it lacks. Files in it that are different now stay, and the backup keeps its own copies. PATH entries go back at their old position unless already present.

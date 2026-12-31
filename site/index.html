@@ -459,9 +459,9 @@ footer p { margin: 0.3rem 0; }
 <h2 id="new-h" class="vh">Details</h2>
 <div class="grid2">
 <div class="card">
-<div class="num">Version 0.2.34</div>
+<div class="num">Version 0.2.35</div>
 <h3>What's new</h3>
-<ul><li>Restart as administrator keeps Dry run and backups as you ticked them.</li><li>While Dry run is on, the buttons that remove a program say Preview.</li><li>Ticking the folders of removed programs always shows which ones.</li></ul>
+<ul><li>Folders are looked into before they go. One that may hold files of your own is kept, and the file is named.</li><li>Before a program's uninstaller runs in such a folder, Oxidize says so.</li><li>Clean up says what keeps its files, such as a browser that is running.</li></ul>
 </div>
 <div class="card">
 <div class="num">Requirements</div>
@@ -525,11 +525,15 @@ footer p { margin: 0.3rem 0; }
 </details>
 <details>
 <summary>Can I undo a removal?</summary>
-<div class="answer"><p>Yes, when it was made with a backup. Turn on Back up before deleting in the window, or add <code>--backup</code> on the command line, and everything is backed up before it is removed. Click Undo in the window, or use <code>oxidize restore</code>; <code>oxidize backups</code> lists them. Without a backup a removal is permanent.</p></div>
+<div class="answer"><p>Yes, when it was made with a backup. Turn on Back up before deleting in the window, or add <code>--backup</code> on the command line, and everything Oxidize removes itself is backed up first. What a program's own uninstaller removes is not in the backup. Click Undo in the window, or use <code>oxidize restore</code>; <code>oxidize backups</code> lists them. Without a backup a removal is permanent.</p></div>
 </details>
 <details>
 <summary>Does it remove things that belong to other programs?</summary>
 <div class="answer"><p>Only high-confidence items go by default, each with the reason it matched. Windows' own folders are never touched, and a vendor folder that still holds another product stays.</p></div>
+</details>
+<details>
+<summary>Does it delete my own files?</summary>
+<div class="answer"><p>Oxidize itself leaves documents, photos, films and sound in a program's data folder unless you say yes to them, and by default it keeps the folder of an installed program when it finds files in it that may be yours. The program's own uninstaller may still delete what is in its folders. When Oxidize finds such files in the program's folder, it says so before the uninstaller starts. A program of another name in that folder may only be pointed out in the list, and the folder still goes. It cannot recognise every file, so move what you need first.</p></div>
 </details>
 <details>
 <summary>Do I need the command line?</summary>

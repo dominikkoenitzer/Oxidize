@@ -3,12 +3,12 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::scanner::again::Seen;
-use crate::scanner::content::InstallLook;
+use crate::scanner::content::{InstallLook, Shipped};
 
 /// Which registry hive an entry came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -274,10 +274,14 @@ impl LeftoverKind {
 pub struct Held {
     /// The names, below the folder, of what nobody vouches for. Empty when everything in it is known.
     pub names: BTreeSet<String>,
+    /// The files in it that may be a person's, by whole path.
+    pub own_files: BTreeSet<PathBuf>,
     /// The vendor's folders that were looked into.
     pub vendor_dirs: Vec<PathBuf>,
     /// Was the install folder looked into for a person's files?
     pub install: bool,
+    /// The folder itself, when it counted as sure and was looked into for them.
+    pub looked: Option<PathBuf>,
 }
 
 impl Held {
@@ -285,6 +289,17 @@ impl Held {
     pub fn asks(&self) -> bool {
         !self.names.is_empty()
     }
+}
+
+pub(crate) fn holds_no_own_files(held: &Option<Arc<Held>>) -> bool {
+    held.as_ref().is_none_or(|h| h.own_files.is_empty())
+}
+
+pub(crate) fn own_files_of<S: serde::Serializer>(
+    held: &Option<Arc<Held>>,
+    to: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    to.collect_seq(held.iter().flat_map(|h| &h.own_files))
 }
 
 /// One leftover discovered by the scanner.
@@ -313,8 +328,12 @@ pub struct Leftover {
     /// one sentence. Such an item is shown, never removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protected: Option<String>,
-    /// Set for a folder whose content decides whether it goes whole: what the scan saw in it.
-    #[serde(skip)]
+    /// Set for a folder whose content decides whether it goes whole: what the scan saw in it. Written out are the files that may be a person's, each of them; the reason names one and how many more.
+    #[serde(
+        rename = "own_files_list",
+        serialize_with = "own_files_of",
+        skip_serializing_if = "holds_no_own_files"
+    )]
     pub held: Option<Arc<Held>>,
     /// What the list this item is on was made from, to ask once more right before it goes.
     #[serde(skip)]
@@ -592,8 +611,14 @@ pub struct ScanTarget {
     pub install_date: Option<String>,
     /// The folders of the uninstaller and the icon the uninstall entry records.
     pub entry_folders: Vec<PathBuf>,
+    /// Where the uninstaller and the program itself lay when the entry was read.
+    pub program_folders: Vec<PathBuf>,
+    /// The folder the program stands in where `install_location` is not set, as none is recorded or the recorded one is shared, a person's or everybody's, or where that one is gone. It proves nothing: it is only looked into for what a removal must not take unsaid.
+    pub home: Option<PathBuf>,
     /// The first look into the install folder, before anything ran, for every copy of this target.
     pub(crate) first_look: Arc<OnceLock<InstallLook>>,
+    /// What any look knew as shipped with the program, by whole path in lower case: after the uninstaller nothing else tells it.
+    pub(crate) known: Arc<Mutex<Shipped>>,
     /// The look of the scan at hand.
     pub(crate) look: OnceLock<Arc<InstallLook>>,
     /// The names of other installed programs made of only some of this

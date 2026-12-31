@@ -33,7 +33,7 @@ use serde::ser::SerializeStruct;
 use serde::Serialize;
 
 use crate::documents;
-use crate::model::{Confidence, Leftover, LeftoverKind, Program};
+use crate::model::{Confidence, Held, Leftover, LeftoverKind, Program};
 use crate::orphans::OrphanFolder;
 use crate::reach::Reach;
 use crate::safety::{self, ItemStatus, SafetyContext};
@@ -53,6 +53,8 @@ pub const TEMP_DAYS: u64 = 7;
 pub const RECYCLE_DAYS: u64 = 30;
 /// The name backups of a cleanup carry.
 pub const BACKUP_LABEL: &str = "Clean up";
+/// Said where something needs administrator rights.
+pub const ELEVATE: &str = "Add --elevate to include it.";
 
 const DAY: u64 = 86_400;
 
@@ -278,6 +280,8 @@ pub fn stays_text(kept: &[Kept]) -> Option<String> {
                     "git repositories"
                 };
                 format!("{} {noun} kept whole", k.count)
+            } else if let (KeptReason::Running(name), 1..) = (&k.reason, k.count) {
+                format!("{} in use by {name}", k.count)
             } else if k.count > 0 {
                 format!("{} {}", k.count, k.reason.text())
             } else {
@@ -307,6 +311,13 @@ pub struct OrphanItem {
     /// What was installed when it was found unclaimed, to ask once more right before it goes.
     #[serde(skip)]
     pub seen: Option<Arc<Seen>>,
+    /// What a look inside found. Written out are the files that may be a person's.
+    #[serde(
+        rename = "own_files_list",
+        serialize_with = "crate::model::own_files_of",
+        skip_serializing_if = "crate::model::holds_no_own_files"
+    )]
+    pub held: Option<Arc<Held>>,
 }
 
 /// What the analysis found in one category.
@@ -351,8 +362,20 @@ pub struct Finding {
     temp_roots: Vec<PathBuf>,
 }
 
+/// A category whose analysis stopped: something in it may be there to clean, so it counts as failed.
+fn stopped(category: Category) -> Finding {
+    let mut f = Finding::new(category);
+    f.keep(
+        KeptReason::Failed("not checked, its analysis stopped unexpectedly".into()),
+        0,
+        0,
+    );
+    f
+}
+
 impl Finding {
-    fn new(category: Category) -> Self {
+    /// A category with nothing found in it yet.
+    pub fn new(category: Category) -> Self {
         Finding {
             category,
             bytes: 0,
@@ -383,6 +406,55 @@ impl Finding {
 
     fn keep(&mut self, reason: KeptReason, count: usize, bytes: u64) {
         files::add(&mut self.kept, reason, count, bytes);
+    }
+
+    /// Why nothing here can be tried although something is left to try, or
+    /// none: it needs administrator rights, or something in it failed.
+    pub fn untried(&self) -> Option<String> {
+        if self.actionable() || self.skipped {
+            return None;
+        }
+        if self.kept.iter().any(|k| k.reason == KeptReason::NeedsAdmin) {
+            return Some(ELEVATE.to_string());
+        }
+        self.kept
+            .iter()
+            .any(|k| matches!(k.reason, KeptReason::Failed(_)))
+            .then(|| "could not be tried".to_string())
+    }
+
+    /// The line under it when not chosen: the flag that would take or try it, or else what keeps it.
+    pub fn not_chosen_line(&self, named: bool) -> String {
+        if !named && (self.actionable() || self.skipped || self.untried().is_some()) {
+            return format!("add --{}", self.category.id());
+        }
+        if let Some(why) = self.untried() {
+            return why;
+        }
+        let held: Vec<String> = self.kept.iter().map(|k| k.reason.text()).collect();
+        if held.is_empty() {
+            "nothing to clean here now".to_string()
+        } else {
+            format!("nothing can be cleaned here now: {}", held.join(", "))
+        }
+    }
+
+    /// What keeps everything in it, in a word or two for a narrow column; none when nothing is kept.
+    pub fn held_word(&self) -> Option<&'static str> {
+        let word = |r: &KeptReason| match r {
+            KeptReason::NeedsAdmin => (0, "needs administrator"),
+            KeptReason::Failed(_) | KeptReason::NoBackup(_) => (1, "failed"),
+            KeptReason::Running(_) | KeptReason::InUse => (2, "in use"),
+            KeptReason::Protected => (3, "protected"),
+            KeptReason::Recent(_) | KeptReason::RecentlyDeleted(_) => (4, "too recent"),
+            KeptReason::LeftOut => (5, "left out"),
+            _ => (6, "kept"),
+        };
+        self.kept
+            .iter()
+            .map(|k| word(&k.reason))
+            .min()
+            .map(|(_, w)| w)
     }
 
     fn take_walk(&mut self, walk: files::Walk, rule: Rule) {
@@ -561,6 +633,43 @@ impl Analysis {
             folders,
             outright: Vec::new(),
         }
+    }
+
+    /// The categories asked for by name that the choice leaves out although
+    /// something in them could not be tried: it needs administrator rights,
+    /// or its count failed. Each comes back as a cleaning that removed
+    /// nothing, with what stays and why. Empty and protected ones do not.
+    pub fn not_tried(&self, named: &[Category], choice: &Choice) -> Vec<Cleaned> {
+        self.findings
+            .iter()
+            .filter(|f| named.contains(&f.category) && !choice.categories.contains(&f.category))
+            .filter(|f| f.untried().is_some())
+            .map(|f| {
+                let mut c = Cleaned::new(f.category);
+                for k in &f.kept {
+                    c.keep(k.reason.clone(), k.count, k.bytes);
+                }
+                c.notes.extend(f.untried().filter(|why| why == ELEVATE));
+                c
+            })
+            .collect()
+    }
+
+    /// The named categories left out with nothing failed or needing rights, each as a cleaning that removed nothing.
+    pub fn held(&self, named: &[Category], choice: &Choice) -> Vec<Cleaned> {
+        self.findings
+            .iter()
+            .filter(|f| named.contains(&f.category) && !choice.categories.contains(&f.category))
+            .filter(|f| f.untried().is_none())
+            .map(|f| {
+                let mut c = Cleaned::new(f.category);
+                for k in &f.kept {
+                    c.keep(k.reason.clone(), k.count, k.bytes);
+                }
+                c.notes.extend(f.notes.iter().cloned());
+                c
+            })
+            .collect()
     }
 
     /// The orphan folders at Medium that a choice leaves, which `--medium`
@@ -860,14 +969,7 @@ pub fn analyse(places: &Places, opts: &Options) -> Analysis {
         ];
         jobs.into_iter()
             .zip(Category::ALL)
-            .map(|(j, c)| {
-                j.join().unwrap_or_else(|_| {
-                    let mut f = Finding::new(c);
-                    f.notes
-                        .push("the analysis of this category stopped unexpectedly".into());
-                    f
-                })
-            })
+            .map(|(j, c)| j.join().unwrap_or_else(|_| stopped(c)))
             .collect::<Vec<_>>()
     });
     findings.sort_by_key(|f| f.category);
@@ -1303,14 +1405,22 @@ pub fn score_orphans(
                 .zip(&seen_for)
                 .filter_map(|(t, seen)| {
                     let (c, why) = scanner::folder_score(&name, t)?;
-                    Some((c, format!("{why}, a program that was removed"), seen))
+                    Some((
+                        c,
+                        format!("{why}, a program that was removed"),
+                        seen,
+                        Some(t),
+                    ))
                 })
                 .min_by_key(|(c, ..)| *c);
-            let (confidence, reason, seen) = best.unwrap_or((
+            let (confidence, reason, seen, target) = best.unwrap_or((
                 Confidence::Low,
                 "no installed program claims it".to_string(),
                 &seen_alone,
+                None,
             ));
+            let (confidence, reason, held) =
+                scanner::look_into_unclaimed(&f.path, target, confidence, reason);
             OrphanItem {
                 needs_admin: safety::needs_elevation(&[folder_leftover(&f.path, f.size_bytes)]),
                 path: f.path.clone(),
@@ -1320,6 +1430,7 @@ pub fn score_orphans(
                 reason,
                 proven_dead: false,
                 seen: Some(seen.clone()),
+                held: Some(held),
             }
         })
         .collect()
@@ -1336,6 +1447,7 @@ fn orphan_leftover(o: &OrphanItem) -> Leftover {
         o.bytes == 0,
     );
     item.seen = o.seen.clone();
+    item.held = o.held.clone();
     item
 }
 
@@ -1355,7 +1467,7 @@ fn folder_leftover(path: &Path, bytes: u64) -> Leftover {
 /// still installed are left out.
 pub fn removed_programs(installed: &[Program]) -> Vec<(String, Option<String>)> {
     let mut out: Vec<(String, Option<String>)> = Vec::new();
-    if let Ok(backups) = crate::backup::list_backups() {
+    if let Ok(backups) = crate::backup::list_backups_unsized() {
         for b in backups {
             if !b.unreadable && !b.program.is_empty() && b.program != BACKUP_LABEL {
                 out.push((b.program, None));

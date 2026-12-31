@@ -1804,6 +1804,7 @@ fn only_a_high_confidence_folder_is_ever_deleted_outright() {
             needs_admin: false,
             proven_dead: false,
             seen: None,
+            held: None,
         })
         .collect();
     let source = move || items.clone();
@@ -2196,6 +2197,35 @@ fn a_windows_tool_that_fails_reads_as_the_words_of_windows() {
 }
 
 #[test]
+fn a_removed_programs_folder_names_a_persons_file_and_the_removal_knows_it() {
+    let pc = Pc::new("orphans_own_files");
+    let programs = pc.root.join(r"AppData\Local\Programs");
+    let folder = |name: &str| {
+        let path = programs.join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("plan.odt"), "x").unwrap();
+        OrphanFolder {
+            path,
+            size_bytes: 1,
+            modified: None,
+        }
+    };
+    let folders = [folder("Oldmark"), folder("Unknown Thing")];
+    let snap = scanner::Snapshot::with_programs(Vec::new()).with_store_apps(Vec::new());
+    let found = score_orphans(&folders, &[("Oldmark".to_string(), None)], &snap);
+    let conf: Vec<_> = found.iter().map(|o| o.confidence).collect();
+    assert_eq!(conf, [Confidence::Medium, Confidence::Low]);
+    for item in &found {
+        let file = item.path.join("plan.odt");
+        assert!(item.reason.contains("holds plan.odt,"), "{}", item.reason);
+        let json = serde_json::to_value(item).unwrap();
+        assert_eq!(json["own_files_list"], serde_json::json!([file]));
+        let taken = orphan_leftover(item);
+        assert!(taken.held.unwrap().own_files.contains(&file));
+    }
+}
+
+#[test]
 fn a_dead_folder_goes_to_the_removal_with_what_was_installed_when_it_was_found() {
     let folder = |name: &str| OrphanFolder {
         path: PathBuf::from(format!(r"C:\Users\me\AppData\Roaming\{name}")),
@@ -2245,4 +2275,323 @@ fn a_run_by_another_account_cleans_nothing_of_an_account() {
             count(&same, Category::RecycleBin)
         );
     }
+}
+
+#[test]
+fn a_category_named_that_cannot_be_tried_is_reported_not_dropped() {
+    let pc = Pc::new("not_tried");
+    pc.fill();
+    let tools = FakeTools::default();
+    let a = analyse_with(&pc, &Protected::default(), false, &[], &tools, &no_orphans);
+    // Without administrator rights Windows.old is only counted, so naming it chooses nothing.
+    let named = [Category::WindowsOld];
+    let choice = a.choice(&named, Confidence::High);
+    assert!(choice.categories.is_empty());
+    let untried = a.not_tried(&named, &choice);
+    assert_eq!(untried.len(), 1, "{untried:#?}");
+    let old = &untried[0];
+    assert_eq!(
+        (old.category, old.freed, old.removed),
+        (Category::WindowsOld, 0, 0)
+    );
+    assert_eq!(kept(&old.kept, &KeptReason::NeedsAdmin), (1, 9000));
+    assert_eq!(old.notes, [ELEVATE]);
+
+    // One that runs, one that needs rights and one with nothing in it.
+    let named = [
+        Category::Temp,
+        Category::ComponentStore,
+        Category::DeliveryOptimization,
+    ];
+    let choice = a.choice(&named, Confidence::High);
+    assert_eq!(choice.categories, [Category::Temp]);
+    let untried: Vec<Category> = a
+        .not_tried(&named, &choice)
+        .iter()
+        .map(|c| c.category)
+        .collect();
+    assert_eq!(untried, [Category::ComponentStore]);
+    // The safe set names nothing, so it never fails for what needs rights.
+    assert!(a.not_tried(&[], &a.default_choice()).is_empty());
+
+    // Temp with only Windows' own temp folder to clean is not chosen, and says so.
+    let only_windows = Pc::new("not_tried_temp");
+    let windows_temp = only_windows.places.windows_temp.clone().unwrap();
+    file_aged(&windows_temp.join("system.log"), 200, 30);
+    let a = analyse_with(
+        &only_windows,
+        &Protected::default(),
+        false,
+        &[],
+        &tools,
+        &no_orphans,
+    );
+    let named = [Category::Temp];
+    let choice = a.choice(&named, Confidence::High);
+    assert!(choice.categories.is_empty());
+    let untried = a.not_tried(&named, &choice);
+    assert_eq!(untried.len(), 1, "{untried:#?}");
+    assert_eq!(kept(&untried[0].kept, &KeptReason::NeedsAdmin), (1, 200));
+
+    // A protected Windows.old stays as it was.
+    let protected = Protected::new([pc.root.join("Windows.old").display().to_string()]);
+    let a = analyse_with(&pc, &protected, false, &[], &tools, &no_orphans);
+    let named = [Category::WindowsOld];
+    assert!(a
+        .not_tried(&named, &a.choice(&named, Confidence::High))
+        .is_empty());
+
+    // A count that failed is reported with its reason, with rights too.
+    let broken = FakeTools::default();
+    *broken.broken.lock().unwrap() = true;
+    let a = analyse_with(&pc, &Protected::default(), true, &[], &broken, &no_orphans);
+    let named = [Category::ComponentStore, Category::DeliveryOptimization];
+    let untried = a.not_tried(&named, &a.choice(&named, Confidence::High));
+    assert_eq!(untried.len(), 2, "{untried:#?}");
+    assert!(untried.iter().all(|c| c.failed() && c.notes.is_empty()));
+}
+
+/// An analysis of one finding built by hand.
+fn analysis_of(findings: Vec<Finding>) -> Analysis {
+    Analysis {
+        findings,
+        elevated: false,
+        recycle_bin_days: RECYCLE_DAYS,
+        protected: Vec::new(),
+        machine_only: false,
+    }
+}
+
+/// A finding whose files were all walked and all kept, for `reason`.
+fn all_kept(category: Category, reason: KeptReason) -> Finding {
+    let mut f = Finding::new(category);
+    f.keep(reason, 812, 4096);
+    f.work = Work::Files(Vec::new());
+    f
+}
+
+#[test]
+fn a_category_named_whose_files_all_stay_is_in_the_cleaning_with_its_reason() {
+    let states = [
+        (Category::BrowserCache, KeptReason::Running("Lumen".into())),
+        (Category::Temp, KeptReason::InUse),
+        (Category::Temp, KeptReason::Recent(TEMP_DAYS)),
+        (Category::CrashDumps, KeptReason::Protected),
+        (Category::BuildOutput, KeptReason::Uncommitted),
+    ];
+    for (category, reason) in states {
+        let mut f = all_kept(category, reason.clone());
+        f.notes.push("a fact about it".into());
+        let a = analysis_of(vec![f]);
+        let named = [category];
+        let choice = a.choice(&named, Confidence::High);
+        assert!(choice.categories.is_empty());
+        assert!(a.not_tried(&named, &choice).is_empty());
+        let held = a.held(&named, &choice);
+        assert_eq!(held.len(), 1, "{category:?}: {held:#?}");
+        let c = &held[0];
+        assert_eq!((c.category, c.freed, c.removed), (category, 0, 0));
+        assert_eq!(kept(&c.kept, &reason), (812, 4096));
+        assert_eq!(c.notes, ["a fact about it"]);
+        // It cleaned what it could, so the run does not fail for it.
+        assert!(!c.failed());
+        // Not named, it is not in the cleaning at all.
+        assert!(a.held(&[], &a.default_choice()).is_empty());
+    }
+}
+
+#[test]
+fn only_the_named_categories_that_hold_everything_back_are_held() {
+    let mut runs = Finding::new(Category::Temp);
+    runs.count = 1;
+    runs.bytes = 10;
+    runs.work = Work::Files(Vec::new());
+    let mut rights = Finding::new(Category::WindowsOld);
+    rights.keep(KeptReason::NeedsAdmin, 1, 9000);
+    let a = analysis_of(vec![
+        runs,
+        all_kept(Category::CrashDumps, KeptReason::InUse),
+        all_kept(Category::BrowserCache, KeptReason::Running("Lumen".into())),
+        rights,
+    ]);
+    let named = [
+        Category::Temp,
+        Category::BrowserCache,
+        Category::WindowsOld,
+        Category::CrashDumps,
+    ];
+    let choice = a.choice(&named, Confidence::High);
+    assert_eq!(choice.categories, [Category::Temp]);
+    let held: Vec<Category> = a.held(&named, &choice).iter().map(|c| c.category).collect();
+    assert_eq!(held, [Category::CrashDumps, Category::BrowserCache]);
+    let untried: Vec<Category> = a
+        .not_tried(&named, &choice)
+        .iter()
+        .map(|c| c.category)
+        .collect();
+    assert_eq!(untried, [Category::WindowsOld]);
+    // Asked twice, the same.
+    assert_eq!(a.held(&named, &choice).len(), 2);
+}
+
+#[test]
+fn crash_dumps_named_with_a_filter_that_matches_nothing_keep_their_note() {
+    let root = PathBuf::from(r"C:\Users\me\AppData\Local\CrashDumps");
+    let dump = root.join("quillmark.exe.4120.dmp");
+    let mut f = Finding::new(Category::CrashDumps);
+    f.take_walk(
+        files::Walk {
+            candidates: vec![Candidate {
+                path: dump.clone(),
+                bytes: 700,
+                dir: false,
+                key: dump.display().to_string().to_lowercase(),
+            }],
+            kept: Vec::new(),
+            unsure: Vec::new(),
+        },
+        Rule {
+            min_age: None,
+            extensions: None,
+            probe_in_use: true,
+        },
+    );
+    f.list_dumps(&root, 0);
+    let base = analysis_of(vec![f]);
+    let named = [Category::CrashDumps];
+    for (only, skip) in [
+        (Vec::new(), vec!["fernleaf".to_string()]),
+        (vec![root.join("other.exe.1.dmp")], Vec::new()),
+    ] {
+        let mut a = base.clone();
+        a.narrow_dumps(&only, &skip);
+        let choice = a.choice(&named, Confidence::High);
+        assert!(choice.categories.is_empty());
+        let held = a.held(&named, &choice);
+        assert_eq!(held.len(), 1, "{held:#?}");
+        assert_eq!(kept(&held[0].kept, &KeptReason::LeftOut), (1, 700));
+        assert_eq!(held[0].notes.len(), 1, "{:?}", held[0].notes);
+        assert!(!held[0].failed());
+    }
+}
+
+#[test]
+fn the_plan_names_a_flag_only_where_naming_it_takes_or_tries_something() {
+    let running = all_kept(Category::BrowserCache, KeptReason::Running("Lumen".into()));
+    for named in [false, true] {
+        assert_eq!(
+            running.not_chosen_line(named),
+            "nothing can be cleaned here now: Lumen is running"
+        );
+    }
+    for reason in [
+        KeptReason::InUse,
+        KeptReason::Recent(TEMP_DAYS),
+        KeptReason::Protected,
+        KeptReason::LeftOut,
+    ] {
+        let f = all_kept(Category::Temp, reason.clone());
+        for named in [false, true] {
+            let line = format!("nothing can be cleaned here now: {}", reason.text());
+            assert_eq!(f.not_chosen_line(named), line);
+        }
+    }
+    let mut two = all_kept(Category::CrashDumps, KeptReason::InUse);
+    two.keep(KeptReason::LeftOut, 2, 10);
+    assert_eq!(
+        two.not_chosen_line(true),
+        "nothing can be cleaned here now: in use by a running program, left out as asked"
+    );
+    // Something to take, something that needs rights and something not looked into keep their flag.
+    let mut takes = Finding::new(Category::RecycleBin);
+    takes.count = 3;
+    takes.work = Work::Bin(Vec::new());
+    assert_eq!(takes.not_chosen_line(false), "add --recycle-bin");
+    let mut rights = Finding::new(Category::WindowsOld);
+    rights.keep(KeptReason::NeedsAdmin, 1, 9000);
+    assert_eq!(rights.not_chosen_line(false), "add --windows-old");
+    assert_eq!(rights.not_chosen_line(true), ELEVATE);
+    let mut skipped = Finding::new(Category::BuildOutput);
+    skipped.skipped = true;
+    assert_eq!(skipped.not_chosen_line(false), "add --build-output");
+    let empty = Finding::new(Category::RecycleBin);
+    for named in [false, true] {
+        assert_eq!(empty.not_chosen_line(named), "nothing to clean here now");
+    }
+}
+
+#[test]
+fn a_category_whose_analysis_stopped_is_not_told_as_nothing_to_clean() {
+    let f = stopped(Category::Temp);
+    assert!(f.untried().is_some());
+    assert_eq!(f.not_chosen_line(false), "add --temp");
+    assert_eq!(f.not_chosen_line(true), "could not be tried");
+    assert_ne!(f.held_word(), None);
+    let stays = stays_text(&f.kept).unwrap();
+    assert!(stays.contains("stopped unexpectedly"), "{stays}");
+    assert!(!stays.contains('0'), "{stays}");
+}
+
+#[test]
+fn what_a_running_browser_keeps_reads_as_a_count() {
+    let lumen = |count| Kept {
+        reason: KeptReason::Running("Lumen".into()),
+        count,
+        bytes: 0,
+    };
+    assert_eq!(
+        stays_text(&[lumen(812)]).as_deref(),
+        Some("stays: 812 in use by Lumen")
+    );
+    assert_eq!(
+        stays_text(&[lumen(1)]).as_deref(),
+        Some("stays: 1 in use by Lumen")
+    );
+    assert_eq!(
+        stays_text(&[lumen(0)]).as_deref(),
+        Some("stays: Lumen is running")
+    );
+    let fern = Kept {
+        reason: KeptReason::Running("Fernleaf".into()),
+        count: 3,
+        bytes: 0,
+    };
+    assert_eq!(
+        stays_text(&[lumen(812), fern]).as_deref(),
+        Some("stays: 812 in use by Lumen, 3 in use by Fernleaf")
+    );
+}
+
+#[test]
+fn the_window_row_says_nothing_found_only_when_nothing_is_kept() {
+    assert_eq!(Finding::new(Category::RecycleBin).held_word(), None);
+    let states = [
+        (KeptReason::Running("Lumen".into()), "in use"),
+        (KeptReason::InUse, "in use"),
+        (KeptReason::NeedsAdmin, "needs administrator"),
+        (KeptReason::Protected, "protected"),
+        (KeptReason::Recent(TEMP_DAYS), "too recent"),
+        (KeptReason::RecentlyDeleted(RECYCLE_DAYS), "too recent"),
+        (KeptReason::LeftOut, "left out"),
+        (KeptReason::Failed("could not start".into()), "failed"),
+        (KeptReason::AccessDenied, "kept"),
+    ];
+    for (reason, word) in states {
+        let f = all_kept(Category::Temp, reason.clone());
+        assert_eq!(f.held_word(), Some(word), "{reason:?}");
+    }
+    // Windows.old and the Delivery Optimization cache without rights.
+    for category in [Category::WindowsOld, Category::DeliveryOptimization] {
+        let mut f = Finding::new(category);
+        f.keep(KeptReason::NeedsAdmin, 1, 9000);
+        assert!(!f.actionable());
+        assert_eq!(f.held_word(), Some("needs administrator"));
+    }
+    // What can be done about it comes first, in either order.
+    let mut f = all_kept(Category::Temp, KeptReason::Recent(TEMP_DAYS));
+    f.keep(KeptReason::NeedsAdmin, 1, 200);
+    assert_eq!(f.held_word(), Some("needs administrator"));
+    let mut f = all_kept(Category::Temp, KeptReason::NeedsAdmin);
+    f.keep(KeptReason::InUse, 1, 200);
+    assert_eq!(f.held_word(), Some("needs administrator"));
 }

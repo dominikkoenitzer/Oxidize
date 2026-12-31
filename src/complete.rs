@@ -125,8 +125,12 @@ pub fn processes_in(running: &[Running], dirs: &[PathBuf], own_pid: u32) -> Vec<
 /// named after the package counts, so a sparse package pointing at a
 /// program's folder, or a protected folder, never picks anything.
 pub fn app_processes(running: &[Running], app: &Package, own_pid: u32) -> Vec<Running> {
-    let dirs: Vec<PathBuf> = app
-        .installed_path
+    processes_in(running, &app_dirs(app), own_pid)
+}
+
+/// A Store app's own install folder, when it is named after the package and not protected.
+pub fn app_dirs(app: &Package) -> Vec<PathBuf> {
+    app.installed_path
         .iter()
         .map(PathBuf::from)
         .filter(|d| {
@@ -136,8 +140,7 @@ pub fn app_processes(running: &[Running], app: &Package, own_pid: u32) -> Vec<Ru
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.to_lowercase().starts_with(&app.name.to_lowercase()))
         })
-        .collect();
-    processes_in(running, &dirs, own_pid)
+        .collect()
 }
 
 /// The processes a confirmed removal may end: those running from the
@@ -224,6 +227,8 @@ pub fn vendor_step(
         .install_location
         .clone()
         .or_else(|| scanner::recorded_install_folder(program));
+    let asked =
+        scanner::looked_into(target).is_some_and(|dir| scanner::is_asked_about(dir, footprint));
     let has_folder = match recorded.as_deref() {
         Some(loc) => {
             // One that may hold a person's files stays until it is asked about.
@@ -233,9 +238,8 @@ pub fn vendor_step(
         }
         None => high_dirs.next().is_some(),
     };
-    if !has_folder {
-        let asked = scanner::own_install_folder(target)
-            .is_some_and(|own| scanner::is_asked_about(own, footprint));
+    // Another folder that goes says nothing of the program's own that would stay.
+    if !has_folder || asked {
         return run(if asked {
             "its folder is asked about and may stay"
         } else {
@@ -292,7 +296,7 @@ pub fn not_there(
     }
     let homes = homes(program, target, plan);
     // The icon can show that it stands elsewhere, in an entry that is out of date.
-    let icon = icon_folder(program, target).filter(|dir| !in_installer_cache(dir));
+    let icon = icon_folder(program, target).filter(|dir| !scanner::in_installer_cache(dir));
     if homes.iter().chain(&icon).any(|dir| there(dir)) {
         return None;
     }
@@ -305,6 +309,19 @@ pub fn not_there_line(dir: &Path) -> String {
         "Its folder, {}, is not there. If you moved it, its settings and data may still go.",
         dir.display()
     )
+}
+
+/// What is said before the program's own uninstaller runs in a folder that may hold a person's files. No backup covers what it deletes.
+pub fn own_files_line(target: &ScanTarget, plan: &UninstallPlan) -> Option<String> {
+    if plan.argv.is_empty() {
+        return None;
+    }
+    let (dir, file) = scanner::may_hold_own_files(target)?;
+    let such = file.map(|f| format!(", such as {f}")).unwrap_or_default();
+    Some(format!(
+        "{} may hold files of your own{such}. The program's own uninstaller may delete them, and a backup does not cover that. Move them first if you want to keep them.",
+        dir.display()
+    ))
 }
 
 /// An uninstaller that runs without asking: the plan carries the unattended
@@ -971,22 +988,6 @@ fn icon_folder(program: &Program, target: &ScanTarget) -> Option<PathBuf> {
     (!foreign).then(|| dir.to_path_buf())
 }
 
-/// Is this where installers keep their own files? It says nothing of where the program is.
-fn in_installer_cache(dir: &Path) -> bool {
-    let names: Vec<String> = dir
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-        .collect();
-    names.iter().any(|n| {
-        matches!(
-            n.as_str(),
-            "package cache" | "installshield installation information"
-        )
-    }) || names
-        .windows(2)
-        .any(|two| matches!(two[0].as_str(), "microsoft" | "windows") && two[1] == "installer")
-}
-
 /// The folders the program itself is in, as its entry and its uninstall command name them; never one that holds other programs.
 fn homes(program: &Program, target: &ScanTarget, plan: &UninstallPlan) -> Vec<PathBuf> {
     let recorded = scanner::recorded_install_folder(program);
@@ -1009,7 +1010,7 @@ fn homes(program: &Program, target: &ScanTarget, plan: &UninstallPlan) -> Vec<Pa
         .into_iter()
         .chain(told)
         .filter(|dir| {
-            dir.is_absolute() && !scanner::is_kept_folder(dir) && !in_installer_cache(dir)
+            dir.is_absolute() && !scanner::is_kept_folder(dir) && !scanner::in_installer_cache(dir)
         })
         .collect()
 }
@@ -3507,6 +3508,26 @@ mod tests {
         ));
         // Also when only the vendor's folder around it is listed.
         assert!(step(asked(&base.to_string_lossy())).runs());
+    }
+
+    #[test]
+    fn a_folder_no_entry_records_with_a_persons_files_keeps_the_uninstaller() {
+        let mut p = program(Hive::CurrentUser);
+        p.install_location = None;
+        let own = std::env::temp_dir()
+            .join("oxidize_no_such_folder")
+            .join("ExamplePlayer");
+        let mut t = target();
+        t.install_location = None;
+        t.home = Some(own.clone());
+        // Its settings go, which says nothing of the folder that stays.
+        let settings = dir(r"D:\Settings\ExamplePlayer", Confidence::High);
+        let step = |item: Leftover| {
+            let items = [settings.clone(), item];
+            vendor_step(&p, &plan(false), &t, &items, &machine())
+        };
+        assert!(step(asked(&own.to_string_lossy())).runs());
+        assert!(!step(dir(&own.to_string_lossy(), Confidence::High)).runs());
     }
 
     #[test]

@@ -339,20 +339,36 @@ impl Again {
 
 /// Is there something in the folder that nobody vouches for and the list did not name? Looked at now, right before the folder goes.
 fn holds_something_new(item: &Leftover, seen: &Seen) -> bool {
-    let (Some(shown), Some(target)) = (&item.held, &seen.target) else {
+    let Some(shown) = &item.held else {
         return false;
     };
-    let mut target = target.clone();
+    // A folder nobody knows has no program.
+    let nobodys = || shown.looked.as_deref().map(named_as_its_folder);
+    let Some(mut target) = seen.target.clone().or_else(nobodys) else {
+        return false;
+    };
     target.look = OnceLock::new();
     let mut names: BTreeSet<String> = shown
         .vendor_dirs
         .iter()
         .flat_map(|dir| vendor_folder_strangers(dir, &target))
         .collect();
+    let mut tools = BTreeSet::new();
     if shown.install {
-        names.extend(install_look(&target).names());
+        let look = install_look(&target);
+        names.extend(look.names());
+        tools.extend(
+            looked_into(&target)
+                .iter()
+                .flat_map(|dir| look.tools_in(dir)),
+        );
     }
-    !names.is_subset(&shown.names)
+    if let Some(dir) = &shown.looked {
+        let look = sure_look(dir, &target);
+        names.extend(look.names());
+        tools.extend(look.tools_in(dir));
+    }
+    !names.is_subset(&shown.names) || !tools.is_subset(&shown.own_files)
 }
 
 #[cfg(test)]
@@ -594,6 +610,34 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_found_by_name_that_got_a_persons_file_since_stays() {
+        let base = crate::backup::TestDir::new("oxidize_again_by_name");
+        let glide = base.join("Glide");
+        fs::create_dir_all(&glide).unwrap();
+        fs::write(glide.join("Corvane Glide.exe"), "x").unwrap();
+        let mut target = glide_target();
+        target.registry = None;
+        target.install_location = None;
+        let mut item = folder(&glide.to_string_lossy());
+        item.held = Some(Arc::new(Held {
+            looked: Some(glide.clone()),
+            ..Held::default()
+        }));
+        let then = installed(&[], &[]);
+        item.seen = Some(Arc::new(Seen::of_scan(&target, then.clone())));
+        let items = [item];
+        let again = Again::new(&items, &|| Ok(then.clone())).unwrap();
+        assert!(!again.changed(&items[0]));
+        // A program of another name that came since, too.
+        fs::write(glide.join("mytool.exe"), "x").unwrap();
+        assert!(again.changed(&items[0]));
+        fs::remove_file(glide.join("mytool.exe")).unwrap();
+        assert!(!again.changed(&items[0]));
+        fs::write(glide.join("plan.odt"), "x").unwrap();
+        assert!(again.changed(&items[0]));
+    }
+
+    #[test]
     fn a_folder_that_got_something_new_stays() {
         let base = crate::backup::TestDir::new("oxidize_again_content");
         let vendor = base.join("Corvane");
@@ -604,8 +648,10 @@ mod tests {
         let mut item = folder(&vendor.to_string_lossy());
         item.held = Some(Arc::new(Held {
             names: vendor_folder_strangers(&vendor, &target),
+            own_files: BTreeSet::new(),
             vendor_dirs: vec![vendor.clone()],
             install: true,
+            looked: None,
         }));
         let then = installed(&[], &[]);
         item.seen = Some(Arc::new(Seen::of_scan(&target, then.clone())));

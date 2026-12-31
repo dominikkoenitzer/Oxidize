@@ -88,6 +88,16 @@ pub fn wait_limit(
     (!attended).then_some(wait)
 }
 
+/// How long a program gets to leave the list once its uninstaller is done: up to `wait` by the rule above, else two minutes.
+pub fn leave_wait(
+    unattended: bool,
+    yes: bool,
+    json: bool,
+    wait: std::time::Duration,
+) -> std::time::Duration {
+    wait_limit(unattended, yes, json, wait).unwrap_or(std::time::Duration::from_secs(120))
+}
+
 /// The protected list's stop a dry run names: only for an uninstaller the run would start, and only when its file starts, since the run says that first.
 pub(crate) fn dry_run_stop<S>(
     starts: bool,
@@ -360,6 +370,33 @@ mod tests {
         let start = &window[window.find("fn start_uninstall(").unwrap()..];
         let start = &start[..start.find("uninstall::start(").unwrap()];
         assert!(start.contains("uninstall::wait_limit(plan.unattended, false, false"));
+    }
+
+    #[test]
+    fn a_program_gets_as_long_to_leave_the_list_with_keep_as_without() {
+        let wait = std::time::Duration::from_secs(60);
+        let two_minutes = std::time::Duration::from_secs(120);
+        assert_eq!(leave_wait(false, false, false, wait), two_minutes);
+        for (unattended, yes, json) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert_eq!(leave_wait(unattended, yes, json, wait), wait);
+        }
+        // The command line's run and its --keep run both wait by this rule.
+        let commands = include_str!("../commands.rs");
+        let commands = commands.split("#[cfg(test)]").next().unwrap();
+        let rule = "uninstall::leave_wait(plan.unattended, g.yes, g.json, complete::VENDOR_WAIT)";
+        assert_eq!(commands.matches(rule).count(), 2);
+        let keep = &commands[commands.find("fn run_uninstall_keep(").unwrap()..];
+        let keep = &keep[..keep.find("\nfn ").unwrap()];
+        let waited = keep
+            .split("uninstall::wait_for_completion(")
+            .nth(1)
+            .unwrap();
+        assert!(waited.starts_with("program, plan, wait,"), "{waited}");
+        assert!(!keep.contains("Duration::from_secs("), "{keep}");
     }
 
     #[test]

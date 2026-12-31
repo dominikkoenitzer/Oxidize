@@ -171,8 +171,10 @@ fn row(ui: &mut egui::Ui, t: &Tint, f: &TraceFinding) {
             let font = egui::TextStyle::Body.resolve(ui.style());
             let text = if active {
                 amount(f)
-            } else {
+            } else if f.kept.is_empty() {
                 "nothing found".to_string()
+            } else {
+                "kept".to_string()
             };
             cell_text(ui.painter(), cell, &text, font, strong, egui::Align::Max);
         });
@@ -205,6 +207,26 @@ fn amount(f: &TraceFinding) -> String {
     }
 }
 
+/// What a finished clearing did to a trace: its amount only where something went.
+pub fn result_text(f: &TraceFinding) -> String {
+    if f.went() {
+        amount(f)
+    } else {
+        nothing_text(f).to_string()
+    }
+}
+
+/// A trace nothing went from: one whose clearing failed, one with something that stays, or one with nothing to do.
+pub fn nothing_text(f: &TraceFinding) -> &'static str {
+    if f.actionable() || f.failed() {
+        "not cleared"
+    } else if !f.kept.is_empty() {
+        "kept"
+    } else {
+        "nothing found"
+    }
+}
+
 fn show_results(ui: &mut egui::Ui, t: &Tint, results: &[TraceFinding]) {
     let (count, bytes) = traces::total(results);
     ui.label(
@@ -220,7 +242,7 @@ fn show_results(ui: &mut egui::Ui, t: &Tint, results: &[TraceFinding]) {
         .iter()
         .filter(|f| f.actionable() || !f.kept.is_empty())
     {
-        ui.label(RichText::new(format!("{}: {}", f.trace.title(), amount(f))).color(t.text));
+        ui.label(RichText::new(format!("{}: {}", f.trace.title(), result_text(f))).color(t.text));
         for note in &f.notes {
             ui.label(RichText::new(note).small().color(t.weak));
         }
@@ -256,6 +278,52 @@ mod tests {
             "3.0 MB"
         );
         assert_eq!(amount(&finding(Trace::Clipboard, 0, 0, false)), "some");
+    }
+
+    #[test]
+    fn a_result_names_an_amount_only_where_something_went() {
+        let mut kept = finding(Trace::Thumbnails, 0, 0, false);
+        kept.kept.push(clean::Kept {
+            reason: clean::KeptReason::Protected,
+            count: 2,
+            bytes: 4096,
+        });
+        assert_eq!(result_text(&kept), "kept");
+        let mut unread = finding(Trace::RecentItems, 0, 0, true);
+        unread.kept.push(clean::Kept {
+            reason: clean::KeptReason::Unreadable,
+            count: 0,
+            bytes: 0,
+        });
+        assert_eq!(result_text(&unread), "kept");
+        assert_eq!(
+            result_text(&finding(Trace::Thumbnails, 0, 3 << 20, false)),
+            "3.0 MB"
+        );
+        assert_eq!(
+            result_text(&finding(Trace::RunHistory, 0, 0, true)),
+            "nothing found"
+        );
+        assert_eq!(result_text(&finding(Trace::Clipboard, 0, 0, false)), "some");
+        let mut refused = finding(Trace::Clipboard, 0, 0, false);
+        refused.kept.push(clean::Kept {
+            reason: clean::KeptReason::Failed("access is denied".to_string()),
+            count: 0,
+            bytes: 0,
+        });
+        assert_eq!(result_text(&refused), "not cleared");
+        // A list that held only its bookkeeping values went too.
+        assert_eq!(
+            result_text(&finding(Trace::LaunchCounts, 0, 72, true)),
+            "0 programs, 72 B"
+        );
+        let mut held = finding(Trace::RecentItems, 0, 0, true);
+        held.kept.push(clean::Kept {
+            reason: clean::KeptReason::InUse,
+            count: 2,
+            bytes: 200,
+        });
+        assert_eq!(result_text(&held), "not cleared");
     }
 
     #[test]

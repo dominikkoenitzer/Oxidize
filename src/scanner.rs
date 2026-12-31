@@ -489,9 +489,15 @@ fn build_target_from(
     target.registry = Some(own.clone());
     target.version = program.display_version.clone();
     target.install_date = program.install_date.clone();
-    target.entry_folders = recorded_files(program)
+    let recorded = recorded_files(program);
+    let folder_of = |f: &PathBuf| f.parent().map(Path::to_path_buf);
+    target.entry_folders = recorded.iter().filter_map(folder_of).collect();
+    let is_program = |f: &&PathBuf| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"));
+    target.program_folders = recorded
         .iter()
-        .filter_map(|f| f.parent().map(Path::to_path_buf))
+        .filter(is_program)
+        .filter_map(folder_of)
+        .chain(install_location.clone())
         .collect();
     // The program its icon is taken from, when that lies in the install folder.
     target.entry_folders.extend(
@@ -544,8 +550,139 @@ fn build_target_from(
             }
         }
     }
+    let stands = |dir: &Path| !system::is_missing(dir);
+    if !target.install_location.as_deref().is_some_and(stands) {
+        target.home = standing_folder(program, &target, snap.roots());
+    }
     as_it_is_now(&mut target);
     target
+}
+
+/// The folder the program stands in, own or not: as its entry records it, else where its uninstaller or its icon lies, else the one that has its name where programs are installed. A recorded folder that is gone counts as none, and so does one of Windows, of the installers or of all programs.
+fn standing_folder(program: &Program, target: &ScanTarget, roots: &[PathBuf]) -> Option<PathBuf> {
+    let persons = system::persons_folders();
+    let place = |dir: &Path| {
+        !system::is_missing(dir)
+            && (!is_protected_path_in(dir, roots) || persons_place(dir, &persons))
+    };
+    let recorded = recorded_install_folder(program);
+    if let Some(dir) = recorded.as_ref().filter(|dir| place(dir)) {
+        return Some(dir.clone());
+    }
+    let commands = [&program.uninstall_string, &program.quiet_uninstall_string];
+    let uninstallers = commands
+        .into_iter()
+        .filter_map(|c| own_uninstaller(c.as_deref()?, &target.other_installs));
+    // Beside a recorded folder the icon may be one a launcher keeps.
+    let icon = program
+        .display_icon
+        .as_deref()
+        .filter(|_| recorded.is_none())
+        .map(icon_file)
+        .filter(|f| !is_foreign_file(f, &target.other_installs));
+    let told = uninstallers
+        .chain(icon)
+        .filter_map(|f| f.parent().map(Path::to_path_buf))
+        .find(|dir| !path_within_shared_dir(dir) && !in_installer_cache(dir) && place(dir));
+    let Some(told) = told else {
+        let named = named_folders(target, roots);
+        // Of more than one the uninstaller may take any, so the one that holds something is told.
+        let holds = |dir: &&PathBuf| sure_look(dir, target).reason().is_some();
+        let first = named.first();
+        let told = first.filter(|_| named.len() == 1);
+        return told.or_else(|| named.iter().find(holds)).or(first).cloned();
+    };
+    // An uninstaller in a folder of its own below the program's.
+    let named = told
+        .ancestors()
+        .take_while(|dir| !is_protected_path_in(dir, roots))
+        .filter(|dir| has_the_name(dir, target))
+        .last()
+        .map(Path::to_path_buf);
+    Some(named.unwrap_or(told))
+}
+
+fn has_the_name(dir: &Path, target: &ScanTarget) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| is_exact_with_version(n, target))
+}
+
+/// The folders with the program's exact name where programs are installed, or below the publisher's there. Windows Installer entries often name no folder at all.
+fn named_folders(target: &ScanTarget, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let desktop = |var| env_dir(var).map(|p| p.join("Desktop"));
+    let data: Vec<PathBuf> = [
+        env_dir("ProgramData"),
+        env_dir("APPDATA"),
+        env_dir("LOCALAPPDATA"),
+        desktop("USERPROFILE"),
+        desktop("PUBLIC"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let menus = start_menu_roots();
+    let below = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect()
+    };
+    let anothers = |dir: &Path| {
+        let key = norm_path_key(dir);
+        let mut others = target.other_installs.iter();
+        others.any(|o| holds_install(&key, &norm_path_key(o)))
+    };
+    let own = |dir: &PathBuf| has_the_name(dir, target) && !anothers(dir);
+    roots
+        .iter()
+        .filter(|r| !data.contains(r) && !menus.iter().any(|m| system::path_under(r, m)))
+        .flat_map(|root| below(root))
+        .flat_map(|dir| {
+            let leaf = dir.file_name().and_then(|n| n.to_str());
+            if own(&dir) {
+                vec![dir]
+            } else if leaf.is_some_and(|n| matches_publisher(n, target)) {
+                below(&dir).into_iter().filter(own).collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
+}
+
+/// Is this where installers keep their own files? It says nothing of where the program is.
+pub(crate) fn in_installer_cache(dir: &Path) -> bool {
+    let names: Vec<String> = dir
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    names.iter().any(|n| {
+        matches!(
+            n.as_str(),
+            "package cache" | "installshield installation information"
+        )
+    }) || names
+        .windows(2)
+        .any(|two| matches!(two[0].as_str(), "microsoft" | "windows") && two[1] == "installer")
+}
+
+/// Is `dir` one of the folders a person keeps files in, inside one, or the profile right around them?
+fn persons_place(dir: &Path, persons: &[PathBuf]) -> bool {
+    let key = norm_path_key(dir);
+    let around = |p: &PathBuf| p.parent().is_some_and(|up| norm_path_key(up) == key);
+    within_any(dir, persons) || persons.iter().any(around)
+}
+
+/// The folder to look into for what may be a person's.
+pub fn looked_into(target: &ScanTarget) -> Option<&Path> {
+    target
+        .home
+        .as_deref()
+        .or(target.install_location.as_deref())
 }
 
 /// Look into the vendor's folders the target counts as the program's: one that holds something nobody vouches for is asked about from now on, and nothing is proven by lying in it. An answer never turns back.
@@ -1074,8 +1211,10 @@ fn vendor_folder_grade(
     };
     let held = Held {
         names,
+        own_files: BTreeSet::new(),
         vendor_dirs: vec![dir.to_path_buf()],
         install: false,
+        looked: None,
     };
     (conf, reason, Arc::new(held))
 }
@@ -1130,16 +1269,21 @@ fn install_look(target: &ScanTarget) -> Arc<content::InstallLook> {
     target
         .look
         .get_or_init(|| {
-            let Some(loc) = target.install_location.as_deref() else {
+            let Some(loc) = looked_into(target) else {
                 return Arc::default();
             };
             let earlier = target.first_look.get();
-            let look = look_into(
+            let look = look_at(
                 loc,
                 target,
                 earlier,
                 &system::persons_folders(),
                 LOOK_ENTRIES,
+                if target.home.is_none() {
+                    LookFor::NotShipped
+                } else {
+                    LookFor::NotShippedOrTold
+                },
             );
             let look = match earlier {
                 Some(earlier) => look.with_earlier(earlier),
@@ -1164,6 +1308,71 @@ fn look_into(
     persons: &[PathBuf],
     most: usize,
 ) -> content::InstallLook {
+    look_at(loc, target, earlier, persons, most, LookFor::NotShipped)
+}
+
+/// The look into a folder that counts as sure without being the recorded one.
+fn sure_look(dir: &Path, target: &ScanTarget) -> content::InstallLook {
+    let persons = system::persons_folders();
+    let data = crate::documents::in_data_folder(dir)
+        && !is_installed_for_one_account(dir)
+        && !stood_in(dir, target);
+    let what = if data {
+        LookFor::ClearlyPersons
+    } else {
+        LookFor::NotShippedOrTold
+    };
+    look_at(dir, target, None, &persons, LOOK_ENTRIES, what)
+}
+
+/// What a look counts as a person's.
+#[derive(Clone, Copy, PartialEq)]
+enum LookFor {
+    /// In the folder the entry records: all that was not shipped.
+    NotShipped,
+    /// In another folder of the program: the same, but a program in it is only told.
+    NotShippedOrTold,
+    /// Where programs keep their data: only what is clearly a person's, unless the program turns out to stand there.
+    ClearlyPersons,
+}
+
+/// Is the program known to stand in `dir`, or to have stood there: did its entry name a program in it, or an earlier look see one?
+fn stood_in(dir: &Path, target: &ScanTarget) -> bool {
+    let key = norm_path_key(dir);
+    let recorded = target.program_folders.iter().chain(&target.home);
+    if recorded
+        .into_iter()
+        .any(|f| holds_install(&key, &norm_path_key(f)))
+    {
+        return true;
+    }
+    let known = target.known.lock().unwrap_or_else(|e| e.into_inner());
+    known
+        .keys()
+        .any(|f| dir_contains(&key, f) && is_main_program(f, target))
+}
+
+/// Is the file at `path` the program itself, by its name, and no installer kept in a cache?
+fn is_main_program(path: &str, target: &ScanTarget) -> bool {
+    let mut parts = path.rsplit('\\');
+    let name = parts.next().unwrap_or_default();
+    let Some(stem) = name.to_lowercase().strip_suffix(".exe").map(str::to_string) else {
+        return false;
+    };
+    !content::is_helper(name)
+        && (target.exe_names.contains(&name.to_lowercase()) || is_exact_with_version(&stem, target))
+        && !parts.any(content::made_anew)
+}
+
+/// [`look_into`]; `what` says what counts. What another program's folder below holds is not looked at.
+fn look_at(
+    loc: &Path,
+    target: &ScanTarget,
+    earlier: Option<&content::InstallLook>,
+    persons: &[PathBuf],
+    most: usize,
+    what: LookFor,
+) -> content::InstallLook {
     let open = |why: &str| content::InstallLook {
         stays_open: Some(why.to_string()),
         ..content::InstallLook::default()
@@ -1171,29 +1380,49 @@ fn look_into(
     if !loc.is_dir() {
         return content::InstallLook::default();
     }
-    if within_any(loc, persons) {
+    if persons_place(loc, persons) {
         return open("the install folder lies among your own files");
     }
+    let key = norm_path_key(loc);
+    let others: Vec<String> = target
+        .other_installs
+        .iter()
+        .map(|o| norm_path_key(o))
+        .filter(|o| dir_contains(&key, o))
+        .collect();
     let mut files = Vec::new();
     let mut folders = Vec::new();
     let mut seen = 0;
     let mut stack = vec![(loc.to_path_buf(), String::new())];
-    while let Some((dir, above)) = stack.pop() {
-        let unread = || open("the install folder holds something that cannot be read");
+    // What a look into data misses the removal still keeps: it reads each file before one goes.
+    let skips = what == LookFor::ClearlyPersons;
+    'all: while let Some((dir, above)) = stack.pop() {
+        let unread = || open("the folder holds something that cannot be read");
         let Ok(entries) = fs::read_dir(&dir) else {
+            if skips {
+                continue;
+            }
             return unread();
         };
         for entry in entries {
             seen += 1;
-            if seen > most {
-                return open("the install folder holds too many files to look through");
+            if seen > most && skips {
+                break 'all;
             }
-            let Ok(entry) = entry else { return unread() };
-            let Ok(ft) = entry.file_type() else {
+            if seen > most {
+                return open("the folder holds too many files to look through");
+            }
+            let Ok((entry, ft)) = entry.and_then(|e| e.file_type().map(|ft| (e, ft))) else {
+                if skips {
+                    continue;
+                }
                 return unread();
             };
             let path = format!("{above}{}", entry.file_name().to_string_lossy());
             if ft.is_dir() {
+                if !others.is_empty() && others.contains(&norm_path_key(&entry.path())) {
+                    continue;
+                }
                 stack.push((entry.path(), format!("{path}\\")));
                 folders.push(path);
             } else if ft.is_file() {
@@ -1207,15 +1436,48 @@ fn look_into(
             }
         }
     }
+    if skips && !files.iter().any(|f| is_main_program(&f.path, target)) {
+        return content::clearly_a_persons(&files);
+    }
     let own = own_folders_below(loc, target, &folders);
     let named = |stem: &str| is_exact_with_version(stem, target);
-    let none = content::Shipped::new();
-    let shipped = earlier.map_or(&none, |e| &e.shipped);
+    let mut shipped = earlier.map(|e| e.shipped.clone()).unwrap_or_default();
+    let whole = |path: &str| format!("{key}\\{}", path.to_lowercase());
+    let known = || target.known.lock().unwrap_or_else(|e| e.into_inner());
+    if !known().is_empty() {
+        let known = known();
+        for f in &files {
+            if let Some(as_was) = known.get(&whole(&f.path)) {
+                shipped.entry(f.path.clone()).or_insert(*as_was);
+            }
+        }
+    }
     let installed_on = |at: std::time::SystemTime| {
         let day = chrono::DateTime::<chrono::Local>::from(at).format("%Y-%m-%d");
         target.install_date.as_deref() == Some(day.to_string().as_str())
     };
-    content::persons_files(&files, &own, named, installed_on, shipped)
+    let is_own = |name: &str| is_a_program_of(name, target);
+    let recorded = what == LookFor::NotShipped;
+    let whose = |path: &str| content::whose_program(path, is_own);
+    let look = content::persons_files(&files, &own, named, installed_on, whose, recorded, &shipped);
+    known().extend(look.shipped.iter().map(|(path, was)| (whole(path), *was)));
+    if recorded {
+        look
+    } else {
+        content::with_programs_told(look, &files, is_own)
+    }
+}
+
+/// Does the file name `name` of a program say that it is `target`'s: its entry names it, or a word of the program's or the maker's name is in it?
+fn is_a_program_of(name: &str, target: &ScanTarget) -> bool {
+    let name = name.to_lowercase();
+    let makers = target.publisher_tokens.iter();
+    let makers = makers.filter(|w| !BRAND_STOP.contains(&w.as_str()));
+    let words = target.name_tokens.iter().chain(makers);
+    target.exe_names.contains(&name)
+        || words
+            .filter(|w| w.chars().count() > 2)
+            .any(|w| name.contains(w.as_str()))
 }
 
 /// The folders below the install folder that the program's entry names, itself among them as "": where the uninstaller and the icon lie, and the folders of its versions.
@@ -1245,7 +1507,12 @@ fn own_folders_below(loc: &Path, target: &ScanTarget, folders: &[String]) -> BTr
 
 /// An install folder that may hold a person's files is asked about, and so is each folder that holds it, whatever found them.
 fn ask_about_install_folder(items: &mut [Leftover], target: &ScanTarget) {
-    let Some(loc) = target.install_location.as_deref().map(norm_path_key) else {
+    ask_about_standing_folder(items, target);
+    ask_about_each_folder(items, target);
+}
+
+fn ask_about_standing_folder(items: &mut [Leftover], target: &ScanTarget) {
+    let Some(loc) = looked_into(target).map(norm_path_key) else {
         return;
     };
     let mut around = items
@@ -1258,18 +1525,97 @@ fn ask_about_install_folder(items: &mut [Leftover], target: &ScanTarget) {
         return;
     }
     let look = install_look(target);
+    let own_files: BTreeSet<PathBuf> = looked_into(target)
+        .map(|dir| look.files_in(dir).chain(look.tools_in(dir)).collect())
+        .unwrap_or_default();
     for (key, item) in around {
         let asked = item.held.as_ref().is_some_and(|h| h.asks());
         let mut held = item.held.as_deref().cloned().unwrap_or_default();
         held.names.extend(look.names());
+        held.own_files.extend(own_files.iter().cloned());
         held.install = true;
         item.held = Some(Arc::new(held));
-        let Some(why) = look.reason() else { continue };
-        if item.confidence == Confidence::High || (key == loc && !asked) {
-            item.confidence = item.confidence.max(Confidence::Medium);
-            item.reason = why;
+        match look.reason() {
+            Some(why) if key == loc && !asked => {
+                item.confidence = item.confidence.max(Confidence::Medium);
+                item.reason = why;
+            }
+            Some(why) if key != loc && item.confidence == Confidence::High => {
+                item.confidence = Confidence::Medium;
+                item.reason = why;
+            }
+            _ if key == loc => {
+                (item.confidence, item.reason) =
+                    look.told(item.confidence, std::mem::take(&mut item.reason));
+            }
+            _ => {}
         }
     }
+}
+
+/// Whatever found a folder, it is listed only after a look inside. A sure one with anything in it that may be a person's is asked about, and of one that waits for a yes already the reason names it too. Where a program only keeps its data just what is clearly a person's counts.
+fn ask_about_each_folder(items: &mut [Leftover], target: &ScanTarget) {
+    let standing = looked_into(target).map(norm_path_key);
+    for item in items
+        .iter_mut()
+        .filter(|l| l.kind == LeftoverKind::Directory)
+    {
+        let dir = PathBuf::from(&item.path);
+        let mut held = item.held.as_deref().cloned().unwrap_or_default();
+        // Looked into already in this scan.
+        if held.looked.as_ref() == Some(&dir) || standing == Some(norm_path_key(&dir)) {
+            continue;
+        }
+        let look = sure_look(&dir, target);
+        look_told(&mut held, &look, dir);
+        item.held = Some(Arc::new(held));
+        (item.confidence, item.reason) =
+            look.told(item.confidence, std::mem::take(&mut item.reason));
+    }
+}
+
+/// Keep in `held` what `look` found in `dir`.
+fn look_told(held: &mut Held, look: &content::InstallLook, dir: PathBuf) {
+    held.names.extend(look.names());
+    held.own_files
+        .extend(look.files_in(&dir).chain(look.tools_in(&dir)));
+    held.looked = Some(dir);
+}
+
+/// A folder no installed program claims, looked into like one a scan finds: its grade, its reason and what it holds. `target` is the removed program it is taken for.
+pub(crate) fn look_into_unclaimed(
+    dir: &Path,
+    target: Option<&ScanTarget>,
+    conf: Confidence,
+    reason: String,
+) -> (Confidence, String, Arc<Held>) {
+    let look = match target {
+        Some(target) => sure_look(dir, target),
+        None => sure_look(dir, &named_as_its_folder(dir)),
+    };
+    let mut held = Held::default();
+    look_told(&mut held, &look, dir.to_path_buf());
+    let (conf, reason) = look.told(conf, reason);
+    (conf, reason, Arc::new(held))
+}
+
+/// The program a folder nobody knows is taken for: one of the folder's name.
+fn named_as_its_folder(dir: &Path) -> ScanTarget {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    name_target(&name, None)
+}
+
+/// Does `dir` lie in `AppData\Local\Programs` of any account? Programs are installed there, it is no place for their data.
+fn is_installed_for_one_account(dir: &Path) -> bool {
+    let parts: Vec<String> = dir
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    parts
+        .windows(3)
+        .any(|p| p == ["appdata", "local", "programs"])
+        || env_dir("LOCALAPPDATA")
+            .is_some_and(|local| system::path_under(dir, &local.join("Programs")))
 }
 
 /// Is the recorded install folder the program's own? Its path has to be
@@ -1541,6 +1887,29 @@ pub(crate) fn is_link(arg: &str) -> bool {
     })
 }
 
+/// The program an uninstall command starts; none when it hands a link to a client.
+fn command_exe(command: &str) -> Option<PathBuf> {
+    let argv = util::split_command_line(&util::expand_env_vars(command));
+    if argv.iter().skip(1).any(|a| is_link(a)) {
+        return None;
+    }
+    let exe = argv.first()?;
+    Some(PathBuf::from(exe.trim().trim_matches('"')))
+}
+
+/// Is the file Windows' own, a host's or another program's, so that it says nothing of this one?
+fn is_foreign_file(p: &Path, other_installs: &[PathBuf]) -> bool {
+    !p.is_absolute()
+        || system::in_windows_dir(p)
+        || util::file_basename_lower(&p.to_string_lossy()).is_some_and(|b| host_exe(&b))
+        || other_installs.iter().any(|o| system::path_under(p, o))
+}
+
+/// The uninstaller of `command`, when it is the program's own.
+fn own_uninstaller(command: &str, other_installs: &[PathBuf]) -> Option<PathBuf> {
+    command_exe(command).filter(|exe| !is_foreign_file(exe, other_installs))
+}
+
 /// The executables the program owns, by file name: its icon's and its
 /// uninstaller's, as long as they sit in its own folder. Ownership comes from
 /// where a file is, not from being named in the uninstall entry. A Steam game
@@ -1562,21 +1931,10 @@ fn own_exe_names(
         let without_index = icon.split(',').next().unwrap_or(icon);
         as_path(&util::expand_env_vars(without_index))
     });
-    let argv = program
-        .uninstall_string
-        .as_deref()
-        .map(|us| util::split_command_line(&util::expand_env_vars(us)))
-        .unwrap_or_default();
-    let hands_over = argv.iter().skip(1).any(|a| is_link(a));
-    let uninstaller = argv.first().map(|s| as_path(s)).filter(|_| !hands_over);
+    let uninstaller = program.uninstall_string.as_deref().and_then(command_exe);
 
     let base_of = |p: &Path| util::file_basename_lower(&p.to_string_lossy());
-    let foreign = |p: &Path| {
-        !p.is_absolute()
-            || system::in_windows_dir(p)
-            || base_of(p).is_some_and(|b| host_exe(&b))
-            || other_installs.iter().any(|o| system::path_under(p, o))
-    };
+    let foreign = |p: &Path| is_foreign_file(p, other_installs);
     let home: Option<PathBuf> = match install_location {
         Some(loc) => Some(loc.to_path_buf()),
         None => uninstaller
@@ -1749,7 +2107,10 @@ pub fn name_target(name: &str, publisher: Option<&str>) -> ScanTarget {
         version: None,
         install_date: None,
         entry_folders: Vec::new(),
+        program_folders: Vec::new(),
+        home: None,
         first_look: Arc::default(),
+        known: Arc::default(),
         look: OnceLock::new(),
         shorter_namesakes: Vec::new(),
         name_in_use: false,
@@ -3649,6 +4010,22 @@ pub fn own_install_folder(target: &ScanTarget) -> Option<&Path> {
     let leaf = loc.file_name()?.to_str()?;
     let vendors = matches_publisher(leaf, target) && !is_exact_product(leaf, target);
     (!vendors && install_folder_named(loc, target)).then_some(loc)
+}
+
+/// The folder the program stands in, when it may hold a person's files, and what of them to name: the one changed last and how many more. Also a folder that is not the program's own: its uninstaller runs there all the same. Seen before anything ran, as the target was built.
+pub fn may_hold_own_files(target: &ScanTarget) -> Option<(PathBuf, Option<String>)> {
+    let dir = looked_into(target)?;
+    let look = install_look(target);
+    look.reason()?;
+    Some((dir.to_path_buf(), look.named()))
+}
+
+/// Each file [`may_hold_own_files`] speaks of, by whole path.
+pub fn own_files_in(target: &ScanTarget) -> Vec<PathBuf> {
+    let Some(dir) = looked_into(target) else {
+        return Vec::new();
+    };
+    install_look(target).files_in(dir).collect()
 }
 
 /// Does the recorded install folder's name carry the program's whole name?
@@ -7647,6 +8024,7 @@ mod tests {
         // A target that never saw the program there knows nothing as shipped.
         let mut late = q.target.clone();
         late.first_look = Arc::default();
+        late.known = Arc::default();
         as_it_is_now(&mut late);
         assert!(install_look(&late).reason().is_some());
 
@@ -7658,6 +8036,529 @@ mod tests {
         // The first look holds even when the file is gone since.
         fs::remove_file(q.path(r"My Projects\drawing.qmk")).unwrap();
         assert_eq!(q.install_folder().0, Confidence::Medium);
+    }
+
+    /// Quillmark by Example Studio for all users, with no install folder in its entry.
+    fn no_folder_recorded(q: &Quillmark, uninstall: &str) -> (Program, Snapshot) {
+        let mut p = listed("Quillmark", "Quillmark", Some("Example Studio"));
+        p.source.hive = Hive::LocalMachine;
+        p.uninstall_string = Some(uninstall.to_string());
+        let snap = installed_under(vec![q.base.to_path_buf()], vec![p.clone()]);
+        (p, snap)
+    }
+
+    /// How sure the scan is of Quillmark's folder.
+    fn sure_of_its_folder(q: &Quillmark, uninstall: &str) -> Confidence {
+        let (p, snap) = no_folder_recorded(q, uninstall);
+        let found = scan_filesystem(&build_target_with(&p, &snap), &snap);
+        let loc = q.path("");
+        let item = found
+            .iter()
+            .find(|l| system::path_under(&loc, Path::new(&l.path)));
+        item.unwrap_or_else(|| panic!("{found:?}")).confidence
+    }
+
+    /// The ways an entry with no install folder names its uninstaller.
+    fn uninstallers(q: &Quillmark) -> [String; 3] {
+        q.write("uninstall.exe", 10);
+        q.write(r"uninst\setup.exe", 10);
+        [
+            format!("\"{}\"", q.path("uninstall.exe").display()),
+            format!("\"{}\"", q.path(r"uninst\setup.exe").display()),
+            "MsiExec.exe /X{6A1F0E52-0000-0000-0000-000000000000}".to_string(),
+        ]
+    }
+
+    #[test]
+    fn a_folder_of_a_program_that_is_gone_is_asked_about_for_a_persons_file() {
+        // Outside the temp folder, which lies in AppData: data folders have a guard of their own.
+        let here = std::env::current_dir().unwrap().join("target");
+        let base = here.join(format!("oxidize_gone_{}", std::process::id()));
+        struct Gone(PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = Gone(base);
+        let loc = base.0.join("Example Studio").join("Quillmark");
+        fs::create_dir_all(&loc).unwrap();
+        fs::write(loc.join("quillmark.dll"), "x").unwrap();
+        fs::write(loc.join("readme.txt"), "x").unwrap();
+        let folder = || {
+            let snap = installed_under(vec![base.0.clone()], Vec::new());
+            let mut t = name_only_target_with("Quillmark", Some("Example Studio"), &snap);
+            // Whoever else has an account on the PC the test runs on.
+            t.others_unread = false;
+            let found = scan_filesystem(&t, &snap);
+            let item = found
+                .iter()
+                .find(|l| system::path_under(&loc, Path::new(&l.path)));
+            let item = item.unwrap_or_else(|| panic!("{found:?}"));
+            (item.confidence, item.reason.clone())
+        };
+        assert_eq!(folder().0, Confidence::High);
+        for file in ["plan.odt", "summer.jpg", "drawing.blend"] {
+            fs::write(loc.join(file), "x").unwrap();
+            let (conf, why) = folder();
+            assert_eq!(conf, Confidence::Medium, "{file}");
+            assert!(why.contains(file), "{why}");
+            fs::remove_file(loc.join(file)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_reason_names_one_file_and_the_json_lists_each() {
+        let q = Quillmark::new("listed", &[]);
+        let (p, _) = no_folder_recorded(&q, "MsiExec.exe /X{6A1F0E52-0000-0000-0000-000000000000}");
+        let snap = installed_under(vec![q.base.to_path_buf()], vec![p.clone()]);
+        let item = |target: &ScanTarget| {
+            let found = scan_filesystem(target, &snap);
+            let item = found.into_iter().find(|l| Path::new(&l.path) == q.path(""));
+            serde_json::to_value(item.expect("the folder is listed")).unwrap()
+        };
+        let clean = build_target_with(&p, &snap);
+        assert!(item(&clean).get("own_files_list").is_none());
+        assert!(own_files_in(&clean).is_empty());
+        q.write("alps.jpg", 3);
+        q.write("plan.odt", 1);
+        q.write("zoo.jpg", 2);
+        let full = build_target_with(&p, &snap);
+        let json = item(&full);
+        let why = json["reason"].as_str().unwrap();
+        assert!(why.contains("plan.odt and 2 more"), "{why}");
+        let each = ["alps.jpg", "plan.odt", "zoo.jpg"].map(|f| q.path(f));
+        assert_eq!(json["own_files_list"], serde_json::json!(each));
+        assert_eq!(own_files_in(&full), each);
+    }
+
+    #[test]
+    fn a_program_installed_for_one_account_is_looked_into_when_it_is_gone() {
+        let q = Quillmark::new("one_account", &[]);
+        let root = q.base.join("AppData").join("Local").join("Programs");
+        let loc = root.join("Example Studio").join("Quillmark");
+        fs::create_dir_all(&loc).unwrap();
+        fs::write(loc.join("quillmark.dll"), "x").unwrap();
+        let folder = || {
+            let snap = installed_under(vec![root.clone()], Vec::new());
+            let mut t = name_only_target_with("Quillmark", Some("Example Studio"), &snap);
+            t.others_unread = false;
+            let found = scan_filesystem(&t, &snap);
+            let item = found.iter().find(|l| Path::new(&l.path) == loc);
+            let item = item.unwrap_or_else(|| panic!("{found:?}"));
+            (item.confidence, item.reason.clone())
+        };
+        assert_eq!(folder().0, Confidence::High);
+        fs::write(loc.join("drawing.blend"), "x").unwrap();
+        let (conf, why) = folder();
+        assert_eq!(conf, Confidence::Medium);
+        assert!(why.contains("drawing.blend"), "{why}");
+    }
+
+    #[test]
+    fn a_folder_that_waits_for_a_yes_names_a_persons_file_too() {
+        // Outside the temp folder, which lies in AppData.
+        let here = std::env::current_dir().unwrap().join("target");
+        let base = here.join(format!("oxidize_waits_{}", std::process::id()));
+        struct Gone(PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = Gone(base);
+        let loc = base.0.join("Quillmark");
+        fs::create_dir_all(loc.join("bin")).unwrap();
+        fs::write(loc.join("bin").join("core.dll"), "x").unwrap();
+        for publisher in [None, Some("Example Studio")] {
+            let folder = || {
+                let snap = installed_under(vec![base.0.clone()], Vec::new());
+                let t = name_only_target_with("Quillmark", publisher, &snap);
+                let found = scan_filesystem(&t, &snap);
+                let item = found.iter().find(|l| Path::new(&l.path) == loc);
+                let item = item.unwrap_or_else(|| panic!("{found:?}"));
+                (item.confidence, item.reason.clone())
+            };
+            let (conf, before) = folder();
+            assert_eq!(conf, Confidence::Medium);
+            assert!(!before.contains("your own"), "{before}");
+            fs::write(loc.join("plan.odt"), "x").unwrap();
+            let (conf, why) = folder();
+            assert_eq!(conf, Confidence::Medium);
+            // Why it waited is still told.
+            assert!(
+                why.starts_with(&before) && why.contains("plan.odt"),
+                "{why}"
+            );
+            fs::remove_file(loc.join("plan.odt")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_program_of_another_name_is_told_and_the_grade_stays() {
+        let q = Quillmark::new(
+            "tools",
+            &["quillmark.dll", "unins000.exe", r"bin\updater.exe"],
+        );
+        let (p, _) = no_folder_recorded(&q, "MsiExec.exe /X{6A1F0E52-0000-0000-0000-000000000000}");
+        let snap = installed_under(vec![q.base.to_path_buf()], vec![p.clone()]);
+        let gone = installed_under(vec![q.base.to_path_buf()], Vec::new());
+        let folder = |by_name: bool| {
+            let (target, snap) = if by_name {
+                let mut t = name_only_target_with("Quillmark", Some("Example Studio"), &gone);
+                t.others_unread = false;
+                (t, &gone)
+            } else {
+                (build_target_with(&p, &snap), &snap)
+            };
+            let found = scan_filesystem(&target, snap);
+            let item = found.into_iter().find(|l| Path::new(&l.path) == q.path(""));
+            item.expect("the folder is listed")
+        };
+        for by_name in [false, true] {
+            let plain = folder(by_name);
+            assert_eq!(plain.confidence, Confidence::High);
+            assert!(!plain.reason.contains("your own"), "{}", plain.reason);
+        }
+        for tool in ["mytool.exe", r"tools\mytool.exe"] {
+            q.write(tool, 1);
+            for by_name in [false, true] {
+                let item = folder(by_name);
+                assert_eq!(item.confidence, Confidence::High, "{tool}");
+                assert!(
+                    item.reason.contains(&format!("also holds {tool},")),
+                    "{}",
+                    item.reason
+                );
+                let listed = &item.held.as_ref().unwrap().own_files;
+                assert_eq!(listed, &BTreeSet::from([q.path("").join(tool)]));
+            }
+            fs::remove_file(q.path(tool)).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unclaimed_folder_names_a_persons_file() {
+        let q = Quillmark::new("unclaimed", &["quillmark.dll"]);
+        let root = q.base.join("AppData").join("Local").join("Programs");
+        let dir = root.join("Quillmark");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("quillmark.exe"), "x").unwrap();
+        let t = name_only_target_with("Quillmark", None, &installed_under(vec![root], Vec::new()));
+        let look = |target: Option<&ScanTarget>, conf| {
+            look_into_unclaimed(&dir, target, conf, "its name".to_string())
+        };
+        for target in [Some(&t), None] {
+            let (conf, why, held) = look(target, Confidence::High);
+            assert_eq!((conf, why.as_str()), (Confidence::High, "its name"));
+            assert!(held.own_files.is_empty());
+        }
+        fs::write(dir.join("plan.odt"), "x").unwrap();
+        for target in [Some(&t), None] {
+            for (was, is) in [
+                (Confidence::High, Confidence::Medium),
+                (Confidence::Medium, Confidence::Medium),
+                (Confidence::Low, Confidence::Low),
+            ] {
+                let (conf, why, held) = look(target, was);
+                assert_eq!(conf, is);
+                assert!(why.contains("holds plan.odt,"), "{why}");
+                let listed = &held.own_files;
+                assert_eq!(listed, &BTreeSet::from([dir.join("plan.odt")]));
+            }
+        }
+        // Where programs only keep their data a database or a cache is no person's.
+        let data = q.base.join("AppData").join("Roaming").join("Quillmark");
+        fs::create_dir_all(data.join("Cache")).unwrap();
+        fs::write(data.join("library.db"), "x").unwrap();
+        fs::write(data.join("Cache").join("cover.jpg"), "x").unwrap();
+        let look = || look_into_unclaimed(&data, Some(&t), Confidence::High, String::new());
+        assert_eq!(look().0, Confidence::High);
+        fs::write(data.join("letters.zip"), "x").unwrap();
+        let (conf, why, _) = look();
+        assert_eq!(conf, Confidence::Medium);
+        assert!(why.contains("letters.zip"), "{why}");
+    }
+
+    #[test]
+    fn a_program_that_put_itself_into_appdata_is_looked_into_whole() {
+        let q = Quillmark::new("in_appdata", &[]);
+        let root = q.base.join("AppData").join("Local");
+        let loc = root.join("Example Studio").join("Quillmark");
+        fs::create_dir_all(&loc).unwrap();
+        fs::write(loc.join("library.db"), "x").unwrap();
+        let grade = |target: &ScanTarget| {
+            let (conf, _, held) =
+                look_into_unclaimed(&loc, Some(target), Confidence::High, String::new());
+            (conf, held.own_files.len())
+        };
+        let snap = installed_under(vec![root.clone()], Vec::new());
+        let fresh = || name_only_target_with("Quillmark", Some("Example Studio"), &snap);
+        // Only its data lies there.
+        assert_eq!(grade(&fresh()), (Confidence::High, 0));
+        // An installer it keeps for its next version is not the program.
+        fs::create_dir_all(loc.join("updates")).unwrap();
+        fs::write(loc.join("updates").join("Quillmark.exe"), "x").unwrap();
+        fs::write(loc.join("quillmark-setup.exe"), "x").unwrap();
+        assert_eq!(grade(&fresh()), (Confidence::High, 0));
+        // The program is there.
+        fs::write(loc.join("quillmark.exe"), "x").unwrap();
+        fs::remove_file(loc.join("library.db")).unwrap();
+        let t = fresh();
+        assert_eq!(grade(&t), (Confidence::High, 0));
+        // It was there: an earlier look of the same run saw it.
+        fs::remove_file(loc.join("quillmark.exe")).unwrap();
+        fs::write(loc.join("scene.qmk"), "x").unwrap();
+        assert_eq!(grade(&t), (Confidence::Medium, 1));
+        assert_eq!(grade(&fresh()), (Confidence::High, 0));
+        // Its entry named its uninstaller there.
+        let mut entry = fresh();
+        entry.program_folders = vec![loc.clone()];
+        assert_eq!(grade(&entry), (Confidence::Medium, 1));
+    }
+
+    #[test]
+    fn a_tool_beside_the_program_is_no_proof_of_what_was_shipped() {
+        let q = Quillmark::new("beside", &[]);
+        let snap = installed_under(vec![q.base.to_path_buf()], Vec::new());
+        for file in ["drawing.blend", "notes.db"] {
+            fs::write(q.path(file), "x").unwrap();
+        }
+        fs::remove_file(q.path("quillmark.exe")).unwrap();
+        fs::write(q.path("quillmark.dll"), "x").unwrap();
+        fs::write(q.path("mytool.exe"), "x").unwrap();
+        // The program's own file is older than all of them.
+        q.write("quillmark.dll", 30);
+        let mut t = name_only_target_with("Quillmark", Some("Example Studio"), &snap);
+        // As its entry told it: the test may run in a temp folder below AppData.
+        t.program_folders = vec![q.path("")];
+        let (conf, _, held) =
+            look_into_unclaimed(&q.path(""), Some(&t), Confidence::High, String::new());
+        assert_eq!(conf, Confidence::Medium);
+        assert_eq!(held.own_files.len(), 3, "{:?}", held.own_files);
+    }
+
+    #[test]
+    fn a_tool_in_the_recorded_folder_is_no_proof_of_what_was_shipped() {
+        use std::os::windows::fs::FileTimesExt;
+        let mut q = Quillmark::new("recorded_tool", &["sea.pak"]);
+        let put = |q: &Quillmark, file: &str, days: u64| {
+            q.write(file, days);
+            let file = fs::OpenOptions::new().write(true).open(q.path(file));
+            let at = std::time::Duration::from_secs(1_700_000_000 - days * 86_400);
+            let made = fs::FileTimes::new().set_created(std::time::UNIX_EPOCH + at);
+            file.unwrap().set_times(made).unwrap();
+        };
+        put(&q, "quillmark.exe", 300);
+        put(&q, "sea.pak", 300);
+        put(&q, "mytool.exe", 1);
+        assert_eq!(q.install_folder().0, Confidence::High);
+        put(&q, "drawing.blend", 1);
+        put(&q, "notes.db", 1);
+        let (conf, why) = q.install_folder();
+        assert_eq!(conf, Confidence::Medium, "{why}");
+        // Both came at once, so either may be the one that is named.
+        assert!(why.contains(" and 1 more"), "{why}");
+        // The program itself gone, as after its uninstaller.
+        fs::remove_file(q.path("quillmark.exe")).unwrap();
+        assert_eq!(q.install_folder().0, Confidence::Medium);
+    }
+
+    /// What the scan makes of the folder at `loc`, and what is said before the uninstaller runs.
+    fn told(p: &Program, snap: &Snapshot, loc: &Path) -> (Confidence, Option<String>) {
+        let t = build_target_with(p, snap);
+        let found = scan_filesystem(&t, snap);
+        let item = found
+            .iter()
+            .find(|l| system::path_under(loc, Path::new(&l.path)));
+        let item = item.unwrap_or_else(|| panic!("{found:?}"));
+        let line = may_hold_own_files(&t).map(|(_, file)| file.unwrap_or_default());
+        (item.confidence, line)
+    }
+
+    #[test]
+    fn whatever_the_entry_records_a_folder_with_a_persons_file_is_not_sure() {
+        let q = Quillmark::new("records", &["uninstall.exe"]);
+        let uninstall = q.path("uninstall.exe").display().to_string();
+        let studio = q.base.join("Example Studio");
+        let recorded = [
+            // The vendor's folder, where another program lies too.
+            (studio.clone(), true),
+            // One that is gone, as the program was moved.
+            (q.base.join("Before").join("Quillmark"), false),
+            // The folder of all programs.
+            (q.base.to_path_buf(), false),
+        ];
+        fs::create_dir_all(studio.join("Lumen").join("bin")).unwrap();
+        fs::write(studio.join("Lumen").join("bin").join("lumen.exe"), "x").unwrap();
+        fs::write(studio.join("Lumen").join("lumen.dat"), "x").unwrap();
+        for (folder, shared) in recorded {
+            let at = folder.display().to_string();
+            let (mut p, _) = no_folder_recorded(&q, &format!("\"{uninstall}\""));
+            p.install_location = Some(at.clone());
+            let lumen = studio.join("Lumen").display().to_string();
+            let mut programs = vec![p.clone()];
+            if shared {
+                programs.push(located_as("Lumen", "Brightway", &lumen));
+            }
+            let snap = || installed_under(vec![q.base.to_path_buf()], programs.clone());
+            // Nothing of the other program is told as a person's.
+            assert_eq!(
+                told(&p, &snap(), &q.path("")),
+                (Confidence::High, None),
+                "{at}"
+            );
+            q.write("plan.odt", 1);
+            let (conf, line) = told(&p, &snap(), &q.path(""));
+            assert_eq!(conf, Confidence::Medium, "{at}");
+            assert!(line.is_some_and(|l| l.ends_with("plan.odt")), "{at}");
+            fs::remove_file(q.path("plan.odt")).unwrap();
+        }
+    }
+
+    #[test]
+    fn of_two_folders_with_the_name_the_one_with_a_persons_file_is_not_sure() {
+        let q = Quillmark::new("two", &[]);
+        let roots = [q.base.join("first"), q.base.join("second")];
+        let locs = roots
+            .each_ref()
+            .map(|r| r.join("Example Studio").join("Quillmark"));
+        for loc in &locs {
+            fs::create_dir_all(loc).unwrap();
+            fs::write(loc.join("quillmark.exe"), "x").unwrap();
+        }
+        let (p, _) = no_folder_recorded(&q, "MsiExec.exe /X{6A1F0E52-0000-0000-0000-000000000000}");
+        let snap = || installed_under(roots.to_vec(), vec![p.clone()]);
+        assert_eq!(told(&p, &snap(), &locs[1]), (Confidence::High, None));
+        fs::write(locs[1].join("plan.odt"), "x").unwrap();
+        let named = Some("plan.odt".to_string());
+        assert_eq!(told(&p, &snap(), &locs[1]), (Confidence::Medium, named));
+        assert_eq!(told(&p, &snap(), &locs[0]).0, Confidence::High);
+    }
+
+    #[test]
+    fn what_came_with_the_program_is_known_after_its_uninstaller_in_every_sure_folder() {
+        // The entry records the vendor's folder, so the program's own is sure by its name alone.
+        let q = Quillmark::new("remembered", &["shapes.dat"]);
+        let studio = q.base.join("Example Studio");
+        fs::create_dir_all(studio.join("Lumen")).unwrap();
+        let (mut p, _) =
+            no_folder_recorded(&q, "MsiExec.exe /X{6A1F0E52-0000-0000-0000-000000000000}");
+        p.install_location = Some(studio.display().to_string());
+        let lumen = located_as(
+            "Lumen",
+            "Brightway",
+            &studio.join("Lumen").display().to_string(),
+        );
+        let snap = installed_under(vec![q.base.to_path_buf()], vec![p.clone(), lumen]);
+        let mut t = build_target_with(&p, &snap);
+        let mut sure = |snap: &Snapshot| {
+            as_it_is_now(&mut t);
+            let found = scan_filesystem(&t, snap);
+            let item = found.iter().find(|l| Path::new(&l.path) == q.path(""));
+            item.unwrap_or_else(|| panic!("{found:?}")).confidence
+        };
+        assert_eq!(sure(&snap), Confidence::High);
+        fs::remove_file(q.path("quillmark.exe")).unwrap();
+        assert_eq!(sure(&snap), Confidence::High);
+        // One that came while the uninstaller ran is nobody's to take.
+        q.write("drawing.qmk", 0);
+        assert_eq!(sure(&snap), Confidence::Medium);
+    }
+
+    #[test]
+    fn a_folder_no_entry_records_is_asked_about_for_a_persons_file() {
+        let q = Quillmark::new("unrecorded", &[]);
+        let ways = uninstallers(&q);
+        for way in &ways {
+            assert_eq!(sure_of_its_folder(&q, way), Confidence::High, "{way}");
+        }
+        q.write("plan.odt", 1);
+        for way in &ways {
+            assert_eq!(sure_of_its_folder(&q, way), Confidence::Medium, "{way}");
+        }
+    }
+
+    #[test]
+    fn a_persons_file_is_named_where_no_entry_records_the_folder() {
+        let q = Quillmark::new("unrecorded_said", &[]);
+        let ways = uninstallers(&q);
+        let said = |way: &str| {
+            let (p, snap) = no_folder_recorded(&q, way);
+            may_hold_own_files(&build_target_with(&p, &snap)).map(|(_, file)| file)
+        };
+        for way in &ways {
+            assert_eq!(said(way), None, "{way}");
+        }
+        q.write("plan.odt", 1);
+        for way in &ways {
+            assert_eq!(said(way), Some(Some("plan.odt".to_string())), "{way}");
+        }
+        // Where installers keep their own files nothing is a person's.
+        let cache = q.base.join("Package Cache").join("{6A1F}");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("state.rsm"), "x").unwrap();
+        fs::write(cache.join("setup.exe"), "x").unwrap();
+        let mut p = listed("Lumen", "Lumen", None);
+        p.uninstall_string = Some(format!("\"{}\"", cache.join("setup.exe").display()));
+        let snap = installed_under(vec![q.base.to_path_buf()], vec![p.clone()]);
+        assert_eq!(may_hold_own_files(&build_target_with(&p, &snap)), None);
+    }
+
+    #[test]
+    fn a_persons_file_is_named_in_a_folder_another_program_lies_in() {
+        let q = Quillmark::new("shared_said", &[]);
+        q.write("plan.odt", 1);
+        q.write(r"Lumen\lumen.exe", 10);
+        let loc = |file: &str| q.path(file).display().to_string();
+        let p = located_as("Quillmark", "Example Studio", &loc(""));
+        let other = located_as("Lumen", "Brightway", &loc("Lumen"));
+        let snap = installed_under(vec![q.base.to_path_buf()], vec![p.clone(), other]);
+        let t = build_target_with(&p, &snap);
+        // The folder still proves nothing.
+        assert_eq!(t.install_location, None);
+        let (_, file) = may_hold_own_files(&t).expect("it is said");
+        assert_eq!(file.as_deref(), Some("plan.odt"));
+    }
+
+    #[test]
+    fn a_program_right_among_a_persons_files_is_told_before_its_uninstaller_runs() {
+        let profile = env_dir("USERPROFILE").unwrap();
+        let said = |dir: &Path| {
+            let p = located_as("Quillmark", "Example Studio", &dir.display().to_string());
+            let t = build_target_with(&p, &installed(vec![p.clone()]));
+            assert_eq!(t.install_location, None);
+            may_hold_own_files(&t)
+        };
+        for dir in [profile.join("Documents"), profile.clone()] {
+            assert_eq!(said(&dir), Some((dir, None)));
+        }
+        // Where all programs are installed it would say nothing true of this one.
+        assert_eq!(said(&program_files()), None);
+    }
+
+    #[test]
+    fn the_file_changed_last_is_named_with_how_many_more() {
+        let mut q = Quillmark::new("latest", &[]);
+        q.write(r"Docs\manual.pdf", 20);
+        q.write("zebra.xlsx", 5);
+        q.write("thesis.docx", 1);
+        as_it_is_now(&mut q.target);
+        let (_, file) = may_hold_own_files(&q.target).expect("it is said");
+        assert_eq!(file.as_deref(), Some("thesis.docx and 2 more"));
+    }
+
+    #[test]
+    fn a_persons_file_in_the_install_folder_is_named_before_the_uninstaller_runs() {
+        let q = Quillmark::new("warned", &[r"help\index.html"]);
+        assert_eq!(may_hold_own_files(&q.target), None);
+        let mut q = Quillmark::new("warned_plan", &[]);
+        q.write("plan.odt", 1);
+        let found = Some((q.path(""), Some("plan.odt".to_string())));
+        assert_eq!(may_hold_own_files(&q.target), found);
+        // The uninstaller runs in a folder named otherwise too.
+        q.target.display_name = "Lumen".to_string();
+        assert_eq!(may_hold_own_files(&q.target), found);
     }
 
     #[test]

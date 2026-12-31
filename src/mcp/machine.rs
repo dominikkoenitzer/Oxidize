@@ -47,8 +47,12 @@ impl Inspect for ThisPc {
         orphans::sweep(programs)
     }
 
-    fn trace(&self, query: &str, programs: &[Program]) -> Vec<HunterMatch> {
-        hunter::hunt(query, programs)
+    fn trace(&self, query: &str, programs: &[Program]) -> Result<Vec<HunterMatch>> {
+        let traced = hunter::trace(query, programs);
+        match hunter::untraced(query, &traced, || self.store_apps().unwrap_or_default()) {
+            Some(why) => anyhow::bail!(why),
+            None => Ok(traced.matches),
+        }
     }
 
     fn backups(&self) -> Result<Vec<BackupInfo>> {

@@ -50,7 +50,8 @@ pub trait Inspect: Send + Sync {
     fn target_by_name(&self, name: &str, publisher: Option<&str>) -> ScanTarget;
     fn scan(&self, target: &ScanTarget, installed: bool) -> ScanReport;
     fn orphans(&self, programs: &[Program]) -> OrphanReport;
-    fn trace(&self, query: &str, programs: &[Program]) -> Vec<HunterMatch>;
+    /// The programs behind a path or process, best first; an error where none can be named that may be installed.
+    fn trace(&self, query: &str, programs: &[Program]) -> Result<Vec<HunterMatch>>;
     fn backups(&self) -> Result<Vec<BackupInfo>>;
     fn backups_folder(&self) -> Option<PathBuf>;
     fn local_appdata(&self) -> Option<PathBuf>;
@@ -266,7 +267,7 @@ fn trace(m: &dyn Inspect, p: TraceParams) -> Result<Value> {
         anyhow::bail!("give a path or a process name; an empty one would match everything");
     }
     let programs = m.programs(true);
-    let matches = m.trace(&p.query, &programs);
+    let matches = m.trace(&p.query, &programs)?;
     Ok(json!({ "matches": commands::trace_json(&matches) }))
 }
 
@@ -587,6 +588,22 @@ pub(crate) const HOW_IT_RUNS: &str = "Running copies of each program are closed 
     longer what the list showed stays, with the status changed. Nothing else is touched, except a \
     vendor folder or key the removal leaves empty.";
 
+/// What is said of a program's folder in the plan, or None.
+fn folder_note(
+    not_there: Option<&Path>,
+    vendor: &VendorStep,
+    target: &ScanTarget,
+    uninstaller: &UninstallPlan,
+) -> Option<String> {
+    let own_files = || complete::own_files_line(target, uninstaller);
+    let lines = [
+        not_there.map(complete::not_there_line),
+        vendor.runs().then(own_files).flatten(),
+    ];
+    let lines: Vec<String> = lines.into_iter().flatten().collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
 fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
     let reach = crate::reach::Reach::now();
     let steps: Vec<Value> = plan
@@ -601,6 +618,7 @@ fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
                     vendor,
                     would_stop,
                     not_there,
+                    target,
                     ..
                 } => json!({
                     "kind": "program",
@@ -611,8 +629,8 @@ fn plan_json(id: &str, plan: &RemovalPlan, m: &dyn Inspect) -> Value {
                     "uninstaller_step": vendor,
                     // Why the uninstaller would not start, as the command line's dry run says it.
                     "would_stop": would_stop,
-                    // It may have been moved by hand; said before anything goes.
-                    "note": not_there.as_deref().map(complete::not_there_line),
+                    // It may have been moved by hand, or its uninstaller may take a person's files; said before anything goes.
+                    "note": folder_note(not_there.as_deref(), vendor, target, uninstaller),
                 }),
                 PlanStep::Store {
                     app, would_stop, ..
@@ -995,6 +1013,18 @@ pub struct Server {
     tool_router: ToolRouter<Self>,
 }
 
+/// An assistant gets one file and how many more, in the reason: a folder can hold thousands.
+fn leave_out_lists(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("own_files_list");
+            map.values_mut().for_each(leave_out_lists);
+        }
+        Value::Array(all) => all.iter_mut().for_each(leave_out_lists),
+        _ => {}
+    }
+}
+
 /// Run a tool off the protocol's thread: scans can take seconds and an
 /// uninstaller minutes. An error becomes a tool error the assistant reads.
 async fn blocking<F>(work: F) -> CallToolResult
@@ -1002,7 +1032,10 @@ where
     F: FnOnce() -> Result<Value> + Send + 'static,
 {
     match tokio::task::spawn_blocking(work).await {
-        Ok(Ok(value)) => CallToolResult::structured(value),
+        Ok(Ok(mut value)) => {
+            leave_out_lists(&mut value);
+            CallToolResult::structured(value)
+        }
         Ok(Err(e)) => CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
         Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("the tool stopped: {e}"))]),
     }
@@ -1343,8 +1376,8 @@ mod tests {
                 machine_only: false,
             }
         }
-        fn trace(&self, query: &str, programs: &[Program]) -> Vec<HunterMatch> {
-            programs
+        fn trace(&self, query: &str, programs: &[Program]) -> Result<Vec<HunterMatch>> {
+            Ok(programs
                 .iter()
                 .filter(|p| query.contains(p.id()))
                 .map(|p| HunterMatch {
@@ -1352,7 +1385,7 @@ mod tests {
                     score: 90,
                     reason: "runs from its install folder".to_string(),
                 })
-                .collect()
+                .collect())
         }
         fn backups(&self) -> Result<Vec<BackupInfo>> {
             Ok(Vec::new())
@@ -2342,6 +2375,38 @@ mod tests {
         let said = note(true);
         assert!(said.as_str().is_some_and(|s| s.contains(HOME)), "{said}");
         assert_eq!(note(false), Value::Null);
+    }
+
+    #[test]
+    fn an_assistant_gets_no_list_of_files() {
+        let mut out = json!({ "items": [{ "path": "x", "own_files_list": ["a", "b"] }] });
+        leave_out_lists(&mut out);
+        assert_eq!(out, json!({ "items": [{ "path": "x" }] }));
+    }
+
+    #[test]
+    fn a_plan_says_that_the_uninstaller_may_delete_a_persons_files() {
+        let base = crate::backup::TestDir::new("oxidize_plan_own_files");
+        let home = base.join("Example Player");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("player.exe"), "x").unwrap();
+        let asked = serde_json::from_value(json!({ "programs": ["Example Player"] })).unwrap();
+        let note = || {
+            let mut pc = pc();
+            let p = &mut pc.programs[0];
+            p.source.hive = Hive::LocalMachine;
+            p.uninstall_string = Some(format!(r#""{}\uninstall.exe" /S"#, home.display()));
+            p.quiet_uninstall_string = None;
+            p.install_location = Some(home.display().to_string());
+            let plan = make_plan(&pc, &asked).unwrap();
+            plan_json("1", &plan, &pc)["steps"][0]["note"].clone()
+        };
+        assert_eq!(note(), Value::Null);
+        std::fs::write(home.join("plan.odt"), "x").unwrap();
+        let said = note();
+        let said = said.as_str().unwrap_or_default();
+        assert!(said.contains("such as plan.odt"), "{said}");
+        assert!(said.contains(&home.display().to_string()), "{said}");
     }
 
     #[test]

@@ -18,7 +18,7 @@ already gone; while it is still installed, use `oxidize uninstall`.
 category flag it takes the safe set, with one or more it takes exactly those.
 `--orphans` alone takes no folder; `--medium` and `--all` widen it as
 for leftovers; a removed program's folder is found by its name alone, so it is
-Medium. `--elevate` brings back the elevated run's output, because
+Medium. A file in it that may be your own is named beside it. `--elevate` brings back the elevated run's output, because
 `clean` never asks a question.
 
 `oxidize uninstall <program> --yes` removes a program completely in one go.
@@ -84,7 +84,16 @@ Medium too, with the reason beside it:
 - an install folder that may hold files of your own: documents, pictures, films
   or sound, or anything that neither came with the program nor is of a kind
   programs write for themselves. One among your own files, such as in Documents,
-  is never High.
+  is never High. The folder of a program that is already gone is looked into in
+  the same way; nothing tells there what came with the program, so more of them
+  are Medium.
+  Where no entry records the folder, a program in it with another name is named
+  in the reason and stays at its level, since many a program ships such a one.
+  Look at the reason before you say yes.
+- a folder where a program only keeps its data, when it holds documents, photos,
+  drawings, sound, films or archives outside its caches. Settings and databases
+  there do not count. A program that lies in AppData itself is looked into like
+  any other.
 - a vendor's folder with something in it that is not known to be the program's.
 - a place all accounts share, when what another person installed on this PC
   cannot be read. Windows shows that only while they are signed in, and only to
@@ -202,7 +211,12 @@ those as well. A dry run also has `would_stop`, for a program and for a Store
 app: why the protected list would stop the run before the uninstaller or the
 app's removal starts, or null. A program also has `not_there`: its own folder
 when that is missing on a drive that is connected, or null. You may have moved
-it, so the plan in the terminal names the folder too. For a program the run then still closes and
+it, so the plan in the terminal names the folder too. And it has `own_files`: a
+sentence when the program's own uninstaller runs in a folder that may hold
+files of your own, or null. It may delete them, and `--backup` does not cover
+that, so the terminal says it before the question too, with `--keep` and `-y`
+as well. The sentence names one file and how many more; `own_files_list` has
+each of them, as it has on every folder in the list. For a program the run then still closes and
 ends what `would_close` and `would_end` name, stops before the uninstaller,
 and nothing in `would_remove` goes; the run looks at the list again all the
 same. With several names a batch
@@ -227,7 +241,11 @@ programs would go into one), `analysis` (each category in `findings` with
 `reason` in words, a
 `count` and `bytes`. With `--yes` it prints `cleaned`, one entry per category
 with `freed`, `removed`, `kept`, `backup` and `notes`, and the total `freed`;
-a category that did not clean fully exits with 4. Both carry a `summary` to
+a category that did not clean fully exits with 4, and so does one asked
+for by name that could not be tried; it is in `cleaned` with its reason.
+One asked for by name that holds nothing, or of which everything stays, is in
+`cleaned` too, with nothing removed, and the exit code stays 0 for it. Both
+the plan and the cleaning carry a `summary` to
 compare runs by: `bytes`, `count` and `protected` (the `count` and `bytes`
 the protected list kept), in total and per category id under `categories`.
 Before a cleaning it counts what each category holds, after it what went.

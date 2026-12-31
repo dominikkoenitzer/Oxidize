@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.2.35, 2026-12-31
+
+- A program's folders are looked into before they are listed, wherever they
+  lie, also when the program is already gone or its entry names no install
+  folder. One that may hold files of your own is not removed by default, and
+  the file is named.
+- A folder where a program only keeps its data is no longer removed by default
+  when it holds documents, photos, drawings, sound, films or archives.
+- A program of another name in a program's folder is pointed out before the
+  folder goes. `oxidize clean --orphans` names files that may be your own.
+- A program you put into another program's folder no longer makes your files
+  there look like part of it.
+- `--json` lists every file that may be your own in `own_files_list`.
+- Before a program's own uninstaller runs in a folder that may hold files of
+  your own, Oxidize says so and names a file.
+- For scripts: `clean` ends with exit code 4 when a category named by its flag
+  could not be tried, for example `--windows-old` without administrator
+  rights, and `cleaned` says why. Before it ended with 0 and said nothing.
+- `clean` with a category named by its flag says what keeps its files, such as
+  a browser that is running, in the plan, after the cleaning and in the window.
+  For scripts: `cleaned` now also lists a named category that held nothing or
+  kept everything, so look at `removed` or `freed`, not at an empty list.
+- A category whose check stopped counts as failed, and `clean` ends with exit
+  code 4 when it was named. It looked like nothing to clean.
+- `--keep` waits for a running uninstaller as long as an ordinary uninstall
+  does.
+- `trace NAME` takes the running process of that name before a file or folder
+  called the same in the current folder, and says which it took. With
+  `--uninstall` it could pick a program that only held such a folder.
+- `trace` says when a process runs where only an administrator can read its
+  location, and names the Store app that holds a path. Both looked like
+  nothing installed. For scripts: these end with an error, also with `--json`.
+- The window blames missing rights for a failed removal only when it lacks
+  them.
+- After a scan, protected items show that they are kept, and Check all leaves
+  them out.
+- Clearing usage traces says "kept" where something was found and stays, and
+  names an amount only where something went.
+
 ## 0.2.34, 2026-12-30
 
 - In Clean up, ticking the row of removed programs' folders shows their list

@@ -737,6 +737,21 @@ fn not_there_in_plan(
         .map(|dir| complete::not_there_line(&dir))
 }
 
+/// The line under a program of a plan whose uninstaller may delete a person's files.
+fn own_files(b: &Planned, target: &Option<ScanTarget>) -> Option<String> {
+    target
+        .as_ref()
+        .and_then(|t| complete::own_files_line(t, &b.plan))
+}
+
+/// Each file the line `said` speaks of, for JSON: the line names one and how many more.
+fn own_files_list(target: Option<&ScanTarget>, said: &Option<String>) -> Vec<PathBuf> {
+    match (target, said) {
+        (Some(target), Some(_)) => scanner::own_files_in(target),
+        _ => Vec::new(),
+    }
+}
+
 /// Show the whole plan, ask once, then uninstall the programs and remove the
 /// Store apps one after another, each with its own leftover scan, removal
 /// and backup.
@@ -795,6 +810,9 @@ fn uninstall_batch(
                     {
                         println!("     {line}");
                     }
+                    if let Some(line) = own_files(b, &targets[i]) {
+                        println!("     {line}");
+                    }
                     for line in ends_in_plan(&ends[i]) {
                         println!("     {}", term::dim(&line));
                     }
@@ -831,8 +849,9 @@ fn uninstall_batch(
         if g.json {
             let programs: Vec<_> = batch
                 .iter()
-                .map(|s| match s {
-                    Step::Program(b) => json!({ "kind": "program", "program": b.program, "command": b.plan.display(), "cancelled": true }),
+                .zip(&targets)
+                .map(|(s, t)| match s {
+                    Step::Program(b) => json!({ "kind": "program", "program": b.program, "command": b.plan.display(), "own_files": own_files(b, t), "own_files_list": own_files_list(t.as_ref(), &own_files(b, t)), "cancelled": true }),
                     Step::Store(app) => json!({ "kind": "store", "program": app, "command": package_command(app), "cancelled": true }),
                 })
                 .collect();
@@ -1102,12 +1121,16 @@ fn uninstall_program(program: &Program, how: &How, levels: &LevelOpts, g: &Globa
         system::running_processes()
     };
     let ends = ends_for(&target, &running, &system::has_window, how);
+    let own_files = complete::own_files_line(&target, &plan);
     if !g.json {
         println!("{}", program_head(program));
         if plan.argv.is_empty() {
             println!("  {}", term::dim(uninstall::NO_COMMAND));
         } else {
             println!("  {}", term::dim(&plan.display()));
+        }
+        if let Some(line) = &own_files {
+            println!("  {line}");
         }
         for line in ends_in_plan(&ends) {
             println!("  {}", term::dim(&line));
@@ -1121,7 +1144,7 @@ fn uninstall_program(program: &Program, how: &How, levels: &LevelOpts, g: &Globa
     };
     if !g.dry_run && !g.confirm(question, true) {
         if g.json {
-            let json_out = json!({ "kind": "program", "program": program, "command": plan.display(), "cancelled": true });
+            let json_out = json!({ "kind": "program", "program": program, "command": plan.display(), "own_files": own_files, "own_files_list": own_files_list(Some(&target), &own_files), "cancelled": true });
             println!("{}", serde_json::to_string_pretty(&json_out)?);
         } else {
             term::info("Cancelled.");
@@ -1414,11 +1437,7 @@ fn run_uninstall(
     let name = &program.display_name;
     let level = levels.threshold();
     // An uninstaller someone clicks through gets the time it needs.
-    let wait = if plan.unattended || g.yes || g.json {
-        complete::VENDOR_WAIT
-    } else {
-        Duration::from_secs(120)
-    };
+    let wait = uninstall::leave_wait(plan.unattended, g.yes, g.json, complete::VENDOR_WAIT);
     let pc = CliPc {
         g,
         wait,
@@ -1450,6 +1469,13 @@ fn run_uninstall(
     let v = &out.verdict;
 
     let mut json_out = complete_json(program, plan, &out, level, g.dry_run);
+    let own_files = out
+        .vendor
+        .runs()
+        .then(|| complete::own_files_line(target, plan))
+        .flatten();
+    json_out["own_files_list"] = json!(own_files_list(Some(target), &own_files));
+    json_out["own_files"] = json!(own_files);
     let cancelled = out
         .removal
         .as_ref()
@@ -1928,7 +1954,8 @@ fn run_uninstall_keep(
     g: &Global,
 ) -> Result<ProgramRun> {
     let name = &program.display_name;
-    let mut json_out = json!({ "kind": "program", "program": program, "command": plan.display() });
+    let own_files = complete::own_files_line(target, plan);
+    let mut json_out = json!({ "kind": "program", "program": program, "command": plan.display(), "own_files": own_files, "own_files_list": own_files_list(Some(target), &own_files) });
 
     let mut gone = false;
     if g.dry_run {
@@ -1976,7 +2003,8 @@ fn run_uninstall_keep(
         }
         // An entry of the protected list gone once it is done, or a wait that ran out, ends it here.
         let looked = ran.gone(|| {
-            uninstall::wait_for_completion(program, plan, Duration::from_secs(120), ran.started())
+            let wait = uninstall::leave_wait(plan.unattended, g.yes, g.json, complete::VENDOR_WAIT);
+            uninstall::wait_for_completion(program, plan, wait, ran.started())
         });
         json_out["uninstaller"] = json!(ran.said);
         gone = match looked {
@@ -2510,19 +2538,21 @@ pub(crate) fn package_stop(
 
 fn cmd_trace(args: &TraceArgs, g: &Global) -> Result<()> {
     let programs = registry::enumerate_installed_programs(true);
-    let matches = hunter::hunt(&args.query, &programs);
+    let traced = hunter::trace(&args.query, &programs);
+    let matches = &traced.matches;
+    if let Some(why) = hunter::untraced(&args.query, &traced, || {
+        WindowsPackageStore.list().unwrap_or_default()
+    }) {
+        bail!(why);
+    }
 
     if g.json && !args.uninstall {
-        println!("{}", serde_json::to_string_pretty(&trace_json(&matches))?);
+        println!("{}", serde_json::to_string_pretty(&trace_json(matches))?);
         return Ok(());
     }
 
     if matches.is_empty() {
-        return Err(Failure::not_found(format!(
-            "no installed program matches \"{}\". Try the full path to the .exe or its folder.",
-            args.query
-        ))
-        .into());
+        return Err(Failure::not_found(hunter::no_match(&args.query, &traced)).into());
     }
 
     let best = &matches[0];
@@ -2545,6 +2575,9 @@ fn cmd_trace(args: &TraceArgs, g: &Global) -> Result<()> {
             }
         );
         println!("  {}", term::dim(&best.reason));
+        if let Some(note) = hunter::read_note(&args.query, &traced) {
+            println!("  {}", term::dim(&note));
+        }
         if matches.len() > 1 {
             println!();
             println!("{}", term::dim("also possible"));
@@ -3113,7 +3146,9 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
         return Ok(());
     }
 
-    if choice.categories.is_empty() {
+    let untried = analysis.not_tried(&named, &choice);
+    let held = analysis.held(&named, &choice);
+    if choice.categories.is_empty() && untried.is_empty() && held.is_empty() {
         if g.json {
             println!(
                 "{}",
@@ -3132,11 +3167,21 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
         }
         return Ok(());
     }
-    if !g.json {
-        println!();
-        term::info("Cleaning...");
-    }
-    let done = clean::clean_this_pc(&places, &analysis, &choice, &protected, g.backup);
+    let mut done = if choice.categories.is_empty() {
+        if !g.json {
+            println!();
+            println!("Nothing chosen can be cleaned.");
+        }
+        Vec::new()
+    } else {
+        if !g.json {
+            println!();
+            term::info("Cleaning...");
+        }
+        clean::clean_this_pc(&places, &analysis, &choice, &protected, g.backup)
+    };
+    done.extend(held);
+    let (done, failed) = with_untried(done, untried);
     let freed: u64 = done.iter().map(|c| c.freed).sum();
     if g.json {
         println!(
@@ -3153,7 +3198,6 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
         print_cleaned(&done, freed);
         print_waiting_line(waiting, args.levels.level.is_some());
     }
-    let failed = done.iter().filter(|c| c.failed()).count();
     if failed > 0 {
         let message = format!(
             "{failed} of {} did not clean fully",
@@ -3162,6 +3206,15 @@ fn cmd_clean(args: &CleanArgs, g: &Global) -> Result<()> {
         return Err(Failure::incomplete(message, true).into());
     }
     Ok(())
+}
+
+/// What a clean did with the categories asked for by name that it could not
+/// try, in the order of the categories, and how many did not clean fully.
+fn with_untried(mut done: Vec<Cleaned>, untried: Vec<Cleaned>) -> (Vec<Cleaned>, usize) {
+    let failed = done.iter().filter(|c| c.failed()).count() + untried.len();
+    done.extend(untried);
+    done.sort_by_key(|c| c.category);
+    (done, failed)
 }
 
 /// `oxidize clean --traces`: show the usage traces, or clear them with
@@ -3257,8 +3310,10 @@ fn print_trace(f: &TraceFinding) {
     };
     let detail = if f.actionable() {
         f.detail()
-    } else {
+    } else if f.kept.is_empty() {
         "nothing found".to_string()
+    } else {
+        "kept".to_string()
     };
     if detail.is_empty() {
         println!("  {size:>9}  {}", f.trace.title());
@@ -3309,11 +3364,7 @@ fn print_clean_analysis(analysis: &Analysis, choice: &Choice, named: &[Category]
     println!("{}", term::bold("Not chosen"));
     for f in &rest {
         print_finding(f, None);
-        let why = if named.contains(&f.category) {
-            "nothing to clean here now".to_string()
-        } else {
-            format!("add --{}", f.category.id())
-        };
+        let why = f.not_chosen_line(named.contains(&f.category));
         println!("{INDENT}{}", term::dim(&why));
     }
 }
@@ -3682,7 +3733,18 @@ fn print_items(items: &[Leftover], show_conf: bool) {
             line.push_str(&" ".repeat(path_w - l.path.chars().count()));
             print_trailer(&line, &size, &l.reason);
         }
+        if let Some(kept) = kept_line(l, show_conf) {
+            println!("{kept}");
+        }
     }
+}
+
+/// The line under an item the protected list keeps: why it stays when the rest goes.
+fn kept_line(l: &Leftover, show_conf: bool) -> Option<String> {
+    let tail = if show_conf { "        " } else { "    " };
+    l.protected
+        .as_ref()
+        .map(|why| format!("{tail}{}", term::dim(why)))
 }
 
 fn print_trailer(prefix: &str, size: &str, reason: &str) {
@@ -5111,6 +5173,45 @@ mod tests {
             high.starts_with("Remove the high-confidence items:"),
             "{high}"
         );
+    }
+
+    #[test]
+    fn a_listed_item_the_protected_list_keeps_says_so() {
+        let item = |path: &str| {
+            Leftover::fs(
+                LeftoverKind::Directory,
+                PathBuf::from(path),
+                Confidence::High,
+                "named after the program",
+                None,
+                false,
+            )
+        };
+        let why = r"D:\Kept\Example Player is kept: it is on the protected list, inside an entry of it or holds one (D:\Kept).";
+        let mut kept = item(r"D:\Kept\Example Player");
+        kept.protected = Some(why.to_string());
+        let items = [
+            item(r"D:\Apps\Example Player"),
+            item(r"D:\Data\Example Player"),
+            kept,
+        ];
+        for show_conf in [true, false] {
+            let lines: Vec<Option<String>> =
+                items.iter().map(|l| kept_line(l, show_conf)).collect();
+            assert!(lines[..2].iter().all(Option::is_none), "{lines:?}");
+            assert!(
+                lines[2].as_deref().is_some_and(|l| l.contains(why)),
+                "{lines:?}"
+            );
+        }
+        let report = ScanReport {
+            machine_only: false,
+            program_name: "Example Player".to_string(),
+            installed: false,
+            items: items.to_vec(),
+        };
+        let levels = LevelOpts::default();
+        assert_eq!(selected_leftovers(&report, &levels).len(), 2);
     }
 
     #[test]
@@ -6864,5 +6965,48 @@ mod tests {
         }
         let asked = ask(false, false).unwrap();
         assert!(asked.contains("1 document of your own"), "{asked}");
+    }
+
+    #[test]
+    fn a_category_that_could_not_be_tried_fails_the_clean() {
+        let cleaned = |category, reason| Cleaned {
+            category,
+            freed: 0,
+            removed: 0,
+            kept: vec![clean::Kept {
+                reason,
+                count: 1,
+                bytes: 9000,
+            }],
+            backup: None,
+            notes: Vec::new(),
+        };
+        let admin = clean::KeptReason::NeedsAdmin;
+        let temp = cleaned(Category::Temp, admin.clone());
+        let old = cleaned(Category::WindowsOld, admin.clone());
+        // Windows' own temp folder needing rights does not fail a temp clean that ran.
+        let (done, failed) = with_untried(vec![temp.clone()], Vec::new());
+        assert_eq!((done.len(), failed), (1, 0));
+
+        let (done, failed) = with_untried(vec![temp], vec![old.clone()]);
+        assert_eq!(failed, 1);
+        let order: Vec<Category> = done.iter().map(|c| c.category).collect();
+        assert_eq!(order, [Category::Temp, Category::WindowsOld]);
+
+        // Nothing chosen ran: the ones asked for still fail, also a count that failed.
+        let count = clean::KeptReason::Failed("the cache could not be read".into());
+        let store = cleaned(Category::ComponentStore, admin);
+        let dopt = cleaned(Category::DeliveryOptimization, count);
+        let (done, failed) = with_untried(Vec::new(), vec![old, dopt, store]);
+        assert_eq!(failed, 3);
+        let order: Vec<Category> = done.iter().map(|c| c.category).collect();
+        assert_eq!(
+            order,
+            [
+                Category::ComponentStore,
+                Category::DeliveryOptimization,
+                Category::WindowsOld
+            ]
+        );
     }
 }

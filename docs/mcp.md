@@ -8,7 +8,8 @@ whether administrator rights are needed, whether a backup is kept, and in
 `would_stop` why the protected list would keep an uninstaller from starting, why
 the uninstaller cannot start, or that the drive of the program is not connected;
 in the last two cases nothing goes. `note` names the program's folder when it is
-not there, as you may have moved the program.
+not there, as you may have moved the program, or says that the program's own
+uninstaller may delete files of yours in its folder.
 `apply_removal_plan` carries out a plan made in the same session, exactly as
 shown and only once, after closing copies of the program still running from
 its folders. It takes nothing the plan did not list. What another program has
