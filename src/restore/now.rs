@@ -153,7 +153,7 @@ fn compare_key(file: &Path, key: Option<&str>) -> Compared {
         Some(mut backup) => {
             if is_service(hive, sub) {
                 if let Some(values) = backup.get_mut("") {
-                    values.remove("deleteflag");
+                    values.remove("nodeleteflag");
                 }
             }
             compare_keys(&backup, &now)
@@ -173,7 +173,7 @@ pub(super) fn unmark_service(file: &Path, key: Option<&str>) -> io::Result<()> {
     };
     match split_hive(&root) {
         Some((hive, sub)) if is_service(hive, sub) => {
-            match registry::delete_value(hive, sub, "DeleteFlag") {
+            match registry::delete_value(hive, sub, "NoDeleteFlag") {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             }
