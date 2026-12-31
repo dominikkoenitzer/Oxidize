@@ -987,6 +987,10 @@ mod tests {
             "; x\0[KEY]\r\nVALUE",
             "\0[KEY]\r\nVALUE",
             "[KEY]\0\r\nVALUE",
+            "[\r\nKEY]\r\nVALUE",
+            "[KEY]x]\r\nVALUE",
+            "[KEY\0x]\r\nVALUE",
+            "[KEY]\\x]\r\nVALUE",
         ]
         .into_iter()
         .enumerate()
@@ -1004,6 +1008,25 @@ mod tests {
             }
             fs::write(&file, &bytes).unwrap();
             let passes = backup::reg_file_in_scope(&file, Some(&full)).is_ok();
+            let _ = backup::import_registry_file(&file);
+            if passes && other.get("Size").is_some() {
+                wrote.push(form);
+            }
+        }
+        // The key a manifest names can be changed as well.
+        for (tail, form) in ["]x", "]", "\0x", "]\\x", " ]x"].into_iter().enumerate() {
+            let other = TestKey::new(&format!("Named{tail}n"));
+            let named = format!(r"HKEY_CURRENT_USER\{}{form}", other.0);
+            let _gone = TestKey(format!("{}{}", other.0, form.replace('\0', "")));
+            let text = format!(
+                "Windows Registry Editor Version 5.00\r\n\r\n[{named}]\r\n\"Size\"=\"1\"\r\n"
+            );
+            let mut bytes = vec![0xFF, 0xFE];
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            fs::write(&file, &bytes).unwrap();
+            let passes = backup::reg_file_in_scope(&file, Some(&named)).is_ok();
             let _ = backup::import_registry_file(&file);
             if passes && other.get("Size").is_some() {
                 wrote.push(form);
