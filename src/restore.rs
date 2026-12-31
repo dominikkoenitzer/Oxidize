@@ -958,6 +958,62 @@ mod tests {
     }
 
     #[test]
+    fn an_export_that_passes_the_check_writes_only_its_own_key() {
+        let root = backup::TestDir::new("oxidize_restore_reg_own");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("export.reg");
+        let own = TestKey::new("Own");
+        let full = format!(r"HKEY_CURRENT_USER\{}", own.0);
+        let mut wrote = Vec::new();
+        for (i, form) in [
+            "[KEY]\r\nVALUE",
+            "[KEY] x\r\nVALUE",
+            "[KEY]x\r\nVALUE",
+            "[KEY];x\r\nVALUE",
+            "[KEY\r\nVALUE",
+            "; x\r[KEY]\r\nVALUE",
+            "; x\r[KEY]\rVALUE",
+            "\"a\"=\"b\"\r[KEY]\r\nVALUE",
+            "\"a\"=\"b\r[KEY]\r\nVALUE\"\r\n",
+            "\"a\"=\"b\" [KEY]\r\nVALUE",
+            "\"a\"=dword:00000001 [KEY]\r\nVALUE",
+            "x[KEY]\r\nVALUE",
+            "\u{feff}[KEY]\r\nVALUE",
+            "\u{a0}[KEY]\r\nVALUE",
+            "; x\u{b}[KEY]\r\nVALUE",
+            "; x\u{c}[KEY]\r\nVALUE",
+            "; x\u{85}[KEY]\r\nVALUE",
+            "; x\u{2028}[KEY]\r\nVALUE",
+            "; x\0[KEY]\r\nVALUE",
+            "\0[KEY]\r\nVALUE",
+            "[KEY]\0\r\nVALUE",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let other = TestKey::new(&format!("Other{i}n"));
+            let body = form
+                .replace("KEY", &format!(r"HKEY_CURRENT_USER\{}", other.0))
+                .replace("VALUE", "\"Size\"=\"1\"\r\n");
+            let text = format!(
+                "Windows Registry Editor Version 5.00\r\n\r\n[{full}]\r\n\"Size\"=\"1\"\r\n{body}"
+            );
+            let mut bytes = vec![0xFF, 0xFE];
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            fs::write(&file, &bytes).unwrap();
+            let passes = backup::reg_file_in_scope(&file, Some(&full)).is_ok();
+            let _ = backup::import_registry_file(&file);
+            if passes && other.get("Size").is_some() {
+                wrote.push(form);
+            }
+        }
+        assert!(own.get("Size").is_some());
+        assert!(wrote.is_empty(), "{wrote:?}");
+    }
+
+    #[test]
     fn a_value_set_anew_stays_and_one_that_is_gone_comes_back() {
         let session = BackupSession::new("Oxidize Newer Value Test").unwrap();
         let _cleanup = cleanup(&session, &[]);
