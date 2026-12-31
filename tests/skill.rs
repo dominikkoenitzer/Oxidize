@@ -93,7 +93,7 @@ fn says_when_a_removal_is_permanent(skill: &str) -> bool {
 
 /// The step with this number of the task with this title.
 fn step<'a>(skill: &'a str, task: &str, number: usize) -> &'a str {
-    let task = skill.split(&format!("\n### {task}\n")).nth(1).unwrap();
+    let task = skill.split(&format!("\n### {task}")).nth(1).unwrap();
     let task = task.split("\n#").next().unwrap();
     let start = format!("{number}. ");
     task.lines()
@@ -103,7 +103,7 @@ fn step<'a>(skill: &'a str, task: &str, number: usize) -> &'a str {
 
 /// The dry run of `restore` fails an item with `already exists` as the real run does, and the pages say so.
 fn says_the_dry_restore_finds_what_is_in_the_way(skill: &str, commands: &str) -> bool {
-    let restore = commands.split("\n## restore\n").nth(1).unwrap_or_default();
+    let restore = commands.split("\n## restore").nth(1).unwrap_or_default();
     let restore = restore.split("\n## ").next().unwrap_or_default();
     let dry = restore
         .lines()
