@@ -343,9 +343,17 @@ fn check(action: &Undo, came_home: bool, dry_run: bool) -> Result<()> {
         Undo::MoveBack { from, to, partial } => match (there(from)?, there(to)?) {
             (true, true) if *partial && missing_part(from, to) => match made_anew(from, to)? {
                 n if n > 0 && dry_run => anyhow::bail!(MADE_ANEW),
+                // The real run puts back what is missing, then stops where the rest of the copy may not go.
+                _ if dry_run => copy_may_go(from),
                 _ => Ok(()),
             },
-            (true, true) if *partial && nothing_taken(from, to)? => Ok(()),
+            (true, true) if *partial && nothing_taken(from, to)? => {
+                if dry_run {
+                    copy_may_go(from)
+                } else {
+                    Ok(())
+                }
+            }
             (true, true) => anyhow::bail!("already exists: {}", to.display()),
             (false, false) => {
                 anyhow::bail!("the quarantined copy is missing: {}", from.display())
@@ -360,6 +368,14 @@ fn check(action: &Undo, came_home: bool, dry_run: bool) -> Result<()> {
         Undo::RawValueWrite { vtype, .. } => reg_type(*vtype)
             .map(|_| ())
             .with_context(|| format!("unknown registry value type {vtype}")),
+    }
+}
+
+/// Why the protected list keeps the rest of a copy where it is, as the real run asks before it removes it.
+fn copy_may_go(from: &Path) -> Result<()> {
+    match crate::clean::protect::refusal(from, true) {
+        Some(why) => anyhow::bail!(why),
+        None => Ok(()),
     }
 }
 
@@ -1647,6 +1663,33 @@ mod tests {
         assert!(!session.root().join("files").exists());
         let again = restore(&listed(&session), false).unwrap();
         assert!(again.iter().all(|i| i.result.is_ok()), "{again:?}");
+    }
+
+    #[test]
+    fn a_dry_run_of_a_partly_removed_folder_says_what_keeps_its_copy() {
+        let (app, session, _cleanup) = partly_removed("partly_kept");
+        // A protected entry over the backup keeps the rest of the copy where it is.
+        let list = app.with_file_name(r"list\Oxidize\protected.txt");
+        fs::create_dir_all(list.parent().unwrap()).unwrap();
+        fs::write(&list, format!("{}\r\n", session.root().display())).unwrap();
+        crate::clean::protect::use_test_list(&list);
+
+        let dry = restore(&listed(&session), true).unwrap();
+        let items = restore(&listed(&session), false).unwrap();
+        let why = items[0].result.as_ref().unwrap_err();
+        assert!(why.contains("protected list"), "{why}");
+        assert_eq!(dry[0].result.as_ref().unwrap_err(), why);
+        assert!(app.join("a.txt").exists());
+
+        // With what was missing back, nothing is; the rest of the copy is kept all the same.
+        let dry = restore(&listed(&session), true).unwrap();
+        let items = restore(&listed(&session), false).unwrap();
+        assert_eq!(dry[0].result, items[0].result);
+        assert!(items[0]
+            .result
+            .as_ref()
+            .unwrap_err()
+            .contains("protected list"));
     }
 
     #[test]
