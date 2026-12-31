@@ -1040,11 +1040,20 @@ pub fn reg_file_in_scope(path: &Path, key: Option<&str>) -> Result<()> {
     {
         bail!("not a registry export");
     }
-    let sections: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter_map(|l| l.strip_prefix('[').and_then(|l| l.strip_suffix(']')))
+    // `reg import` ends a line at a carriage return alone too, and reads a section up to its bracket.
+    let opened: Vec<&str> = text
+        .split(['\r', '\n'])
+        .filter_map(|l| l.trim().strip_prefix('['))
         .collect();
+    let names_a_key = |l: &str| {
+        l.to_lowercase()
+            .trim_start_matches(|c: char| !c.is_alphanumeric())
+            .starts_with("hk")
+    };
+    if let Some(line) = opened.iter().find(|l| !l.ends_with(']') && names_a_key(l)) {
+        bail!("the export holds a line that is no whole section: [{line}");
+    }
+    let sections: Vec<&str> = opened.iter().filter_map(|l| l.strip_suffix(']')).collect();
     let Some(first) = sections.first() else {
         bail!("the export holds no key");
     };
@@ -1062,11 +1071,7 @@ pub fn reg_file_in_scope(path: &Path, key: Option<&str>) -> Result<()> {
     let exported = crate::restore::reads_as_export(&text, &root);
     for section in &sections {
         let s = section.to_lowercase();
-        if exported
-            && !s
-                .trim_start_matches(|c: char| !c.is_alphanumeric())
-                .starts_with("hk")
-        {
+        if exported && !names_a_key(section) {
             continue;
         }
         if s.starts_with('-') {
