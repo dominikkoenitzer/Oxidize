@@ -4,8 +4,8 @@
 
 - Restoring now refuses a backup file that was changed to write outside its
   own key.
-- A registry key comes back also when one of its texts has a line in brackets.
-  Before, such a backup was refused.
+- A registry key comes back also when one of its texts has a line in brackets,
+  such as `[Section]`. Before, such a backup was refused.
 - With backups on, a folder is never moved over a copy that the same backup
   already holds. It stays where it is, and Oxidize says why.
 - A folder inside one that was only partly removed counts as restored once the

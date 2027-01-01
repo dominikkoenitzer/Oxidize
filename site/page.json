@@ -200,7 +200,7 @@
     "version": "0.2.36",
     "items": [
       "Restoring refuses a backup file that was changed to write outside its own key.",
-      "A registry key comes back also when one of its texts has a line in brackets.",
+      "A registry key comes back also when one of its texts has a line such as [Section].",
       "With backups on, a copy that a backup already holds is never written over."
     ]
   },
