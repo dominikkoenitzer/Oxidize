@@ -1064,6 +1064,10 @@ pub fn reg_file_in_scope(path: &Path, key: Option<&str>) -> Result<()> {
     let Some(sub) = sub else {
         bail!("{root} is in neither hive a removal takes from");
     };
+    // Windows reads the name only up to a NUL.
+    if sub.contains('\0') {
+        bail!("the name of the key holds a NUL");
+    }
     if crate::registry::is_shared_root_key(sub) {
         bail!("{root} is a key every program shares");
     }
