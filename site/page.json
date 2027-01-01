@@ -197,11 +197,11 @@
     }
   },
   "new": {
-    "version": "0.2.35",
+    "version": "0.2.36",
     "items": [
-      "Folders are looked into before they go. One that may hold files of your own is kept, and the file is named.",
-      "Before a program's uninstaller runs in such a folder, Oxidize says so.",
-      "Clean up says what keeps its files, such as a browser that is running."
+      "Restoring refuses a backup file that was changed to write outside its own key.",
+      "A registry key comes back also when one of its texts has a line such as [Section].",
+      "With backups on, a copy that a backup already holds is never written over."
     ]
   },
   "requirements": [

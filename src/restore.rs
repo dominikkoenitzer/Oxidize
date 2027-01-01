@@ -74,6 +74,10 @@ pub fn restore_replacing(
     for ((i, entry), ready) in manifest.entries.iter().enumerate().zip(ready).rev() {
         // A copy inside one this run moved home went home with it.
         let home = came_home(i) || went_along(&copies_moved, &entry.undo);
+        // A partial copy that fills in what its folder lacks puts back a copy of an entry inside it too, also when it stops after.
+        let fills = !dry_run
+            && ready.is_ok()
+            && matches!(&entry.undo, Undo::MoveBack { from, to, partial: true } if missing_part(from, to));
         let mut differs = None;
         let result = match ready {
             Err(e) => Err(e),
@@ -91,6 +95,9 @@ pub fn restore_replacing(
             copies_moved.extend(copies(&manifest.entries, [i]));
             // Noted at once, so a run cut off before its end still knows; one that cannot be noted is recorded at the end.
             let _ = note(&mut notes, &info.path, i);
+        }
+        if fills {
+            copies_moved.extend(copies(&manifest.entries, [i]));
         }
         out.push(RestoreItem {
             path: entry.path.clone(),
@@ -110,6 +117,11 @@ pub fn restore_replacing(
         prune_empty_dirs(&info.path.join("files"));
     }
     Ok(out)
+}
+
+/// Does `text` read whole as `reg export` writes the key `root`, with no section outside it?
+pub(crate) fn reads_as_export(text: &str, root: &str) -> bool {
+    now::reads_as_export(text, root)
 }
 
 /// Note entry `i` as home, right after its copy moved.
@@ -331,9 +343,17 @@ fn check(action: &Undo, came_home: bool, dry_run: bool) -> Result<()> {
         Undo::MoveBack { from, to, partial } => match (there(from)?, there(to)?) {
             (true, true) if *partial && missing_part(from, to) => match made_anew(from, to)? {
                 n if n > 0 && dry_run => anyhow::bail!(MADE_ANEW),
+                // The real run puts back what is missing, then stops where the rest of the copy may not go.
+                _ if dry_run => copy_may_go(from),
                 _ => Ok(()),
             },
-            (true, true) if *partial && nothing_taken(from, to)? => Ok(()),
+            (true, true) if *partial && nothing_taken(from, to)? => {
+                if dry_run {
+                    copy_may_go(from)
+                } else {
+                    Ok(())
+                }
+            }
             (true, true) => anyhow::bail!("already exists: {}", to.display()),
             (false, false) => {
                 anyhow::bail!("the quarantined copy is missing: {}", from.display())
@@ -348,6 +368,14 @@ fn check(action: &Undo, came_home: bool, dry_run: bool) -> Result<()> {
         Undo::RawValueWrite { vtype, .. } => reg_type(*vtype)
             .map(|_| ())
             .with_context(|| format!("unknown registry value type {vtype}")),
+    }
+}
+
+/// Why the protected list keeps the rest of a copy where it is, as the real run asks before it removes it.
+fn copy_may_go(from: &Path) -> Result<()> {
+    match crate::clean::protect::refusal(from, true) {
+        Some(why) => anyhow::bail!(why),
+        None => Ok(()),
     }
 }
 
@@ -851,6 +879,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_text_value_with_a_line_in_brackets_is_no_section_of_its_own() {
+        let root = backup::TestDir::new("oxidize_restore_reg_lines");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("export.reg");
+        let own = r"HKEY_CURRENT_USER\SOFTWARE\Example Vendor";
+        let write = |body: &str| {
+            let text = format!("Windows Registry Editor Version 5.00\r\n\r\n[{own}]\r\n{body}");
+            let mut bytes = vec![0xFF, 0xFE];
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            fs::write(&file, &bytes).unwrap();
+        };
+        // A text over lines is written as it is, so a line of it may read like a section.
+        let notes = "\"Notes\"=\"one\r\n[two]\r\n[-three]\r\n\\\"[four]\\\"\r\n\"\r\n\"Path\"=\"C:\\\\\"\r\n\r\n";
+        write(&format!(
+            "{notes}[{own}\\Settings]\r\n\"Size\"=dword:00000002\r\n\r\n"
+        ));
+        assert!(backup::reg_file_in_scope(&file, Some(own)).is_ok());
+        assert!(backup::reg_file_in_scope(&file, None).is_ok());
+
+        let run = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        for planted in [
+            // A section after the text still counts.
+            format!("{notes}[HKEY_CURRENT_USER\\SOFTWARE\\Other]\r\n\"Size\"=dword:00000002\r\n"),
+            // A line that names a key counts also inside a text.
+            format!("\"Notes\"=\"one\r\n[{run}]\r\n\"\r\n"),
+            format!("\"Notes\"=\"one\r\n[\t-\u{a0}{run}]\r\n\"\r\n"),
+            // A file reg export would not write is read line by line, as before.
+            format!("; \"\r\n[{run}]\r\n\"x\"=\"C:\\\\x.exe\"\r\n"),
+        ] {
+            write(&planted);
+            assert!(
+                backup::reg_file_in_scope(&file, Some(own)).is_err(),
+                "{planted}"
+            );
+        }
+    }
+
     /// A key of the test's own, gone again at the end.
     struct TestKey(String);
 
@@ -887,6 +955,85 @@ mod tests {
             data: data.to_string(),
             vtype: 1,
         }
+    }
+
+    #[test]
+    fn an_export_that_passes_the_check_writes_only_its_own_key() {
+        let root = backup::TestDir::new("oxidize_restore_reg_own");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("export.reg");
+        let own = TestKey::new("Own");
+        let full = format!(r"HKEY_CURRENT_USER\{}", own.0);
+        let mut wrote = Vec::new();
+        for (i, form) in [
+            "[KEY]\r\nVALUE",
+            "[KEY] x\r\nVALUE",
+            "[KEY]x\r\nVALUE",
+            "[KEY];x\r\nVALUE",
+            "[KEY\r\nVALUE",
+            "; x\r[KEY]\r\nVALUE",
+            "; x\r[KEY]\rVALUE",
+            "\"a\"=\"b\"\r[KEY]\r\nVALUE",
+            "\"a\"=\"b\r[KEY]\r\nVALUE\"\r\n",
+            "\"a\"=\"b\" [KEY]\r\nVALUE",
+            "\"a\"=dword:00000001 [KEY]\r\nVALUE",
+            "x[KEY]\r\nVALUE",
+            "\u{feff}[KEY]\r\nVALUE",
+            "\u{a0}[KEY]\r\nVALUE",
+            "; x\u{b}[KEY]\r\nVALUE",
+            "; x\u{c}[KEY]\r\nVALUE",
+            "; x\u{85}[KEY]\r\nVALUE",
+            "; x\u{2028}[KEY]\r\nVALUE",
+            "; x\0[KEY]\r\nVALUE",
+            "\0[KEY]\r\nVALUE",
+            "[KEY]\0\r\nVALUE",
+            "[\r\nKEY]\r\nVALUE",
+            "[KEY]x]\r\nVALUE",
+            "[KEY\0x]\r\nVALUE",
+            "[KEY]\\x]\r\nVALUE",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let other = TestKey::new(&format!("Other{i}n"));
+            let body = form
+                .replace("KEY", &format!(r"HKEY_CURRENT_USER\{}", other.0))
+                .replace("VALUE", "\"Size\"=\"1\"\r\n");
+            let text = format!(
+                "Windows Registry Editor Version 5.00\r\n\r\n[{full}]\r\n\"Size\"=\"1\"\r\n{body}"
+            );
+            let mut bytes = vec![0xFF, 0xFE];
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            fs::write(&file, &bytes).unwrap();
+            let passes = backup::reg_file_in_scope(&file, Some(&full)).is_ok();
+            let _ = backup::import_registry_file(&file);
+            if passes && other.get("Size").is_some() {
+                wrote.push(form);
+            }
+        }
+        // The key a manifest names can be changed as well.
+        for (tail, form) in ["]x", "]", "\0x", "]\\x", " ]x"].into_iter().enumerate() {
+            let other = TestKey::new(&format!("Named{tail}n"));
+            let named = format!(r"HKEY_CURRENT_USER\{}{form}", other.0);
+            let _gone = TestKey(format!("{}{}", other.0, form.replace('\0', "")));
+            let text = format!(
+                "Windows Registry Editor Version 5.00\r\n\r\n[{named}]\r\n\"Size\"=\"1\"\r\n"
+            );
+            let mut bytes = vec![0xFF, 0xFE];
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            fs::write(&file, &bytes).unwrap();
+            let passes = backup::reg_file_in_scope(&file, Some(&named)).is_ok();
+            let _ = backup::import_registry_file(&file);
+            if passes && other.get("Size").is_some() {
+                wrote.push(form);
+            }
+        }
+        assert!(own.get("Size").is_some());
+        assert!(wrote.is_empty(), "{wrote:?}");
     }
 
     #[test]
@@ -1545,6 +1692,45 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_inside_a_partly_removed_one_is_home_once_that_put_it_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = fixture("inside_partly");
+        let app = root.join("app");
+        fs::create_dir_all(app.join("sub")).unwrap();
+        fs::write(app.join("a.txt"), "first").unwrap();
+        fs::write(app.join(r"sub\b.txt"), "inner").unwrap();
+        fs::write(app.join("z.txt"), "last").unwrap();
+        let mut session = BackupSession::new("Oxidize Test inside partly").unwrap();
+        let _cleanup = cleanup(&session, &[&root]);
+        session
+            .quarantine(LeftoverKind::Directory, &app.join("sub"))
+            .unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(app.join("z.txt"))
+            .unwrap();
+        let err = session
+            .quarantine(LeftoverKind::Directory, &app)
+            .unwrap_err();
+        drop(held);
+        assert!(format!("{err:#}").contains("partially removed"), "{err:#}");
+        fs::write(app.join("z.txt"), "changed").unwrap();
+
+        // Newest first: the outer folder puts back what it lacks, the one inside it among that.
+        let dry = restore(&listed(&session), true).unwrap();
+        let items = restore(&listed(&session), false).unwrap();
+        for said in [&dry, &items] {
+            assert_eq!(said[0].result.as_ref().unwrap_err(), MADE_ANEW);
+            assert!(said[1].result.is_ok(), "{said:?}");
+        }
+        assert_eq!(fs::read_to_string(app.join(r"sub\b.txt")).unwrap(), "inner");
+        assert!(listed(&session).restored.is_none());
+        let again = restore(&listed(&session), false).unwrap();
+        assert!(again[1].result.is_ok(), "{again:?}");
+    }
+
+    #[test]
     fn a_partly_removed_folder_with_nothing_changed_comes_back_whole() {
         let (app, session, _cleanup) = partly_removed("partly_unchanged");
         for dry_run in [true, false] {
@@ -1556,6 +1742,33 @@ mod tests {
         assert!(!session.root().join("files").exists());
         let again = restore(&listed(&session), false).unwrap();
         assert!(again.iter().all(|i| i.result.is_ok()), "{again:?}");
+    }
+
+    #[test]
+    fn a_dry_run_of_a_partly_removed_folder_says_what_keeps_its_copy() {
+        let (app, session, _cleanup) = partly_removed("partly_kept");
+        // A protected entry over the backup keeps the rest of the copy where it is.
+        let list = app.with_file_name(r"list\Oxidize\protected.txt");
+        fs::create_dir_all(list.parent().unwrap()).unwrap();
+        fs::write(&list, format!("{}\r\n", session.root().display())).unwrap();
+        crate::clean::protect::use_test_list(&list);
+
+        let dry = restore(&listed(&session), true).unwrap();
+        let items = restore(&listed(&session), false).unwrap();
+        let why = items[0].result.as_ref().unwrap_err();
+        assert!(why.contains("protected list"), "{why}");
+        assert_eq!(dry[0].result.as_ref().unwrap_err(), why);
+        assert!(app.join("a.txt").exists());
+
+        // With what was missing back, nothing is; the rest of the copy is kept all the same.
+        let dry = restore(&listed(&session), true).unwrap();
+        let items = restore(&listed(&session), false).unwrap();
+        assert_eq!(dry[0].result, items[0].result);
+        assert!(items[0]
+            .result
+            .as_ref()
+            .unwrap_err()
+            .contains("protected list"));
     }
 
     #[test]

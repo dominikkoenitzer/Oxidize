@@ -284,6 +284,11 @@ fn first_section(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Does `text` read whole as `reg export` writes the key `root`, with no section outside it?
+pub(super) fn reads_as_export(text: &str, root: &str) -> bool {
+    parse(text, root).is_some()
+}
+
 /// The keys and values of a registry export, by their paths below `root`. None when any of it reads otherwise than `reg export` writes it.
 fn parse(text: &str, root: &str) -> Option<Keys> {
     let root = root.to_lowercase();

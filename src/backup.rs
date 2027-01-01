@@ -1040,11 +1040,20 @@ pub fn reg_file_in_scope(path: &Path, key: Option<&str>) -> Result<()> {
     {
         bail!("not a registry export");
     }
-    let sections: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter_map(|l| l.strip_prefix('[').and_then(|l| l.strip_suffix(']')))
+    // `reg import` ends a line at a carriage return alone too, and reads a section up to its bracket.
+    let opened: Vec<&str> = text
+        .split(['\r', '\n'])
+        .filter_map(|l| l.trim().strip_prefix('['))
         .collect();
+    let names_a_key = |l: &str| {
+        l.to_lowercase()
+            .trim_start_matches(|c: char| !c.is_alphanumeric())
+            .starts_with("hk")
+    };
+    if let Some(line) = opened.iter().find(|l| !l.ends_with(']') && names_a_key(l)) {
+        bail!("the export holds a line that is no whole section: [{line}");
+    }
+    let sections: Vec<&str> = opened.iter().filter_map(|l| l.strip_suffix(']')).collect();
     let Some(first) = sections.first() else {
         bail!("the export holds no key");
     };
@@ -1055,11 +1064,20 @@ pub fn reg_file_in_scope(path: &Path, key: Option<&str>) -> Result<()> {
     let Some(sub) = sub else {
         bail!("{root} is in neither hive a removal takes from");
     };
+    // Windows reads the name only up to a NUL.
+    if sub.contains('\0') {
+        bail!("the name of the key holds a NUL");
+    }
     if crate::registry::is_shared_root_key(sub) {
         bail!("{root} is a key every program shares");
     }
+    // In a file that reads whole as `reg export` writes it, a line that names no key is a line of a text.
+    let exported = crate::restore::reads_as_export(&text, &root);
     for section in &sections {
         let s = section.to_lowercase();
+        if exported && !names_a_key(section) {
+            continue;
+        }
         if s.starts_with('-') {
             bail!("the export deletes [{section}]");
         }
@@ -1117,6 +1135,10 @@ fn rename(from: &Path, to: &Path) -> bool {
             return false;
         }
     }
+    // A rename replaces a file at `to`, which is another copy's.
+    if !matches!(fs::symlink_metadata(to), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return false;
+    }
     fs::rename(from, to).is_ok()
 }
 
@@ -1127,6 +1149,14 @@ fn copy_then_remove(
     before_remove: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let to_was_there = fs::symlink_metadata(to).is_ok();
+    // What is there already is another copy's, so nothing of it is written over.
+    if to_was_there && lands_on_a_file(from, to) {
+        bail!(
+            "{} already holds something where {} has a file, so nothing was moved",
+            to.display(),
+            from.display()
+        );
+    }
     if let Err(e) = copy_recursive(from, to) {
         // A copy that stopped halfway is no copy; left there it would stand in for the original.
         if !to_was_there {
@@ -1156,6 +1186,28 @@ fn copy_then_remove(
             .with_context(|| format!("removing {} (copy rolled back)", from.display()));
     }
     Ok(())
+}
+
+/// Would anything of `from` land on something at `to` that is not a folder? What at `to` cannot be read counts as if it would.
+fn lands_on_a_file(from: &Path, to: &Path) -> bool {
+    let Ok(here) = fs::symlink_metadata(from) else {
+        return false;
+    };
+    let there = match fs::symlink_metadata(to) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(there) => there,
+    };
+    if !(here.is_dir() && there.is_dir()) {
+        return true;
+    }
+    fs::read_dir(from).map_or(true, |entries| {
+        entries.into_iter().any(|e| {
+            e.map_or(true, |e| {
+                lands_on_a_file(&e.path(), &to.join(e.file_name()))
+            })
+        })
+    })
 }
 
 /// Everything in the copy is still at the original. Anything missing, or
@@ -2530,6 +2582,30 @@ mod tests {
         );
         drop(held);
         assert_eq!(fs::read_to_string(src.join("z.txt")).unwrap(), "last");
+    }
+
+    #[test]
+    fn a_move_never_writes_over_a_file_already_at_its_place() {
+        let root = test_path("oxidize_move_over_test");
+        let _cleanup = TestCleanup(vec![root.clone()]);
+        let _ = fs::remove_dir_all(&root);
+        let (src, earlier) = (root.join("app"), root.join("copy"));
+        let a_bin = |dir: &Path| dir.join("cache").join("a.bin");
+        fs::create_dir_all(src.join("cache")).unwrap();
+        fs::write(a_bin(&src), "new").unwrap();
+        fs::write(src.join("settings.ini"), "x=1").unwrap();
+        // The copy an earlier entry keeps of the folder inside, before the program wrote it anew.
+        fs::create_dir_all(earlier.join("cache")).unwrap();
+        fs::write(a_bin(&earlier), "inner").unwrap();
+
+        move_path(&src, &earlier).unwrap_err();
+        assert_eq!(fs::read_to_string(a_bin(&earlier)).unwrap(), "inner");
+        assert_eq!(fs::read_to_string(a_bin(&src)).unwrap(), "new");
+        assert_eq!(fs::read_to_string(src.join("settings.ini")).unwrap(), "x=1");
+        // A file by itself neither.
+        move_path(&a_bin(&src), &a_bin(&earlier)).unwrap_err();
+        assert_eq!(fs::read_to_string(a_bin(&earlier)).unwrap(), "inner");
+        assert_eq!(fs::read_to_string(a_bin(&src)).unwrap(), "new");
     }
 
     #[test]

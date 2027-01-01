@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.36, 2027-01-01
+
+- Restoring now refuses a backup file that was changed to write outside its
+  own key.
+- A registry key comes back also when one of its texts has a line in brackets,
+  such as `[Section]`. Before, such a backup was refused.
+- With backups on, a folder is never moved over a copy that the same backup
+  already holds. It stays where it is, and Oxidize says why.
+- A folder inside one that was only partly removed counts as restored once the
+  outer one has brought it back.
+- The dry run of a restore says when the protected list keeps the copy of a
+  partly removed folder.
+
 ## 0.2.35, 2026-12-31
 
 - A program's folders are looked into before they are listed, wherever they
