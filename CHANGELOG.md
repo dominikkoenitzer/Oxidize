@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- A scan for `Steam App` and a number, the name of a Steam game's uninstall
+  entry, no longer lists parts of Steam itself. It lists the keys Steam left
+  of that game, and `oxidize orphans` lists such an entry when it is empty.
+
 ## 0.2.36, 2027-01-01
 
 - Restoring now refuses a backup file that was changed to write outside its

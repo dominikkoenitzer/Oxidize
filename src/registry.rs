@@ -446,6 +446,13 @@ pub fn key_absent(hive: Hive, subpath: &str) -> bool {
     )
 }
 
+/// Is the key there with nothing in it, no value and no key? One that cannot be read is not.
+pub fn is_bare_key(hive: Hive, subpath: &str) -> bool {
+    open_read(hive, subpath)
+        .and_then(|key| key.query_info().ok())
+        .is_some_and(|info| info.values == 0 && info.sub_keys == 0)
+}
+
 /// Delete a single value under `subpath`.
 pub fn delete_value(hive: Hive, subpath: &str, value_name: &str) -> io::Result<()> {
     let key = predef(hive).open_subkey_with_flags(subpath, KEY_SET_VALUE | KEY_WOW64_64KEY)?;

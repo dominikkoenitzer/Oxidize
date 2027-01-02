@@ -2012,6 +2012,10 @@ pub enum PublisherSource {
 /// backup of its removal holds, or from the company Windows cached for the
 /// files it shows under that name.
 pub fn publisher_hint(name: &str) -> Option<(String, PublisherSource)> {
+    // Such a name matches by its number alone, so no publisher is used or shown.
+    if steam_app_id(name).is_some() {
+        return None;
+    }
     crate::backup::recorded_publisher(name)
         .map(|p| (p, PublisherSource::Backup))
         .or_else(|| records::cached_company(name).map(|p| (p, PublisherSource::CachedName)))
@@ -2081,6 +2085,15 @@ pub fn removed_program_target_with(
     }
 }
 
+/// The number in `Steam App 431960`, the name Steam gives the uninstall entry of a game. It names the store, never the game.
+pub(crate) fn steam_app_id(name: &str) -> Option<&str> {
+    const FORM: &str = "steam app ";
+    let name = name.trim();
+    let id = name.get(FORM.len()..)?;
+    let form = name.get(..FORM.len())?.eq_ignore_ascii_case(FORM);
+    (form && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
 /// Identity from a display name and publisher.
 pub fn name_target(name: &str, publisher: Option<&str>) -> ScanTarget {
     let publisher_tokens = publisher.map(significant_tokens).unwrap_or_default();
@@ -2120,6 +2133,14 @@ pub fn name_target(name: &str, publisher: Option<&str>) -> ScanTarget {
         other_installs: Vec::new(),
         publisher_guessed: false,
     };
+    // The only word of such a name is the store's: taken for the game's, it would hand over the store itself.
+    if steam_app_id(name).is_some() {
+        target.name_tokens.clear();
+        target.publisher_tokens.clear();
+        target.publisher = None;
+        target.lone_words_match = false;
+        return target;
+    }
     // "Python Launcher" by the Python Software Foundation boils down to
     // "python", the vendor's word, which every product of theirs carries; the
     // word that says which one it is, "launcher", is too common to match on.
@@ -4711,6 +4732,72 @@ fn scan_run_keys(target: &ScanTarget, out: &mut Vec<Leftover>) {
     }
 }
 
+const STEAM_APPS: &str = r"Software\Valve\Steam\Apps";
+
+fn uninstall_bases() -> [(Hive, &'static str); 3] {
+    use crate::model::RegistryView::{Native64, Wow6432};
+    [
+        (Hive::LocalMachine, Native64.uninstall_base()),
+        (Hive::LocalMachine, Wow6432.uninstall_base()),
+        (Hive::CurrentUser, Native64.uninstall_base()),
+    ]
+}
+
+/// The keys Steam leaves of a game it removed: the uninstall entry with nothing in it, and the key it kept for the game. None while the game is installed.
+fn scan_steam_game(id: &str, bases: &[(Hive, &str)], apps: &str, out: &mut Vec<Leftover>) {
+    let entries: Vec<(Hive, String)> = bases
+        .iter()
+        .map(|(hive, base)| (*hive, format!(r"{base}\Steam App {id}")))
+        .filter(|(hive, key)| registry::key_exists(*hive, key))
+        .collect();
+    let own = format!(r"{apps}\{id}");
+    // A game on its first download has its key before it counts as installed.
+    let in_use = ["Installed", "Updating"]
+        .iter()
+        .any(|value| registry::read_u32(Hive::CurrentUser, &own, value) == Some(1));
+    if in_use
+        || entries
+            .iter()
+            .any(|(h, key)| !registry::is_bare_key(*h, key))
+    {
+        return;
+    }
+    for (hive, key) in entries {
+        let reason = "uninstall entry with nothing in it";
+        out.push(Leftover::reg_key(hive, key, Confidence::High, reason));
+    }
+    if registry::key_exists(Hive::CurrentUser, &own) {
+        let reason = "Steam's key for the removed game";
+        out.push(Leftover::reg_key(
+            Hive::CurrentUser,
+            own,
+            Confidence::High,
+            reason,
+        ));
+    }
+}
+
+/// The uninstall entries of Steam games with nothing in them. Windows keeps empty entries of its own there, so only this form counts.
+pub(crate) fn bare_steam_entries() -> Vec<Leftover> {
+    bare_steam_entries_in(&uninstall_bases())
+}
+
+fn bare_steam_entries_in(bases: &[(Hive, &str)]) -> Vec<Leftover> {
+    let mut out = Vec::new();
+    for (hive, base) in bases {
+        for name in registry::enum_subkeys(*hive, base) {
+            let key = format!(r"{base}\{name}");
+            if steam_app_id(&name).is_some() && registry::is_bare_key(*hive, &key) {
+                let reason = "uninstall entry of a removed game, with nothing in it";
+                let mut item = Leftover::reg_key(*hive, &key, Confidence::High, reason);
+                item.seen = Some(Arc::new(again::Seen::of_bare(*hive, &key)));
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
 /// `vendor_alone`: no other installed program comes from the same publisher,
 /// so the publisher's own key under `HKCU\Software` is this program's.
 fn scan_registry(target: &ScanTarget, installed: bool, vendor_alone: bool) -> Vec<Leftover> {
@@ -4729,6 +4816,14 @@ fn scan_registry(target: &ScanTarget, installed: bool, vendor_alone: bool) -> Ve
                 ));
             }
         }
+    }
+
+    let entry = target.registry.as_ref().map(|(key, _)| key.as_str());
+    let id = entry
+        .and_then(steam_app_id)
+        .or_else(|| steam_app_id(&target.display_name));
+    if let Some(id) = id.filter(|_| !installed) {
+        scan_steam_game(id, &uninstall_bases(), STEAM_APPS, &mut out);
     }
 
     for (hive, base) in software_roots() {
@@ -5523,6 +5618,100 @@ mod tests {
         let mut out = Vec::new();
         scan_software_root(Hive::CurrentUser, &root.0, &t, true, &mut out);
         assert_eq!(subpaths(&out), vec![format!(r"{vendor}\Brightway Notes")]);
+    }
+
+    #[test]
+    fn the_number_of_a_steam_game_is_never_the_store() {
+        assert_eq!(steam_app_id("Steam App 9990001"), Some("9990001"));
+        assert_eq!(steam_app_id(" steam app 9990001 "), Some("9990001"));
+        for other in [
+            "Steam",
+            "Steam App",
+            "Steam App ",
+            "Steam App 12b",
+            "Étoile App 1",
+        ] {
+            assert_eq!(steam_app_id(other), None, "{other}");
+        }
+        for publisher in [None, Some("Valve"), Some("Valve Corporation")] {
+            let t = name_target("Steam App 9990001", publisher);
+            for theirs in [
+                "Steam",
+                "Steam Client Service",
+                "Valve",
+                "Steam App 9990002",
+            ] {
+                assert!(name_hit(theirs, &t).is_none(), "{theirs}");
+                assert!(!is_exact_product(theirs, &t), "{theirs}");
+                assert!(!matches_publisher(theirs, &t), "{theirs}");
+                assert!(!is_publisher_exactly(theirs, &t), "{theirs}");
+            }
+            let run = r#""C:\Program Files (x86)\Steam\steam.exe" -silent"#;
+            assert!(match_run_value("Steam", run, &t).is_none());
+            let exe = Path::new(r"C:\Program Files (x86)\Common Files\Steam\steamservice.exe");
+            assert!(match_exe_item("Steam Client Service", Some(exe), &t).is_none());
+            assert!(!path_names_product(exe, &t));
+        }
+        // The store itself is still found by its own name.
+        assert!(name_hit("Steam", &name_target("Steam", Some("Valve Corporation"))).is_some());
+    }
+
+    #[test]
+    fn what_steam_leaves_of_a_removed_game_is_found() {
+        let root = TestKey(format!(
+            r"Software\OxidizeSteamGameTest{}",
+            std::process::id()
+        ));
+        let uninstall = format!(r"{}\Uninstall", root.0);
+        let apps = format!(r"{}\Apps", root.0);
+        let bases = [(Hive::CurrentUser, uninstall.as_str())];
+        let make = |key: &str| {
+            winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+                .create_subkey(key)
+                .unwrap()
+                .0
+        };
+        let entry = format!(r"{uninstall}\Steam App 9990001");
+        make(&entry);
+        // Windows' own empty entry and another game that is there.
+        make(&format!(r"{uninstall}\AddressBook"));
+        set_test_value(
+            &format!(r"{uninstall}\Steam App 9990002"),
+            "DisplayName",
+            "Quillmark",
+        );
+        let game = make(&format!(r"{apps}\9990001"));
+        game.set_value("Installed", &0u32).unwrap();
+        make(&format!(r"{apps}\9990002"));
+        let found = |id: &str| {
+            let mut out = Vec::new();
+            scan_steam_game(id, &bases, &apps, &mut out);
+            subpaths(&out)
+        };
+        assert_eq!(
+            found("9990001"),
+            [format!(r"{apps}\9990001"), entry.clone()]
+        );
+        assert!(found("9990002").is_empty());
+        assert!(found("9990003").is_empty());
+
+        let bare = bare_steam_entries_in(&bases);
+        assert_eq!(subpaths(&bare), [entry.as_str()]);
+        let again = again::Again::new(&bare, &|| panic!("nothing to read")).unwrap();
+        assert!(!again.changed(&bare[0]));
+
+        // The game is put back: both keys are its own again.
+        game.set_value("Installed", &1u32).unwrap();
+        assert!(found("9990001").is_empty());
+        game.set_value("Installed", &0u32).unwrap();
+        game.set_value("Updating", &1u32).unwrap();
+        assert!(found("9990001").is_empty());
+        game.set_value("Updating", &0u32).unwrap();
+        assert!(!found("9990001").is_empty());
+        set_test_value(&entry, "DisplayName", "Quillmark Two");
+        assert!(found("9990001").is_empty());
+        assert!(bare_steam_entries_in(&bases).is_empty());
+        assert!(again.changed(&bare[0]));
     }
 
     #[test]

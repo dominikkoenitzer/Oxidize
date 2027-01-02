@@ -172,7 +172,8 @@ pub struct ScanArgs {
 #[derive(Args, Debug)]
 pub struct OrphansArgs {
     /// Remove PATH entries, autostart values, services and tasks that point
-    /// to files that no longer exist. Folders are listed only.
+    /// to files that no longer exist, and the empty uninstall entries of
+    /// removed Steam games. Folders are listed only.
     #[arg(long)]
     pub remove: bool,
 }

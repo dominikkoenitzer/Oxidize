@@ -70,6 +70,8 @@ pub struct Seen {
     unclaimed: bool,
     /// The list held the item because this file or folder was gone.
     gone: Option<PathBuf>,
+    /// The list held the item because this key had nothing in it.
+    bare: Option<(Hive, String)>,
     then: Installed,
 }
 
@@ -79,6 +81,7 @@ impl Seen {
             target: Some(target.clone()),
             unclaimed: false,
             gone: None,
+            bare: None,
             then,
         }
     }
@@ -89,6 +92,21 @@ impl Seen {
             target: None,
             unclaimed: false,
             gone: Some(gone),
+            bare: None,
+            then: Installed {
+                programs: Vec::new(),
+                apps: None,
+            },
+        }
+    }
+
+    /// For a key that had nothing in it.
+    pub fn of_bare(hive: Hive, subpath: &str) -> Seen {
+        Seen {
+            target: None,
+            unclaimed: false,
+            gone: None,
+            bare: Some((hive, subpath.to_string())),
             then: Installed {
                 programs: Vec::new(),
                 apps: None,
@@ -102,6 +120,7 @@ impl Seen {
             target: target.cloned(),
             unclaimed: true,
             gone: None,
+            bare: None,
             then,
         }
     }
@@ -171,6 +190,11 @@ impl Since {
             apps,
         };
         if let Some(target) = &seen.target {
+            // Installed again, the game goes by its own name: only the number in its key says it is the same.
+            if let Some(id) = steam_app_id(&target.display_name) {
+                let game = |p: &Program| steam_app_id(&p.registry_key) == Some(id);
+                since.itself |= since.programs.iter().any(game);
+            }
             let named = |a: &Package| {
                 rules::carries_name(
                     &target.name_tokens,
@@ -305,7 +329,7 @@ pub struct Again {
 impl Again {
     /// Reads only when a list came with what it was made from: build output has no owner to ask about.
     pub fn new(items: &[Leftover], read: &dyn Fn() -> Result<Installed>) -> Result<Again> {
-        let owned = |s: &Arc<Seen>| s.gone.is_none();
+        let owned = |s: &Arc<Seen>| s.gone.is_none() && s.bare.is_none();
         let asked = items.iter().any(|l| l.seen.as_ref().is_some_and(owned));
         Ok(Again {
             now: if asked { Some(read()?) } else { None },
@@ -317,6 +341,9 @@ impl Again {
     pub fn changed(&self, item: &Leftover) -> bool {
         if let Some(gone) = item.seen.as_ref().and_then(|s| s.gone.as_deref()) {
             return !system::is_missing(gone);
+        }
+        if let Some((hive, key)) = item.seen.as_ref().and_then(|s| s.bare.as_ref()) {
+            return !registry::is_bare_key(*hive, key) && !registry::key_absent(*hive, key);
         }
         let (Some(seen), Some(now)) = (&item.seen, &self.now) else {
             return false;
@@ -390,6 +417,24 @@ mod tests {
         assert!(!again.changed(&run));
         fs::write(&exe, "x").unwrap();
         assert!(again.changed(&run));
+    }
+
+    #[test]
+    fn what_was_left_of_a_steam_game_stays_when_the_game_is_back() {
+        let target = name_target("Steam App 9990001", None);
+        let own = r"Software\Valve\Steam\Apps\9990001";
+        let mut item = Leftover::reg_key(Hive::CurrentUser, own, Confidence::High, "test");
+        let then = installed(&[], &[]);
+        item.seen = Some(Arc::new(Seen::of_scan(&target, then)));
+        let changed = |key: &str| {
+            let mut game = program("Quillmark", "Lantern Row", r"D:\Games\Quillmark");
+            game.registry_key = key.to_string();
+            let now = || Ok(installed(&[&game], &[]));
+            let again = Again::new(std::slice::from_ref(&item), &now).unwrap();
+            again.changed(&item)
+        };
+        assert!(changed("Steam App 9990001"));
+        assert!(!changed("Steam App 9990002"));
     }
 
     fn program(name: &str, publisher: &str, folder: &str) -> Program {
