@@ -25,8 +25,8 @@ $zipPath = [IO.Path]::GetFullPath([IO.Path]::Combine((Get-Location).Path, $Zip))
 if (-not $Check) {
     $dir = Split-Path -Parent $zipPath
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory $dir | Out-Null }
-    # With autocrlf off, the zip holds the files as git stores them, whatever the checkout did to line endings.
-    git -c core.autocrlf=false archive --format=zip --prefix=oxidize/ -o $zipPath $tree
+    # With autocrlf off, the zip holds the files as git stores them, whatever the checkout did to line endings. One fixed time keeps the zip the same for the same files.
+    git -c core.autocrlf=false archive --format=zip '--mtime=1980-01-01 00:00:00' --prefix=oxidize/ -o $zipPath $tree
     if ($LASTEXITCODE -ne 0) { throw "git archive failed for $tree" }
 }
 

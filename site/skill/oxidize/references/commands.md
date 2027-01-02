@@ -78,7 +78,7 @@ Finds a program's leftovers. Reads only unless `--remove` is given.
 
 `oxidize orphans [--remove]`
 
-Lists folders no installed program claims, and PATH entries, autostart values, services and tasks that point to files that no longer exist, and the empty uninstall entries of removed Steam games. Reads only unless `--remove` is given.
+Lists folders no installed program claims, and PATH entries, autostart values, native messaging hosts of browsers, services and tasks that point to files that no longer exist, and the empty uninstall entries of removed Steam games. Reads only unless `--remove` is given.
 
 - `--remove`: remove the dangling references, after a question. The folders are listed only and never removed by this command.
 
@@ -167,7 +167,7 @@ Reads only. Without `--check` it prints the protected list; with `--json`, its `
 
 ## Where it looks
 
-Registry keys and values under `SOFTWARE` in HKCU and HKLM, in both the 32- and 64-bit views, App Paths and autostart entries. Folders under Program Files, ProgramData, AppData, the Start Menu, Startup and the Desktop. Services, scheduled tasks, firewall rules and PATH entries. Link types (`name://` links) and file types whose command runs from the program's folder, open-with entries, shortcuts, scheduled tasks and autostart values that lead into the program's folder whatever they are called, its folders in the user's temp folder, other uninstall entries left pointing into it, and the vendor's own key under `HKCU\Software` when nothing else of the vendor's is installed. Where other programs registered themselves in that key, as with a browser's native messaging hosts, only the subkeys that go with the program are taken. COM classes whose servers are all files of the program go too, and once the program is gone, so do the notification settings, Start menu records and taskbar usage Windows keeps under its app id (`com.vendor.product`). A vendor folder or key that held nothing but the program goes with it.
+Registry keys and values under `SOFTWARE` in HKCU and HKLM, in both the 32- and 64-bit views, App Paths and autostart entries, and native messaging hosts in Chrome, Chromium, Edge and Brave whose manifest lies in the program's folder. Folders under Program Files, ProgramData, AppData, the Start Menu, Startup and the Desktop. Services, scheduled tasks, firewall rules and PATH entries. Link types (`name://` links) and file types whose command runs from the program's folder, open-with entries, shortcuts, scheduled tasks and autostart values that lead into the program's folder whatever they are called, its folders in the user's temp folder, other uninstall entries left pointing into it, and the vendor's own key under `HKCU\Software` when nothing else of the vendor's is installed. Where other programs registered themselves in that key, as with a browser's native messaging hosts, only the subkeys that go with the program are taken. COM classes whose servers are all files of the program go too, and once the program is gone, so do the notification settings, Start menu records and taskbar usage Windows keeps under its app id (`com.vendor.product`). A vendor folder or key that held nothing but the program goes with it.
 
 ## What it never removes
 

@@ -7,9 +7,10 @@ matches.
 oxidize uninstall "Example Player"
 oxidize scan "Example Player"         works after the program is gone
 oxidize scan "Example Player" --remove
-oxidize orphans --remove              drops PATH entries, autostart values, services
-                                      and tasks whose files no longer exist, and
-                                      empty entries of removed Steam games
+oxidize orphans --remove              drops PATH entries, autostart values, browser
+                                      entries, services and tasks whose files no
+                                      longer exist, and empty entries of removed
+                                      Steam games
 ```
 
 `oxidize scan <program> --remove` is for leftovers of a program that is
@@ -289,17 +290,18 @@ list either, so nothing is removed or cleaned, and the run says so.
 ## What gets checked
 
 Registry keys and values under `SOFTWARE` in HKCU and HKLM, both 32- and
-64-bit views, App Paths and autostart entries. Folders under Program Files,
-ProgramData, AppData, the Start Menu, Startup and the Desktop. Services,
-scheduled tasks, firewall rules and PATH entries. Link types (`name://`
-links, also the ones a browser hands to the program), file types and
-open-with entries whose command runs from the program's folder, shortcuts
-that lead into it whatever they are called, its folders in your temp folder,
-other uninstall entries left pointing into it, and the vendor's own key in
-your registry when nothing else of theirs is installed, Store apps included.
-Windows' own locations are never touched, and a vendor folder that also holds
-other products is never removed as a whole. One that held nothing but the
-program, folder or key, goes with it.
+64-bit views, App Paths and autostart entries, and the entries that let
+extensions in Chrome, Chromium, Edge and Brave talk to a program. Folders
+under Program Files, ProgramData, AppData, the Start Menu, Startup and the
+Desktop. Services, scheduled tasks, firewall rules and PATH entries. Link
+types (`name://` links, also the ones a browser hands to the program), file
+types and open-with entries whose command runs from the program's folder,
+shortcuts that lead into it whatever they are called, its folders in your
+temp folder, other uninstall entries left pointing into it, and the vendor's
+own key in your registry when nothing else of theirs is installed, Store
+apps included. Windows' own locations are never touched, and a vendor folder
+that also holds other products is never removed as a whole. One that held
+nothing but the program, folder or key, goes with it.
 
 `oxidize uninstall` also removes Store apps, by name or family name, alone or
 in a batch with programs. Windows removes the app for the current user only,

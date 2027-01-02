@@ -107,7 +107,7 @@ Store apps: `oxidize list --store --json` lists them with `"kind": "store"`. An 
 
 ### Clean up references to files that no longer exist
 
-1. `oxidize orphans --json`. `dangling` holds PATH entries, autostart values, services and tasks whose files are gone, and the empty uninstall entries of removed Steam games. `folders` holds folders no installed program claims.
+1. `oxidize orphans --json`. `dangling` holds PATH entries, autostart values, native messaging hosts of browsers, services and tasks whose files are gone, and the empty uninstall entries of removed Steam games. `folders` holds folders no installed program claims.
 2. Show the user the `dangling` items.
 3. Preview: `oxidize orphans --remove --dry-run --json`.
 4. After the user confirms: `oxidize orphans --remove -y --json`. Only the `dangling` items are removed. This command never removes folders.

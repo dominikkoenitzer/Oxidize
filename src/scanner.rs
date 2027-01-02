@@ -4651,6 +4651,110 @@ fn scan_app_paths(hive: Hive, base: &str, target: &ScanTarget, out: &mut Vec<Lef
     }
 }
 
+/// Where browsers look up the programs that extensions may talk to, each in a key of its own.
+const MESSAGING_HOSTS: &[&str] = &[
+    r"Google\Chrome\NativeMessagingHosts",
+    r"Chromium\NativeMessagingHosts",
+    r"Microsoft\Edge\NativeMessagingHosts",
+    r"BraveSoftware\Brave-Browser\NativeMessagingHosts",
+];
+
+/// A program registered with a browser.
+#[derive(Debug, Clone)]
+pub(crate) struct MessagingHost {
+    pub hive: Hive,
+    pub key: String,
+    /// The path as the key holds it.
+    pub raw: String,
+    /// The file that describes the program to the browser.
+    pub manifest: PathBuf,
+}
+
+pub(crate) fn messaging_hosts() -> Vec<MessagingHost> {
+    software_roots()
+        .into_iter()
+        .flat_map(|(hive, root)| {
+            MESSAGING_HOSTS
+                .iter()
+                .flat_map(move |below| messaging_hosts_in(hive, &format!("{root}\\{below}")))
+        })
+        .collect()
+}
+
+/// The hosts below `base`. A key that names no full path says nothing about whose it is.
+pub(crate) fn messaging_hosts_in(hive: Hive, base: &str) -> Vec<MessagingHost> {
+    registry::enum_subkeys(hive, base)
+        .into_iter()
+        .filter_map(|name| {
+            let key = format!("{base}\\{name}");
+            let raw = registry::read_string(hive, &key, "")?;
+            // A plain path, never a command line: it may hold spaces without quotes.
+            let manifest = PathBuf::from(util::expand_env_vars(raw.trim().trim_matches('"')));
+            manifest.is_absolute().then_some(MessagingHost {
+                hive,
+                key,
+                raw,
+                manifest,
+            })
+        })
+        .collect()
+}
+
+/// Match a browser's entry by the place of its manifest, there or gone.
+fn match_messaging_host(manifest: &Path, target: &ScanTarget) -> Option<(Confidence, String)> {
+    if system::in_windows_dir(manifest)
+        || in_others_folder(manifest, target)
+        || in_other_install(manifest, target)
+    {
+        return None;
+    }
+    // Beside a second program of that name only the program's own install folder is a proof.
+    let own = own_install_folder(target).is_some_and(|dir| system::path_under(manifest, dir));
+    let shared = target.name_in_use && !own;
+    if let Some((conf, why)) = owned_exe(manifest, target) {
+        let conf = if shared {
+            conf.max(Confidence::Medium)
+        } else {
+            conf
+        };
+        return Some((conf, format!("registered with a browser, {why}")));
+    }
+    if !path_goes_with_program(manifest, target) {
+        return None;
+    }
+    let conf = if !shared && path_proves_program(manifest, target) {
+        Confidence::High
+    } else {
+        Confidence::Medium
+    };
+    let why = if exe_missing(manifest) {
+        "points to a missing file"
+    } else {
+        "its file lies in a folder named like the program"
+    };
+    Some((conf, format!("registered with a browser, {why}")))
+}
+
+fn scan_messaging_hosts(hosts: &[MessagingHost], target: &ScanTarget, out: &mut Vec<Leftover>) {
+    for host in hosts {
+        if let Some((conf, reason)) = match_messaging_host(&host.manifest, target) {
+            // Uninstalling the browser itself lists the key above, and this one goes with it.
+            let above = out.iter().any(|l| {
+                l.kind == LeftoverKind::RegistryKey
+                    && l.hive == Some(host.hive)
+                    && l.confidence <= conf
+                    && l.subpath.as_deref().is_some_and(|k| {
+                        let (k, key) = (k.to_lowercase(), host.key.to_lowercase());
+                        key.starts_with(&format!("{k}\\"))
+                    })
+            });
+            if !above {
+                out.push(Leftover::reg_key(host.hive, &host.key, conf, reason));
+            }
+        }
+    }
+}
+
 /// Match an autostart (`Run`) value by its name, its executable or its path.
 fn match_run_value(name: &str, data: &str, target: &ScanTarget) -> Option<(Confidence, String)> {
     let exe = system::command_exe(data).map(|e| locate_exe(&e));
@@ -4832,6 +4936,7 @@ fn scan_registry(target: &ScanTarget, installed: bool, vendor_alone: bool) -> Ve
     for (hive, base) in app_paths_roots() {
         scan_app_paths(hive, base, target, &mut out);
     }
+    scan_messaging_hosts(&messaging_hosts(), target, &mut out);
     scan_run_keys(target, &mut out);
 
     dedupe_by_path(&mut out);
@@ -5712,6 +5817,89 @@ mod tests {
         assert!(found("9990001").is_empty());
         assert!(bare_steam_entries_in(&bases).is_empty());
         assert!(again.changed(&bare[0]));
+    }
+
+    #[test]
+    fn a_program_registered_with_a_browser_is_found_by_its_manifest() {
+        let root = TestKey(format!(
+            r"Software\OxidizeMessagingHostTest{}",
+            std::process::id()
+        ));
+        let hosts = format!(r"{}\NativeMessagingHosts", root.0);
+        let files = crate::backup::TestDir::new("oxidize messaging host test");
+        let own = files.join("Example Studio").join("Quillmark");
+        let other = files.join("Brightway Notes");
+        fs::create_dir_all(own.join("browser")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("notes.json"), "{}").unwrap();
+        let text = |p: PathBuf| p.to_string_lossy().into_owned();
+        // No name of a key says whose it is.
+        let gone = text(own.join("browser").join("host.json"));
+        set_test_value(&format!(r"{hosts}\first.host"), "", &gone);
+        set_test_value(
+            &format!(r"{hosts}\quillmark.notes"),
+            "",
+            &text(other.join("notes.json")),
+        );
+        set_test_value(&format!(r"{hosts}\quillmark.bare"), "", "host.json");
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .create_subkey(format!(r"{hosts}\quillmark.empty"))
+            .unwrap();
+
+        let mut t = name_target("Quillmark", Some("Example Studio"));
+        t.install_location = Some(own.clone());
+        t.install_vouched = true;
+        t.other_installs = vec![other.clone()];
+        let found = |t: &ScanTarget| {
+            let mut out = Vec::new();
+            let read = messaging_hosts_in(Hive::CurrentUser, &hosts);
+            scan_messaging_hosts(&read, t, &mut out);
+            out
+        };
+        let only = vec![format!(r"{hosts}\first.host")];
+        // The program is gone and its manifest with it.
+        let out = found(&t);
+        assert_eq!(subpaths(&out), only);
+        assert_eq!(out[0].kind, LeftoverKind::RegistryKey);
+        assert_eq!(out[0].confidence, Confidence::High);
+        // The same while the manifest is still there.
+        fs::write(&gone, "{}").unwrap();
+        assert_eq!(subpaths(&found(&t)), only);
+        // A key that goes whole takes it along.
+        let mut out = vec![Leftover::reg_key(
+            Hive::CurrentUser,
+            root.0.to_uppercase(),
+            Confidence::High,
+            "",
+        )];
+        scan_messaging_hosts(&messaging_hosts_in(Hive::CurrentUser, &hosts), &t, &mut out);
+        assert_eq!(out.len(), 1);
+        // Only the name is known, as in a scan long after the removal.
+        fs::remove_dir_all(&own).unwrap();
+        t.install_location = None;
+        t.install_vouched = false;
+        assert_eq!(subpaths(&found(&t)), only);
+        // A second program of that name is installed: the entry may be that one's.
+        assert_eq!(found(&t)[0].confidence, Confidence::High);
+        t.name_in_use = true;
+        let out = found(&t);
+        assert_eq!(subpaths(&out), only);
+        assert_eq!(out[0].confidence, Confidence::Medium);
+        t.vendor_dir = own.parent().map(Path::to_path_buf);
+        assert_eq!(found(&t)[0].confidence, Confidence::Medium);
+        fs::create_dir_all(own.join("browser")).unwrap();
+        fs::write(&gone, "{}").unwrap();
+        assert_eq!(found(&t)[0].confidence, Confidence::Medium);
+        // In the program's own install folder it is this one's all the same.
+        t.install_location = Some(own.clone());
+        t.install_vouched = true;
+        assert_eq!(found(&t)[0].confidence, Confidence::High);
+        // Another program finds its own entry and not this one.
+        let mut n = name_target("Brightway Notes", Some("Brightway Corporation"));
+        n.install_location = Some(other.clone());
+        n.install_vouched = true;
+        n.other_installs = vec![own.clone()];
+        assert_eq!(subpaths(&found(&n)), [format!(r"{hosts}\quillmark.notes")]);
     }
 
     #[test]

@@ -5,6 +5,9 @@
 - A scan for `Steam App` and a number, the name of a Steam game's uninstall
   entry, no longer lists parts of Steam itself. It lists the keys Steam left
   of that game, and `oxidize orphans` lists such an entry when it is empty.
+- The entry that lets a browser extension talk to a program is found with the
+  program's leftovers, in Chrome, Chromium, Edge and Brave. `oxidize orphans`
+  lists it once its file is gone.
 
 ## 0.2.36, 2027-01-01
 

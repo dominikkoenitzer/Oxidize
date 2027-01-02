@@ -1074,9 +1074,9 @@ impl Server {
     }
 
     /// Find folders no installed program claims, and PATH entries,
-    /// autostart values, services and tasks that point to files that no
-    /// longer exist, and the empty uninstall entries of removed Steam games.
-    /// Reads only.
+    /// autostart values, native messaging hosts of browsers, services and
+    /// tasks that point to files that no longer exist, and the empty uninstall
+    /// entries of removed Steam games. Reads only.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn find_orphans(&self) -> CallToolResult {
         let m = Arc::clone(&self.inspect);

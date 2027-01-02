@@ -1,6 +1,7 @@
 //! The sweep for things no installed program owns: folders under the usual
 //! roots that no registered program claims, and PATH entries, autostart
-//! values, services and tasks whose executable no longer exists.
+//! values, programs registered with a browser, services and tasks whose file
+//! no longer exists.
 //!
 //! Folder ownership is judged from the registry (install folders, uninstall
 //! and icon paths), from name and publisher words of installed programs, and
@@ -251,8 +252,9 @@ fn path_folder_gone(dir: &Path, roots: &[PathBuf]) -> bool {
         })
 }
 
-/// PATH entries, autostart values, services and tasks pointing at files that
-/// are gone, and the empty uninstall entries of removed Steam games.
+/// PATH entries, autostart values, programs registered with a browser, services
+/// and tasks pointing at files that are gone, and the empty uninstall entries
+/// of removed Steam games.
 pub fn dangling_references() -> Vec<Leftover> {
     let mut out = scanner::bare_steam_entries();
 
@@ -307,6 +309,8 @@ pub fn dangling_references() -> Vec<Leftover> {
         }
     }
 
+    out.extend(dangling_hosts(&scanner::messaging_hosts()));
+
     for svc in system::services() {
         let Some(exe) = &svc.exe else { continue };
         if exe.is_absolute()
@@ -340,6 +344,24 @@ pub fn dangling_references() -> Vec<Leftover> {
     let reach = Reach::now();
     out.retain(|l| !reach.leaves_out(l));
     out
+}
+
+/// The entries whose manifest is gone. The browser can start nothing through them.
+fn dangling_hosts(hosts: &[scanner::MessagingHost]) -> Vec<Leftover> {
+    hosts
+        .iter()
+        .filter(|h| {
+            system::is_missing(&h.manifest)
+                && system::volume_available(&h.manifest)
+                && !system::in_windows_dir(&h.manifest)
+                && !(h.hive == Hive::LocalMachine && per_user(&h.raw))
+        })
+        .map(|h| {
+            let reason = "registered with a browser, file does not exist";
+            let item = Leftover::reg_key(h.hive, &h.key, Confidence::High, reason);
+            while_gone(item, &h.manifest)
+        })
+        .collect()
 }
 
 /// `item`, which goes only while `gone` is not there: it is looked at once more right before.
@@ -456,6 +478,33 @@ mod tests {
         ] {
             assert!(!claimed_by(Path::new(folder), &programs, &[]), "{folder}");
         }
+    }
+
+    #[test]
+    fn a_browser_entry_dangles_only_when_its_manifest_is_gone() {
+        let base = scratch("host");
+        let there = base.0.join("there.json");
+        std::fs::write(&there, "{}").unwrap();
+        let host = |hive, name: &str, raw: &str| scanner::MessagingHost {
+            hive,
+            key: format!(r"Software\Example\NativeMessagingHosts\{name}"),
+            raw: raw.to_string(),
+            manifest: PathBuf::from(util::expand_env_vars(raw)),
+        };
+        let gone = base.0.join("Quillmark Trial").join("host.json");
+        let windows = system::windows_dir().join("zz-quillmark-host.json");
+        let for_each = r"%LOCALAPPDATA%\zz-quillmark\host.json";
+        let hosts = [
+            host(Hive::CurrentUser, "gone", &gone.to_string_lossy()),
+            host(Hive::CurrentUser, "there", &there.to_string_lossy()),
+            host(Hive::CurrentUser, "windows", &windows.to_string_lossy()),
+            host(Hive::LocalMachine, "account", for_each),
+        ];
+        let found = dangling_hosts(&hosts);
+        let keys: Vec<_> = found.iter().filter_map(|l| l.subpath.as_deref()).collect();
+        assert_eq!(keys, [hosts[0].key.as_str()]);
+        assert_eq!(found[0].confidence, Confidence::High);
+        assert!(found[0].seen.is_some());
     }
 
     #[test]
