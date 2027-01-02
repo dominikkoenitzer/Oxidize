@@ -291,8 +291,8 @@ list either, so nothing is removed or cleaned, and the run says so.
 
 Registry keys and values under `SOFTWARE` in HKCU and HKLM, both 32- and
 64-bit views, App Paths and autostart entries, and the entries that let
-extensions in Chrome, Chromium, Edge and Brave talk to a program. Folders
-under Program Files, ProgramData, AppData, the Start Menu, Startup and the
+extensions in Chrome, Chromium, Edge, Brave and Firefox talk to a program.
+Folders under Program Files, ProgramData, AppData, the Start Menu, Startup and the
 Desktop. Services, scheduled tasks, firewall rules and PATH entries. Link
 types (`name://` links, also the ones a browser hands to the program), file
 types and open-with entries whose command runs from the program's folder,
