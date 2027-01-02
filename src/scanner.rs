@@ -5696,7 +5696,7 @@ mod tests {
         assert!(found("9990003").is_empty());
 
         let bare = bare_steam_entries_in(&bases);
-        assert_eq!(subpaths(&bare), [entry.clone()]);
+        assert_eq!(subpaths(&bare), [entry.as_str()]);
         let again = again::Again::new(&bare, &|| panic!("nothing to read")).unwrap();
         assert!(!again.changed(&bare[0]));
 
