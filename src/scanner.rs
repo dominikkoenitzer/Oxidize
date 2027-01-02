@@ -5691,14 +5691,15 @@ mod tests {
         t.install_vouched = false;
         assert_eq!(subpaths(&found(&t)), only);
         // A second program of that name is installed: the entry may be that one's.
-        fs::create_dir_all(own.join("browser")).unwrap();
-        fs::write(&gone, "{}").unwrap();
         assert_eq!(found(&t)[0].confidence, Confidence::High);
         t.name_in_use = true;
         let out = found(&t);
         assert_eq!(subpaths(&out), only);
         assert_eq!(out[0].confidence, Confidence::Medium);
         t.vendor_dir = own.parent().map(Path::to_path_buf);
+        assert_eq!(found(&t)[0].confidence, Confidence::Medium);
+        fs::create_dir_all(own.join("browser")).unwrap();
+        fs::write(&gone, "{}").unwrap();
         assert_eq!(found(&t)[0].confidence, Confidence::Medium);
         // In the program's own install folder it is this one's all the same.
         t.install_location = Some(own.clone());
