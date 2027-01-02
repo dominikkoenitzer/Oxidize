@@ -4687,21 +4687,13 @@ fn match_messaging_host(manifest: &Path, target: &ScanTarget) -> Option<(Confide
     {
         return None;
     }
-    // Beside a second program of that name only the program's own install folder is a proof.
-    let own = own_install_folder(target).is_some_and(|dir| system::path_under(manifest, dir));
-    let shared = target.name_in_use && !own;
     if let Some((conf, why)) = owned_exe(manifest, target) {
-        let conf = if shared {
-            conf.max(Confidence::Medium)
-        } else {
-            conf
-        };
         return Some((conf, format!("registered with a browser, {why}")));
     }
     if !path_goes_with_program(manifest, target) {
         return None;
     }
-    let conf = if !shared && path_proves_program(manifest, target) {
+    let conf = if path_proves_program(manifest, target) {
         Confidence::High
     } else {
         Confidence::Medium
