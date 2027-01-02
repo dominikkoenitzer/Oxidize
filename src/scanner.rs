@@ -4657,6 +4657,7 @@ const MESSAGING_HOSTS: &[&str] = &[
     r"Chromium\NativeMessagingHosts",
     r"Microsoft\Edge\NativeMessagingHosts",
     r"BraveSoftware\Brave-Browser\NativeMessagingHosts",
+    r"Mozilla\NativeMessagingHosts",
 ];
 
 /// A program registered with a browser.
@@ -4671,9 +4672,13 @@ pub(crate) struct MessagingHost {
 }
 
 pub(crate) fn messaging_hosts() -> Vec<MessagingHost> {
-    software_roots()
-        .into_iter()
-        .flat_map(|(hive, root)| {
+    messaging_hosts_of_browsers(&software_roots())
+}
+
+fn messaging_hosts_of_browsers(roots: &[(Hive, &str)]) -> Vec<MessagingHost> {
+    roots
+        .iter()
+        .flat_map(|&(hive, root)| {
             MESSAGING_HOSTS
                 .iter()
                 .flat_map(move |below| messaging_hosts_in(hive, &format!("{root}\\{below}")))
@@ -5817,6 +5822,29 @@ mod tests {
         assert!(found("9990001").is_empty());
         assert!(bare_steam_entries_in(&bases).is_empty());
         assert!(again.changed(&bare[0]));
+    }
+
+    #[test]
+    fn every_browser_is_read_for_the_programs_it_may_talk_to() {
+        let root = TestKey(format!(
+            r"Software\OxidizeBrowserListTest{}",
+            std::process::id()
+        ));
+        let mut want = Vec::new();
+        for browser in [
+            r"Google\Chrome",
+            "Chromium",
+            r"Microsoft\Edge",
+            r"BraveSoftware\Brave-Browser",
+            "Mozilla",
+        ] {
+            let key = format!(r"{}\{browser}\NativeMessagingHosts\first.host", root.0);
+            set_test_value(&key, "", r"C:\Example Studio\Quillmark\host.json");
+            want.push(key);
+        }
+        let hosts = messaging_hosts_of_browsers(&[(Hive::CurrentUser, root.0.as_str())]);
+        let keys: Vec<String> = hosts.into_iter().map(|h| h.key).collect();
+        assert_eq!(keys, want);
     }
 
     #[test]
