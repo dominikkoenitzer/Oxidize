@@ -78,7 +78,7 @@ Finds a program's leftovers. Reads only unless `--remove` is given.
 
 `oxidize orphans [--remove]`
 
-Lists folders no installed program claims, and PATH entries, autostart values, services and tasks that point to files that no longer exist. Reads only unless `--remove` is given.
+Lists folders no installed program claims, and PATH entries, autostart values, services and tasks that point to files that no longer exist, and the empty uninstall entries of removed Steam games. Reads only unless `--remove` is given.
 
 - `--remove`: remove the dangling references, after a question. The folders are listed only and never removed by this command.
 

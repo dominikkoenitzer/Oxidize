@@ -8,7 +8,8 @@ oxidize uninstall "Example Player"
 oxidize scan "Example Player"         works after the program is gone
 oxidize scan "Example Player" --remove
 oxidize orphans --remove              drops PATH entries, autostart values, services
-                                      and tasks whose files no longer exist
+                                      and tasks whose files no longer exist, and
+                                      empty entries of removed Steam games
 ```
 
 `oxidize scan <program> --remove` is for leftovers of a program that is

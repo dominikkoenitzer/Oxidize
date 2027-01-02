@@ -252,9 +252,9 @@ fn path_folder_gone(dir: &Path, roots: &[PathBuf]) -> bool {
 }
 
 /// PATH entries, autostart values, services and tasks pointing at files that
-/// are gone.
+/// are gone, and the empty uninstall entries of removed Steam games.
 pub fn dangling_references() -> Vec<Leftover> {
-    let mut out = Vec::new();
+    let mut out = scanner::bare_steam_entries();
 
     let mut roots = orphan_roots();
     roots.extend(scanner::env_dir("USERPROFILE"));
