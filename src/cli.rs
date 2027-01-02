@@ -171,8 +171,8 @@ pub struct ScanArgs {
 
 #[derive(Args, Debug)]
 pub struct OrphansArgs {
-    /// Remove PATH entries, autostart values, services and tasks that point
-    /// to files that no longer exist. Folders are listed only.
+    /// Remove PATH entries, autostart values, browser entries, services and
+    /// tasks that point to files that no longer exist. Folders are listed only.
     #[arg(long)]
     pub remove: bool,
 }

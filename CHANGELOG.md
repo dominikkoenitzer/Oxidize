@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The entry that lets a browser extension talk to a program is found with the
+  program's leftovers, in Chrome, Chromium, Edge and Brave. `oxidize orphans`
+  lists it once its file is gone.
+
 ## 0.2.36, 2027-01-01
 
 - Restoring now refuses a backup file that was changed to write outside its
