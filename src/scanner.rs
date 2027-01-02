@@ -2012,6 +2012,10 @@ pub enum PublisherSource {
 /// backup of its removal holds, or from the company Windows cached for the
 /// files it shows under that name.
 pub fn publisher_hint(name: &str) -> Option<(String, PublisherSource)> {
+    // Such a name matches by its number alone, so no publisher is used or shown.
+    if steam_app_id(name).is_some() {
+        return None;
+    }
     crate::backup::recorded_publisher(name)
         .map(|p| (p, PublisherSource::Backup))
         .or_else(|| records::cached_company(name).map(|p| (p, PublisherSource::CachedName)))
@@ -4747,8 +4751,11 @@ fn scan_steam_game(id: &str, bases: &[(Hive, &str)], apps: &str, out: &mut Vec<L
         .filter(|(hive, key)| registry::key_exists(*hive, key))
         .collect();
     let own = format!(r"{apps}\{id}");
-    let installed = registry::read_u32(Hive::CurrentUser, &own, "Installed") == Some(1);
-    if installed
+    // A game on its first download has its key before it counts as installed.
+    let in_use = ["Installed", "Updating"]
+        .iter()
+        .any(|value| registry::read_u32(Hive::CurrentUser, &own, value) == Some(1));
+    if in_use
         || entries
             .iter()
             .any(|(h, key)| !registry::is_bare_key(*h, key))
@@ -5697,6 +5704,10 @@ mod tests {
         game.set_value("Installed", &1u32).unwrap();
         assert!(found("9990001").is_empty());
         game.set_value("Installed", &0u32).unwrap();
+        game.set_value("Updating", &1u32).unwrap();
+        assert!(found("9990001").is_empty());
+        game.set_value("Updating", &0u32).unwrap();
+        assert!(!found("9990001").is_empty());
         set_test_value(&entry, "DisplayName", "Quillmark Two");
         assert!(found("9990001").is_empty());
         assert!(bare_steam_entries_in(&bases).is_empty());
